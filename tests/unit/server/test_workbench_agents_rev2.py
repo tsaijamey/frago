@@ -32,6 +32,9 @@ def fake_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.unit.server.test_workbench_agents import _driver
 
     drivers = {
+        "claude": _driver(
+            "claude", display_name="Claude Code", locate=lambda: None, accepts_session_id=True
+        ),
         "codex": _driver(
             "codex", display_name="Codex CLI", locate=lambda: None, accepts_session_id=False
         ),
@@ -72,7 +75,7 @@ class TestAgentsEndpointRev2:
         assert body["worker_default"]["agent_kernel"] == "coreagent"
         assert body["worker_default"]["follows_main"] is False
         assert "opencode" in body["availability"]
-        assert "claude" not in body["availability"]
+        assert "claude" in body["availability"]
 
     def test_worker_slot_left_alone_reports_following_main(self, client: TestClient) -> None:
         config_manager.save_config(Config(main_agent_kernel="opencode"))

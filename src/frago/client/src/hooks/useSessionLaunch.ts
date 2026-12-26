@@ -15,7 +15,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import i18n from '@/i18n';
 import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
-import { fetchPending, type PendingLaunch } from '@/hooks/useAgentClients';
+import { createSession, fetchPending, type PendingLaunch } from '@/hooks/useAgentClients';
+import type { AttachedDoc, AttachedImage } from '@/hooks/useAttachments';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import type { NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
 import {
@@ -46,6 +47,17 @@ export const LAUNCH_LIVENESS_CEILING_MS = 180_000;
 
 /** 兼容 1.0 视图的三档大阶段：claiming（准备/投喂/认领）| warming（已拿真编号等待入流）| failed。 */
 export type LaunchPhase = 'claiming' | 'warming' | 'failed';
+
+/** 新建会话启动空窗期内（正式会话编号尚未就绪前）用户提前发出的追问草稿，就绪后按序自动转入真实待发队列。 */
+export interface LaunchFollowUpDraft {
+  id: string;
+  text: string;
+  images: string[];
+  documents: { name: string; data: string }[];
+  skills: string[];
+  employees: string[];
+  createdAt: number;
+}
 
 /** 一场正在起的会话。按 handle 独立索引，多槽位并存。 */
 export interface SessionLaunch {
@@ -95,8 +107,12 @@ export interface SessionLaunch {
   finished?: boolean;
   /** 进入 ready / failed 终态的本地时刻（供时钟定格）。 */
   resolvedAt?: number | null;
-  /** 提交时的完整草稿与附件，供启动态展示附件及启动失败后「编辑重发」无损回填。 */
+  /** 提交时的完整草稿与附件，供启动态展示附件及启动失败后「原位重试 / 编辑重发」无损回填。 */
   draft?: NewSessionDraft;
+  /** 启动空窗期内用户提前排队的追问草稿（纯浏览器瞬态草稿，就绪后自动按序转入真实队列，失败时一并保全）。 */
+  queuedFollowUps?: LaunchFollowUpDraft[];
+  /** 原位重试请求正在提交中。 */
+  retrying?: boolean;
   /** 发起时间戳（ms）。 */
   at: number;
 }
@@ -107,9 +123,35 @@ export interface SessionLaunchState {
   /** 按 handle 独立索引的全部在途/就绪/失败启动槽位（按发起倒序）。 */
   launches: SessionLaunch[];
   /** 对话框建完那一刻调它，把这次新建接过来。 */
-  begin: (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => void;
+  begin: (
+    pending: PendingLaunch,
+    text: string,
+    draft?: NewSessionDraft,
+    initialFollowUps?: LaunchFollowUpDraft[]
+  ) => void;
   /** 收掉某个槽位（传 handle 精准移除；不传时移除当前主 launch）。 */
   dismiss: (handle?: string) => void;
+  /** 在启动空窗期内 0ms 接住一条追问草稿。 */
+  enqueueFollowUp: (
+    handle: string,
+    draft: Omit<LaunchFollowUpDraft, 'id' | 'createdAt'>
+  ) => void;
+  /** 从启动空窗期追问队列中移除指定条目（撤销或编辑回填时调用）。 */
+  removeFollowUp: (handle: string, itemId: string) => void;
+  /** 调整启动空窗期追问队列顺序。 */
+  moveFollowUp: (handle: string, itemId: string, direction: 'up' | 'down') => void;
+  /** 替换指定槽位的启动空窗期追问列表（向真实队列移交或失败回滚时使用）。 */
+  replaceFollowUps: (handle: string, items: LaunchFollowUpDraft[]) => void;
+  /** 启动失败后原位重新发起会话（保留原话、附件与已排队的追问草稿）。 */
+  retry: (
+    handle: string,
+    override?: {
+      text?: string;
+      images?: AttachedImage[];
+      documents?: AttachedDoc[];
+      skills?: string[];
+    }
+  ) => Promise<PendingLaunch | null>;
 }
 
 export interface UseSessionLaunchOptions {
@@ -123,7 +165,16 @@ export interface UseSessionLaunchOptions {
    * 当已认领会话出现在清单或记录流中时，是否自动让位清除槽位。
    * 缺省一律返回 true（100% 兼容 1.0）；2.0 跨页态下可返回 false 让「已就绪」条停留在顶部等待用户主动点击进入。
    */
-  shouldRetireWhenPresent?: (launch: SessionLaunch) => boolean;
+  shouldRetireWhenPresent?: (
+    launch: SessionLaunch,
+    ctx?: { inList: boolean; wrote: boolean }
+  ) => boolean;
+  /**
+   * 当前对话流正在查看的会话编号。
+   * 当用户正停留在新会话的对话流中且首条真实记录尚未落盘（recordCount === 0）时，
+   * 绝不因 sessions 清单先到而提前卸载首句气泡（待首条真实记录到达后再原位无缝接管）。
+   */
+  viewingSessionId?: string | null;
   /**
    * 中栏手上这批记录是哪一场的，以及有几条。两者一起答"它写下第一笔了没有"。
    */
@@ -137,11 +188,14 @@ function stageToPhase(stage: SessionLaunchStage, sessionId: string | null): Laun
   return 'claiming';
 }
 
+let launchFollowUpSeq = 0;
+
 export function createInitialSessionLaunch(
   pending: PendingLaunch,
   text: string,
   draft?: NewSessionDraft,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  initialFollowUps: LaunchFollowUpDraft[] = []
 ): SessionLaunch {
   const proj = normalizeSessionLaunchProjection(pending);
   const stage: SessionLaunchStage = proj
@@ -186,6 +240,8 @@ export function createInitialSessionLaunch(
     finished: proj?.finished ?? Boolean(pending.finished),
     resolvedAt: stage === 'ready' || stage === 'failed' ? nowMs : null,
     draft,
+    queuedFollowUps: initialFollowUps.length ? [...initialFollowUps] : [],
+    retrying: false,
     at: nowMs,
   };
 }
@@ -300,12 +356,15 @@ export function useSessionLaunch({
   reload,
   onReady,
   shouldRetireWhenPresent,
+  viewingSessionId = null,
   recordsSessionId = null,
   recordCount = 0,
 }: UseSessionLaunchOptions): SessionLaunchState {
   const [launches, setLaunches] = useState<SessionLaunch[]>([]);
   const launchesRef = useRef<SessionLaunch[]>(launches);
   launchesRef.current = launches;
+  const sessionsRef = useRef<WorkbenchSession[]>(sessions);
+  sessionsRef.current = sessions;
 
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
@@ -353,8 +412,19 @@ export function useSessionLaunch({
   );
 
   const begin = useCallback(
-    (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => {
-      const item = createInitialSessionLaunch(pending, text, draft);
+    (
+      pending: PendingLaunch,
+      text: string,
+      draft?: NewSessionDraft,
+      initialFollowUps?: LaunchFollowUpDraft[]
+    ) => {
+      const item = createInitialSessionLaunch(
+        pending,
+        text,
+        draft,
+        Date.now(),
+        initialFollowUps ?? []
+      );
       notifiedReadyHandlesRef.current.delete(item.handle);
       const nextList = [item, ...launchesRef.current.filter((x) => x.handle !== item.handle)];
       launchesRef.current = nextList;
@@ -382,6 +452,171 @@ export function useSessionLaunch({
     launchesRef.current = next;
     setLaunches(next);
   }, []);
+
+  const enqueueFollowUp = useCallback(
+    (handle: string, draft: Omit<LaunchFollowUpDraft, 'id' | 'createdAt'>) => {
+      launchFollowUpSeq += 1;
+      const entry: LaunchFollowUpDraft = {
+        ...draft,
+        id: `launch-followup-${Date.now()}-${launchFollowUpSeq}`,
+        createdAt: Date.now(),
+      };
+      setLaunches((prev) => {
+        const next = prev.map((item) =>
+          item.handle === handle
+            ? { ...item, queuedFollowUps: [...(item.queuedFollowUps ?? []), entry] }
+            : item
+        );
+        launchesRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
+
+  const removeFollowUp = useCallback((handle: string, itemId: string) => {
+    setLaunches((prev) => {
+      const next = prev.map((item) =>
+        item.handle === handle
+          ? {
+              ...item,
+              queuedFollowUps: (item.queuedFollowUps ?? []).filter((q) => q.id !== itemId),
+            }
+          : item
+      );
+      launchesRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const moveFollowUp = useCallback(
+    (handle: string, itemId: string, direction: 'up' | 'down') => {
+      setLaunches((prev) => {
+        const next = prev.map((item) => {
+          if (item.handle !== handle) return item;
+          const list = [...(item.queuedFollowUps ?? [])];
+          const idx = list.findIndex((q) => q.id === itemId);
+          if (idx < 0) return item;
+          const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+          if (targetIdx < 0 || targetIdx >= list.length) return item;
+          const [moved] = list.splice(idx, 1);
+          list.splice(targetIdx, 0, moved);
+          return { ...item, queuedFollowUps: list };
+        });
+        launchesRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
+
+  const replaceFollowUps = useCallback((handle: string, items: LaunchFollowUpDraft[]) => {
+    setLaunches((prev) => {
+      const next = prev.map((item) =>
+        item.handle === handle ? { ...item, queuedFollowUps: [...items] } : item
+      );
+      launchesRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const retry = useCallback(
+    async (
+      handle: string,
+      override?: {
+        text?: string;
+        images?: AttachedImage[];
+        documents?: AttachedDoc[];
+        skills?: string[];
+      }
+    ): Promise<PendingLaunch | null> => {
+      const target = launchesRef.current.find((item) => item.handle === handle);
+      if (!target || target.retrying) return null;
+
+      const nextText = (override?.text ?? target.draft?.text ?? target.text).trim();
+      const nextImages = override?.images ?? target.draft?.images ?? [];
+      const nextDocs = override?.documents ?? target.draft?.documents ?? [];
+      const nextAgent = (target.draft?.agent || target.agent || '').trim();
+      const nextCwd = (target.draft?.cwd || target.cwd || '').trim();
+      const preservedFollowUps = [...(target.queuedFollowUps ?? [])];
+
+      setLaunches((prev) => {
+        const next = prev.map((item) =>
+          item.handle === handle ? { ...item, retrying: true } : item
+        );
+        launchesRef.current = next;
+        return next;
+      });
+
+      try {
+        const pending = await createSession({
+          agent: nextAgent,
+          cwd: nextCwd,
+          text: nextText,
+          images: nextImages.map((im) => im.dataUrl),
+          documents: nextDocs.map((d) => ({ name: d.name, data: d.dataUrl })),
+          ...(override?.skills?.length ? { skills: override.skills } : {}),
+          ...(target.employeeId ? { employee: target.employeeId } : {}),
+        });
+        const enriched: PendingLaunch = {
+          ...pending,
+          employee_id: target.employeeId ?? pending.employee_id ?? null,
+          employee_title: target.employeeTitle ?? pending.employee_title ?? null,
+          employee_color: target.employeeColor ?? pending.employee_color ?? null,
+        };
+        const nextDraft: NewSessionDraft = {
+          text: nextText,
+          images: [...nextImages],
+          documents: [...nextDocs],
+          cwd: nextCwd,
+          agent: nextAgent || null,
+        };
+        const replacement = createInitialSessionLaunch(
+          enriched,
+          nextText,
+          nextDraft,
+          Date.now(),
+          preservedFollowUps
+        );
+        notifiedReadyHandlesRef.current.delete(handle);
+        notifiedReadyHandlesRef.current.delete(replacement.handle);
+        setLaunches((prev) => {
+          const filtered = prev.filter(
+            (item) => item.handle !== handle && item.handle !== replacement.handle
+          );
+          const next = [replacement, ...filtered];
+          launchesRef.current = next;
+          return next;
+        });
+        if (replacement.sessionId && replacement.phase !== 'failed') {
+          notifiedReadyHandlesRef.current.add(replacement.handle);
+          onReadyRef.current(replacement.sessionId);
+          void reloadRef.current();
+        }
+        return enriched;
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : i18n.t('workbench.errors.launchFailed');
+        setLaunches((prev) => {
+          const next = prev.map((item) =>
+            item.handle === handle
+              ? {
+                  ...item,
+                  retrying: false,
+                  phase: 'failed' as const,
+                  stage: 'failed' as const,
+                  error: reason,
+                  resolvedAt: Date.now(),
+                }
+              : item
+          );
+          launchesRef.current = next;
+          return next;
+        });
+        return null;
+      }
+    },
+    []
+  );
 
   // 1. 实时通道监听：同时订阅 session_launch_stage 与 session_launch_resolved（全槽位同构投影）
   const activeWsKey = useMemo(
@@ -601,7 +836,9 @@ export function useSessionLaunch({
     };
   }, []);
 
-  // 4. 退场判据：会话进了清单或记录流里写下第一笔后，按宿主策略决定自动让位（1.0 默认立即让位，2.0 跨页就绪保留等待主动进入）
+  // 4. 退场判据：会话进了清单或记录流里写下第一笔后，按宿主策略决定自动让位；
+  // 若用户正在当前对话流查看该会话（viewingSessionId === item.sessionId），须等首条真实记录落盘（wrote）才退场，
+  // 彻底杜绝「列表先到、首句气泡闪退蒸发」黑洞。
   useEffect(() => {
     if (launches.length === 0) return;
     const sessionIds = new Set(sessions.map((s) => s.session_id));
@@ -610,10 +847,13 @@ export function useSessionLaunch({
     const toRetire = new Set<string>();
     for (const item of launches) {
       if (!item.sessionId) continue;
+      // 启动空窗期内接住的追问草稿尚未向真实队列移交完毕前，绝不提前卸载槽位，确保零丢字。
+      if ((item.queuedFollowUps?.length ?? 0) > 0) continue;
       const inList = sessionIds.has(item.sessionId);
       const wrote = recordsSessionId === item.sessionId && recordCount > 0;
       if (!inList && !wrote) continue;
-      if (!shouldRetire || shouldRetire(item)) {
+      if (viewingSessionId && viewingSessionId === item.sessionId && !wrote) continue;
+      if (!shouldRetire || shouldRetire(item, { inList, wrote })) {
         toRetire.add(item.handle);
       }
     }
@@ -622,7 +862,7 @@ export function useSessionLaunch({
     for (const h of toRetire) {
       notifiedReadyHandlesRef.current.delete(h);
     }
-  }, [launches, sessions, recordsSessionId, recordCount]);
+  }, [launches, sessions, viewingSessionId, recordsSessionId, recordCount]);
 
   // 5. 假超时自愈复核：若某槽位先进入了 failed 且尚无 sessionId，清单刷新时顺手复核一次把手
   useEffect(() => {
@@ -671,18 +911,24 @@ export function useSessionLaunch({
       const seconds = Math.round(ceilingMs / 1000);
       const timer = setTimeout(() => {
         setLaunches((prev) =>
-          prev.map((cur) =>
-            cur.handle === handle && cur.phase !== 'failed'
-              ? {
-                  ...cur,
-                  phase: 'failed',
-                  stage: 'failed',
-                  error: i18n.t('workbench.launch.ceilingTimeout', { seconds }),
-                  errorCode: cur.errorCode ?? 'claim_timeout',
-                  resolvedAt: Date.now(),
-                }
-              : cur
-          )
+          prev.map((cur) => {
+            if (cur.handle !== handle || cur.phase === 'failed') return cur;
+            // 若会话已在后端清单落地（仅因等待首条真实记录防闪退而暂留首句气泡），绝不误报超时失败
+            if (
+              cur.sessionId &&
+              sessionsRef.current.some((s) => s.session_id === cur.sessionId)
+            ) {
+              return cur;
+            }
+            return {
+              ...cur,
+              phase: 'failed',
+              stage: 'failed',
+              error: i18n.t('workbench.launch.ceilingTimeout', { seconds }),
+              errorCode: cur.errorCode ?? 'claim_timeout',
+              resolvedAt: Date.now(),
+            };
+          })
         );
       }, remaining);
       timers.push(timer);
@@ -695,5 +941,15 @@ export function useSessionLaunch({
   // 主视角 launch：兼容 1.0，多槽位时返回数组首项（最新发起的槽位）
   const launch = launches[0] ?? null;
 
-  return { launch, launches, begin, dismiss };
+  return {
+    launch,
+    launches,
+    begin,
+    dismiss,
+    enqueueFollowUp,
+    removeFollowUp,
+    moveFollowUp,
+    replaceFollowUps,
+    retry,
+  };
 }

@@ -67,6 +67,8 @@ import {
 } from 'lucide-react';
 import { prependRecipeReferences, useSendToSession } from '@/hooks/useSendToSession';
 import { useStopSessionRun } from '@/hooks/useStopSessionRun';
+import type { AttachedDoc, AttachedImage } from '@/hooks/useAttachments';
+import type { LaunchFollowUpDraft } from '@/hooks/useSessionLaunch';
 import type { QueuedMessageItem } from '@/hooks/useSessionQueue';
 import AttachmentStrip from '@/components/ui/AttachmentStrip';
 import PromptComposerBox, {
@@ -132,11 +134,6 @@ export interface ComposerProps {
    */
   trails?: SendTrail[];
   /**
-   * 「↑ … moved up into the conversation · Show」里的 Show：把记录流滚到那句话。
-   * 不给就不画 Show。
-   */
-  onShowInStream?: (recordId: string) => void;
-  /**
    * 人在记录流里圈了一段话、按了「引用」交过来的那一份。
    *
    * `at` 是按下的时刻：同一段话连引两次是两件事，光比文字会把第二次吃掉。落进输入框
@@ -174,9 +171,8 @@ export interface ComposerProps {
    */
   directSend?: { text: string; at: number } | null;
   /**
-   * 输入框上方那一行原地提示，与「↑ … moved up into the conversation · Show」同一个位置、同一种
-   * 写法。起分支之后用它说「已在新会话处理：<标题> · 打开」，起失败时换成失败原因。
-   * 页面切走会话或人点了关闭，页面就把它撤掉。
+   * 输入框上方那一行原地提示。起分支之后用它说「已在新会话处理：<标题> · 打开」，
+   * 起失败时换成失败原因。页面切走会话或人点了关闭，页面就把它撤掉。
    */
   notice?: ComposerNotice | null;
   /**
@@ -230,8 +226,36 @@ export interface ComposerProps {
    * - 'embedded'：用于 VibeTeamingPage 左栏底部等已由外层提供分割线与上下提示行的嵌入容器
    */
   layout?: 'floating' | 'embedded';
-  /** 新建会话提交后的 1–3s 准备空窗期（sessionId 尚为 null）：保持真实输入框可打字草拟，就绪后自动放行。 */
+  /** 新建会话提交后的准备空窗期（sessionId 尚未就绪或尚未落盘）：保持与常规运转态一致，追问 0ms 落入待发队列。 */
   launchPending?: boolean;
+  /** 新建会话启动失败兜底态：保留底部输入框供编辑重发，小人停步静坐。 */
+  launchFailed?: boolean;
+  /** 由外层托管的空窗期预排队追问列表（用于失败保全与原位重试延续）；未传时由组件本地暂存。 */
+  launchFollowUps?: LaunchFollowUpDraft[];
+  /** 空窗期内 0ms 接住追问的回调。 */
+  onEnqueueLaunchFollowUp?: (draft: Omit<LaunchFollowUpDraft, 'id' | 'createdAt'>) => void;
+  /** 空窗期内撤销或编辑回填某条追问的回调。 */
+  onRemoveLaunchFollowUp?: (itemId: string) => void;
+  /** 空窗期内调整追问顺序的回调。 */
+  onMoveLaunchFollowUp?: (itemId: string, direction: 'up' | 'down') => void;
+  /** 编号就绪后向真实队列移交（或异常恢复）时整体更新空窗期追问列表。 */
+  onReplaceLaunchFollowUps?: (items: LaunchFollowUpDraft[]) => void;
+  /** 空窗期尚未拿到 sessionId 时点击「停止」的回调。 */
+  onStopLaunch?: () => void;
+  /** 启动失败后点击「编辑重发」向底部输入框无损回填原话与附件的信号。 */
+  failedLaunchPrefill?: {
+    text: string;
+    images?: AttachedImage[];
+    documents?: AttachedDoc[];
+    at: number;
+  } | null;
+  /** 启动失败态在底部输入框修改后点击发送，触发原位重发。 */
+  onResendFromFailedLaunch?: (draft: {
+    text: string;
+    images: AttachedImage[];
+    documents: AttachedDoc[];
+    skills: string[];
+  }) => Promise<void> | void;
   /** 历史已停用底座归档会话只读态：复用既有中性 ComposerNotice 温和拦截续发与入队，不新增第三套视觉容器。 */
   readOnly?: boolean;
   /** 只读态自定义温和提示文案（缺省时走双语词表默认只读文案）。 */
@@ -376,7 +400,6 @@ export default function Composer({
   deliveredAt,
   outbound = [],
   trails = [],
-  onShowInStream,
   quote = null,
   removeQuoteByMarkId = null,
   onQuotesChange,
@@ -406,6 +429,15 @@ export default function Composer({
   onStopDispatch,
   layout = 'floating',
   launchPending = false,
+  launchFailed = false,
+  launchFollowUps,
+  onEnqueueLaunchFollowUp,
+  onRemoveLaunchFollowUp,
+  onMoveLaunchFollowUp,
+  onReplaceLaunchFollowUps,
+  onStopLaunch,
+  failedLaunchPrefill = null,
+  onResendFromFailedLaunch,
   readOnly = false,
   readOnlyNoticeText = null,
   onOpenRecipeOverlay,
@@ -413,6 +445,8 @@ export default function Composer({
   const { t, i18n } = useTranslation();
   const { familyLabel } = useWorkbenchLabels();
   const blocked = readOnly ? 'workbench.composer.readOnlyDisabledHarness' : blockReason(sessionId);
+  const allowComposerDuringLaunch = Boolean((launchPending || launchFailed) && !readOnly);
+  const isBlocked = Boolean(blocked && !allowComposerDuringLaunch);
   const effectiveNotice: ComposerNotice | null = useMemo(() => {
     if (readOnly) {
       return {
@@ -422,15 +456,25 @@ export default function Composer({
     }
     return notice ?? null;
   }, [notice, readOnly, readOnlyNoticeText, t]);
-  const composerBusy = Boolean(running);
+  const composerBusy = Boolean((running || launchPending) && !launchFailed);
   const [queueError, setQueueError] = useState<string | null>(null);
   const [interruptConfirmOpen, setInterruptConfirmOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
-  const [armedForReady, setArmedForReady] = useState(false);
+  const [localLaunchFollowUps, setLocalLaunchFollowUps] = useState<LaunchFollowUpDraft[]>([]);
+  const localFollowUpSeqRef = useRef(0);
+  const flushingLaunchFollowUpsRef = useRef(false);
+  const [resendingFailed, setResendingFailed] = useState(false);
   const [focusQuoteSignal, setFocusQuoteSignal] = useState<{ id: string; seq: number } | null>(
     null
   );
   const focusQuoteSeqRef = useRef(0);
+  const isControlledLaunchFollowUps = launchFollowUps !== undefined;
+  const effectiveLaunchFollowUps = isControlledLaunchFollowUps
+    ? launchFollowUps
+    : localLaunchFollowUps;
+  const isCircuitBreakerPaused = Boolean(
+    queueSuspended && isQueueCircuitBreakerBlockReason(queueBlockReason)
+  );
   const humanQueueItems = useMemo(
     () =>
       queueItems.filter((item) => {
@@ -512,7 +556,13 @@ export default function Composer({
   }, [composerBusy, hasDraft, interruptConfirmOpen]);
 
   const handleStopRun = useCallback(async () => {
-    if (!sessionId || stopping) return;
+    if (stopping) return;
+    if (!sessionId) {
+      if (launchPending) {
+        onStopLaunch?.();
+      }
+      return;
+    }
     setQueueError(null);
     const next = await runStopSession(true);
     if (next === 'stopped' || next === 'absent') {
@@ -520,16 +570,108 @@ export default function Composer({
     } else if (next === 'failed') {
       setQueueError(t('workbench.composer.stopFailed'));
     }
-  }, [sessionId, stopping, runStopSession, onStopped, t]);
+  }, [sessionId, launchPending, onStopLaunch, stopping, runStopSession, onStopped, t]);
 
-  const showStopOnly = Boolean(composerBusy && !hasDraft && !sending && !blocked && !launchPending);
+  const showStopOnly = Boolean(
+    !launchFailed && composerBusy && !hasDraft && !sending && !isBlocked
+  );
   const canEnqueue = Boolean(!blocked && sessionId && onEnqueue && hasDraft);
-  const primaryCanSubmit = launchPending
-    ? hasDraft
-    : composerBusy && onEnqueue
-      ? canEnqueue
-      : canSend;
-  const primarySubmitting = launchPending ? false : composerBusy && onEnqueue ? false : sending;
+  const primaryCanSubmit = launchFailed
+    ? Boolean(hasDraft && !resendingFailed && onResendFromFailedLaunch)
+    : launchPending
+      ? hasDraft
+      : composerBusy && onEnqueue
+        ? canEnqueue
+        : canSend;
+  const primarySubmitting = launchFailed
+    ? resendingFailed
+    : launchPending
+      ? false
+      : composerBusy && onEnqueue
+        ? false
+        : sending;
+
+  const appendLaunchFollowUp = useCallback(
+    (draft: Omit<LaunchFollowUpDraft, 'id' | 'createdAt'>) => {
+      if (onEnqueueLaunchFollowUp) {
+        onEnqueueLaunchFollowUp(draft);
+        return;
+      }
+      localFollowUpSeqRef.current += 1;
+      const nextItem: LaunchFollowUpDraft = {
+        ...draft,
+        id: `local-launch-followup-${Date.now()}-${localFollowUpSeqRef.current}`,
+        createdAt: Date.now(),
+      };
+      setLocalLaunchFollowUps((prev) => [...prev, nextItem]);
+    },
+    [onEnqueueLaunchFollowUp]
+  );
+
+  const removeLaunchFollowUp = useCallback(
+    (itemId: string) => {
+      if (onRemoveLaunchFollowUp) {
+        onRemoveLaunchFollowUp(itemId);
+        return;
+      }
+      setLocalLaunchFollowUps((prev) => prev.filter((item) => item.id !== itemId));
+    },
+    [onRemoveLaunchFollowUp]
+  );
+
+  const moveLaunchFollowUp = useCallback(
+    (itemId: string, direction: 'up' | 'down') => {
+      if (onMoveLaunchFollowUp) {
+        onMoveLaunchFollowUp(itemId, direction);
+        return;
+      }
+      setLocalLaunchFollowUps((prev) => {
+        const idx = prev.findIndex((item) => item.id === itemId);
+        if (idx < 0) return prev;
+        const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+        const next = [...prev];
+        const [moved] = next.splice(idx, 1);
+        next.splice(targetIdx, 0, moved);
+        return next;
+      });
+    },
+    [onMoveLaunchFollowUp]
+  );
+
+  const replaceLaunchFollowUps = useCallback(
+    (items: LaunchFollowUpDraft[]) => {
+      if (onReplaceLaunchFollowUps) {
+        onReplaceLaunchFollowUps(items);
+        return;
+      }
+      setLocalLaunchFollowUps(items);
+    },
+    [onReplaceLaunchFollowUps]
+  );
+
+  const handleEditQueueEntry = useCallback(
+    (item: {
+      kind: 'session' | 'launch';
+      id: string;
+      text: string;
+    }) => {
+      const restored = stripTextQuoteBlocks(item.text || '').trim();
+      if (restored) {
+        const existing = textRef.current;
+        const nextText = existing.trim() ? `${existing}\n${restored}` : restored;
+        caretTo.current = nextText.length;
+        textRef.current = nextText;
+        setText(nextText);
+      }
+      if (item.kind === 'launch') {
+        removeLaunchFollowUp(item.id);
+      } else {
+        void onRemoveQueueItem?.(item.id);
+      }
+    },
+    [setText, removeLaunchFollowUp, onRemoveQueueItem]
+  );
 
   const handleEnqueue = useCallback(async () => {
     if (!sessionId || !onEnqueue || !hasDraft) return;
@@ -613,8 +755,76 @@ export default function Composer({
   ]);
 
   const handlePrimarySubmit = useCallback(async () => {
+    if (launchFailed) {
+      if (!hasDraft || !onResendFromFailedLaunch || resendingFailed) return;
+      const rawDraftText = text.trim();
+      const draftQuotes = [...quotes];
+      const draftRecipes = [...pickedRecipes];
+      const draftText = prependRecipeReferences(
+        serializeQuotesWithPrompt(draftQuotes, rawDraftText),
+        draftRecipes
+      );
+      const draftImages = [...images];
+      const draftDocs = [...documents];
+      const draftSkills = [...picked];
+      const draftEmployees = [...pickedEmployees];
+      setResendingFailed(true);
+      setPackedBanner(null);
+      setText('');
+      textRef.current = '';
+      clearQuotes();
+      for (const sk of draftSkills) removeSkill(sk.name);
+      for (const emp of draftEmployees) removeEmployee(emp.member_post_id);
+      for (const rec of draftRecipes) removeRecipe(rec.name);
+      for (const im of draftImages) removeImage(im.id);
+      for (const doc of draftDocs) removeDocument(doc.id);
+      try {
+        await onResendFromFailedLaunch({
+          text: draftText,
+          images: draftImages,
+          documents: draftDocs,
+          skills: draftSkills.map((s) => s.name),
+        });
+      } catch {
+        if (!textRef.current.trim()) {
+          setText(rawDraftText);
+        }
+        restoreAttachments(draftImages, draftDocs);
+      } finally {
+        setResendingFailed(false);
+      }
+      return;
+    }
     if (launchPending) {
-      if (hasDraft) setArmedForReady(true);
+      if (!hasDraft) return;
+      const rawDraftText = text.trim();
+      const draftQuotes = [...quotes];
+      const draftRecipes = [...pickedRecipes];
+      const draftText = prependRecipeReferences(
+        serializeQuotesWithPrompt(draftQuotes, rawDraftText),
+        draftRecipes
+      );
+      const draftImages = [...images];
+      const draftDocs = [...documents];
+      const draftSkills = [...picked];
+      const draftEmployees = [...pickedEmployees];
+      setQueueError(null);
+      setPackedBanner(null);
+      setText('');
+      textRef.current = '';
+      clearQuotes();
+      for (const sk of draftSkills) removeSkill(sk.name);
+      for (const emp of draftEmployees) removeEmployee(emp.member_post_id);
+      for (const rec of draftRecipes) removeRecipe(rec.name);
+      for (const im of draftImages) removeImage(im.id);
+      for (const doc of draftDocs) removeDocument(doc.id);
+      appendLaunchFollowUp({
+        text: draftText,
+        images: draftImages.map((im) => im.dataUrl),
+        documents: draftDocs.map((d) => ({ name: d.name, data: d.dataUrl })),
+        skills: draftSkills.map((s) => s.name),
+        employees: draftEmployees.map((e) => e.member_post_id),
+      });
       return;
     }
     if (composerBusy && onEnqueue) {
@@ -622,23 +832,96 @@ export default function Composer({
       return;
     }
     await send(composerBusy ? { wait: false } : { wait: true });
-  }, [launchPending, hasDraft, composerBusy, onEnqueue, handleEnqueue, send]);
+  }, [
+    launchFailed,
+    hasDraft,
+    onResendFromFailedLaunch,
+    resendingFailed,
+    launchPending,
+    text,
+    quotes,
+    pickedRecipes,
+    images,
+    documents,
+    picked,
+    pickedEmployees,
+    setText,
+    clearQuotes,
+    removeSkill,
+    removeEmployee,
+    removeRecipe,
+    removeImage,
+    removeDocument,
+    restoreAttachments,
+    appendLaunchFollowUp,
+    composerBusy,
+    onEnqueue,
+    handleEnqueue,
+    send,
+  ]);
 
-  // 编号就绪（退出 launchPending 且拿到真 sessionId）后，若用户空窗期已点发送则自动放行（或接入 Next Task 排队）
+  // 正式会话编号就绪（退出 launchPending）后，将启动空窗期接住的追问按 FIFO 顺序无损衔接入真实待发队列
   useEffect(() => {
-    if (!launchPending && sessionId && armedForReady) {
-      setArmedForReady(false);
-      if (hasDraft) {
-        void handlePrimarySubmit();
+    if (launchPending || launchFailed || !sessionId || !onEnqueue) return;
+    if (effectiveLaunchFollowUps.length === 0 || flushingLaunchFollowUpsRef.current) return;
+    flushingLaunchFollowUpsRef.current = true;
+    const batch = [...effectiveLaunchFollowUps];
+    void (async () => {
+      let remaining = [...batch];
+      try {
+        for (const item of batch) {
+          remaining = remaining.filter((x) => x.id !== item.id);
+          replaceLaunchFollowUps(remaining);
+          try {
+            if (item.employees.length > 0) {
+              await onEnqueue(
+                item.text,
+                item.images,
+                item.documents,
+                item.skills,
+                item.employees
+              );
+            } else {
+              await onEnqueue(item.text, item.images, item.documents, item.skills);
+            }
+          } catch {
+            // 若后端尚有极短瞬态竞态，恢复未成功入队的追问，确保零丢字
+            replaceLaunchFollowUps([item, ...remaining]);
+            break;
+          }
+        }
+      } finally {
+        flushingLaunchFollowUpsRef.current = false;
       }
-    }
-  }, [launchPending, sessionId, armedForReady, hasDraft, handlePrimarySubmit]);
+    })();
+  }, [
+    launchPending,
+    launchFailed,
+    sessionId,
+    onEnqueue,
+    effectiveLaunchFollowUps,
+    replaceLaunchFollowUps,
+  ]);
 
+  // 启动失败后点击「编辑重发」无损回填原话与附件至底部输入框并自动聚焦
+  const lastFailedPrefillAt = useRef(0);
+  const failedPrefillAt = failedLaunchPrefill?.at ?? 0;
   useEffect(() => {
-    if (!launchPending && !sessionId) {
-      setArmedForReady(false);
+    if (!failedLaunchPrefill || !failedPrefillAt || lastFailedPrefillAt.current === failedPrefillAt) {
+      return;
     }
-  }, [launchPending, sessionId]);
+    lastFailedPrefillAt.current = failedPrefillAt;
+    const prefillText = failedLaunchPrefill.text ?? '';
+    caretTo.current = prefillText.length;
+    textRef.current = prefillText;
+    setText(prefillText);
+    if (failedLaunchPrefill.images?.length || failedLaunchPrefill.documents?.length) {
+      restoreAttachments(
+        failedLaunchPrefill.images ?? [],
+        failedLaunchPrefill.documents ?? []
+      );
+    }
+  }, [failedLaunchPrefill, failedPrefillAt, setText, restoreAttachments]);
 
   const handleExecuteInterrupt = useCallback(async () => {
     if (!composerBusy || !hasDraft || sending) return;
@@ -687,40 +970,6 @@ export default function Composer({
   const [dragging, setDragging] = useState(false);
   const attachCount = images.length + documents.length;
   const trailOf = new Map(trails.map((tr) => [tr.id, tr]));
-  /**
-   * 气泡全部落进记录流之后，输入框上方留一行交代它们去了哪。
-   *
-   * 数的是**这一批**：从上一次输入框上方空着算起发出的那几句。下一次发送或换会话时
-   * 这一行消失——那时上方又有了新的气泡，或者说的已是另一场。
-   */
-  const [movedUp, setMovedUp] = useState<string[]>([]);
-  const batch = useRef<string[]>([]);
-  const outboundIds = outbound.map((m) => m.id).join(',');
-  // 换会话先清——这一条必须排在下面那条前面：挂载那一拍两条都跑，排在后面会把刚记下的
-  // 这一批一起清掉
-  useEffect(() => {
-    batch.current = [];
-    setMovedUp([]);
-  }, [sessionId]);
-  useEffect(() => {
-    if (outbound.length) {
-      if (!batch.current.length) setMovedUp([]);
-      for (const m of outbound) if (!batch.current.includes(m.id)) batch.current.push(m.id);
-      return;
-    }
-    if (!batch.current.length) return;
-    const landed = batch.current.filter((id) => {
-      const tr = trails.find((x) => x.id === id);
-      return tr && tr.recordId && tr.steps.failed === undefined && !tr.expired;
-    });
-    batch.current = [];
-    setMovedUp(landed);
-    // 只在气泡清单变化时判一次；进度随后的变化不该让这一行闪
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [outboundIds]);
-  const movedTarget = movedUp
-    .map((id) => trails.find((tr) => tr.id === id)?.recordId)
-    .find((rid): rid is string => Boolean(rid));
   /** 刚失败的那一份：报错条里画它的步骤链。 */
   const failedTrail = error
     ? [...trails].reverse().find((tr) => tr.steps.failed !== undefined)
@@ -867,10 +1116,32 @@ export default function Composer({
     (e: DragEvent<HTMLDivElement>) => {
       e.preventDefault();
       setDragging(false);
-      if (blocked && !launchPending) return;
+      if (isBlocked) return;
       takeFiles(e.dataTransfer?.files ?? null);
     },
-    [blocked, launchPending, takeFiles]
+    [isBlocked, takeFiles]
+  );
+
+  const displayedQueueRows = useMemo(
+    () => [
+      ...humanQueueItems.map((item) => ({
+        kind: 'session' as const,
+        id: item.id,
+        text: item.text,
+        skills: item.skills,
+        attachments: item.attachments,
+        optimistic: Boolean(item.optimistic),
+      })),
+      ...effectiveLaunchFollowUps.map((item) => ({
+        kind: 'launch' as const,
+        id: item.id,
+        text: item.text,
+        skills: item.skills,
+        attachments: item.images.length + item.documents.length,
+        optimistic: false,
+      })),
+    ],
+    [humanQueueItems, effectiveLaunchFollowUps]
   );
 
   const isFloating = layout === 'floating';
@@ -881,7 +1152,7 @@ export default function Composer({
       data-layout={layout}
       onDragOver={(e) => {
         e.preventDefault();
-        if (!blocked || launchPending) setDragging(true);
+        if (!isBlocked) setDragging(true);
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
@@ -898,7 +1169,7 @@ export default function Composer({
 
       {/* 输入框跟上面的记录流同宽、同边距：两者共享 --detail-gutter-l/r 与 --stream-sbw，在 960px 居中阅读列内齐平。 */}
       <div className="wb-composer-inner mx-auto flex w-full max-w-[960px] min-w-0 flex-col gap-2">
-        {blocked && !launchPending ? (
+        {isBlocked && blocked ? (
           <p
             data-testid="composer-blocked"
             className="rounded-[8px] bg-bg-subtle px-3 py-2 text-[12px] text-text-secondary"
@@ -962,9 +1233,9 @@ export default function Composer({
           </div>
         ) : null}
 
-        {/* 会话自有消息队列：只要存在人类排队任务即始终展示（包括空闲态切回时），
-            物理隔离纯异步回执块，避免切换会话后排队任务隐身不可见。 */}
-        {humanQueueItems.length > 0 ? (
+        {/* 会话自有消息队列（含启动空窗期 0ms 接住的追问草稿）：实态落位、零转圈、零「入队中…」与虚化，
+            支持编辑回填、撤销与多条调序，并与下方走动小人保持足够净空。 */}
+        {!launchFailed && displayedQueueRows.length > 0 ? (
           <div
             data-testid="session-message-queue"
             data-blocked-by-card={queueBlockedByCard ? 'yes' : 'no'}
@@ -973,16 +1244,13 @@ export default function Composer({
             className="nt-queue-bar"
           >
             <div className="nt-queue-head">
-              <div className="flex min-w-0 items-center gap-1.5">
+              <div className="flex min-w-0 items-center gap-2">
                 <span className="nt-queue-title">
                   <ListOrdered size={13} className="shrink-0 text-text-secondary" />
                   <span>{t('workbench.queue.title')}</span>
                 </span>
-                <span
-                  data-testid="session-queue-count"
-                  className="shrink-0 text-[12px] font-medium text-text-secondary"
-                >
-                  {t('workbench.queue.countShort', { n: humanQueueItems.length })}
+                <span data-testid="session-queue-count" className="nt-queue-cnt">
+                  {displayedQueueRows.length}
                 </span>
               </div>
               <span
@@ -993,9 +1261,7 @@ export default function Composer({
               >
                 {queueBlockedByCard || queueSuspended ? (
                   <ShieldAlert size={12} className="shrink-0 text-accent-warning" />
-                ) : (
-                  <Clock size={12} className="shrink-0 text-text-muted" />
-                )}
+                ) : null}
                 <span className="truncate">
                   {queueBlockedByCard
                     ? t('workbench.queue.blockedByCard')
@@ -1009,47 +1275,53 @@ export default function Composer({
             </div>
 
             <div className="nt-queue-items">
-              {humanQueueItems.map((item, idx) => {
-                const isOptimistic = Boolean(item.optimistic);
+              {displayedQueueRows.map((row, idx) => {
                 const settledCount = humanQueueItems.filter((it) => !it.optimistic).length;
+                const launchIdx =
+                  row.kind === 'launch'
+                    ? effectiveLaunchFollowUps.findIndex((it) => it.id === row.id)
+                    : -1;
+                const canMoveSession =
+                  row.kind === 'session' &&
+                  !row.optimistic &&
+                  Boolean(onMoveQueueItem) &&
+                  settledCount > 1;
+                const canMoveLaunch =
+                  row.kind === 'launch' && effectiveLaunchFollowUps.length > 1;
+                const canEdit =
+                  !isCircuitBreakerPaused &&
+                  (row.kind === 'launch' || Boolean(onRemoveQueueItem));
+                const canRemove = row.kind === 'launch' || Boolean(onRemoveQueueItem);
                 return (
-                <div
-                  key={item.id}
-                  data-testid="session-queue-item"
-                  data-task-kind="human"
-                  data-earliest={idx === 0 ? 'yes' : 'no'}
-                  data-optimistic={isOptimistic ? 'yes' : 'no'}
-                  className={`nt-queue-item${isOptimistic ? ' opacity-75' : ''}`}
-                >
-                  <span className="nt-queue-idx">#{idx + 1}</span>
-                  {item.skills?.map((name) => (
-                    <span
-                      key={name}
-                      className="shrink-0 font-mono text-[11px] text-text-secondary"
-                    >
-                      /{name}
+                  <div
+                    key={row.id}
+                    data-testid="session-queue-item"
+                    data-task-kind="human"
+                    data-earliest={idx === 0 ? 'yes' : 'no'}
+                    data-optimistic={row.optimistic ? 'yes' : 'no'}
+                    data-launch-followup={row.kind === 'launch' ? 'yes' : 'no'}
+                    className="nt-queue-item"
+                  >
+                    <span className="nt-queue-idx">#{idx + 1}</span>
+                    {row.skills?.map((name) => (
+                      <span
+                        key={name}
+                        className="shrink-0 font-mono text-[11px] text-text-secondary"
+                      >
+                        /{name}
+                      </span>
+                    ))}
+                    <span className="nt-queue-text">
+                      {(row.text ? stripTextQuoteBlocks(row.text) : '') ||
+                        (row.skills?.length ? '' : t('workbench.composer.attachmentsOnly'))}
                     </span>
-                  ))}
-                  <span className="nt-queue-text">
-                    {(item.text ? stripTextQuoteBlocks(item.text) : '') ||
-                      (item.skills?.length ? '' : t('workbench.composer.attachmentsOnly'))}
-                  </span>
-                  {item.attachments > 0 ? (
-                    <span className="shrink-0 text-[11px] text-text-muted">
-                      {t('workbench.composer.outboundAttachments', { n: item.attachments })}
-                    </span>
-                  ) : null}
-                  {isOptimistic ? (
-                    <span
-                      data-testid="session-queue-optimistic-status"
-                      className="flex shrink-0 items-center gap-1 text-[11px] text-text-muted"
-                    >
-                      <Loader2 size={11} className="shrink-0 animate-spin" />
-                      <span>{t('workbench.queue.enqueuing')}</span>
-                    </span>
-                  ) : (
-                    <>
-                      {onMoveQueueItem && settledCount > 1 ? (
+                    {row.attachments > 0 ? (
+                      <span className="shrink-0 text-[11px] text-text-muted">
+                        {t('workbench.composer.outboundAttachments', { n: row.attachments })}
+                      </span>
+                    ) : null}
+                    <div className="nt-queue-acts">
+                      {canMoveSession ? (
                         <div className="flex shrink-0 items-center gap-0.5">
                           <button
                             type="button"
@@ -1057,8 +1329,8 @@ export default function Composer({
                             disabled={idx === 0}
                             title={t('workbench.queue.moveUp')}
                             aria-label={t('workbench.queue.moveUp')}
-                            onClick={() => void onMoveQueueItem(item.id, 'up')}
-                            className="flex h-5 w-5 items-center justify-center rounded-[4px] text-text-muted hover:bg-bg-hover hover:text-text-primary disabled:opacity-30"
+                            onClick={() => void onMoveQueueItem?.(row.id, 'up')}
+                            className="nt-queue-btn is-icon"
                           >
                             <ArrowUp size={11} />
                           </button>
@@ -1068,29 +1340,77 @@ export default function Composer({
                             disabled={idx === settledCount - 1}
                             title={t('workbench.queue.moveDown')}
                             aria-label={t('workbench.queue.moveDown')}
-                            onClick={() => void onMoveQueueItem(item.id, 'down')}
-                            className="flex h-5 w-5 items-center justify-center rounded-[4px] text-text-muted hover:bg-bg-hover hover:text-text-primary disabled:opacity-30"
+                            onClick={() => void onMoveQueueItem?.(row.id, 'down')}
+                            className="nt-queue-btn is-icon"
+                          >
+                            <ArrowDown size={11} />
+                          </button>
+                        </div>
+                      ) : canMoveLaunch ? (
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            data-testid={`session-queue-up-${idx}`}
+                            disabled={launchIdx <= 0}
+                            title={t('workbench.queue.moveUp')}
+                            aria-label={t('workbench.queue.moveUp')}
+                            onClick={() => moveLaunchFollowUp(row.id, 'up')}
+                            className="nt-queue-btn is-icon"
+                          >
+                            <ArrowUp size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`session-queue-down-${idx}`}
+                            disabled={launchIdx >= effectiveLaunchFollowUps.length - 1}
+                            title={t('workbench.queue.moveDown')}
+                            aria-label={t('workbench.queue.moveDown')}
+                            onClick={() => moveLaunchFollowUp(row.id, 'down')}
+                            className="nt-queue-btn is-icon"
                           >
                             <ArrowDown size={11} />
                           </button>
                         </div>
                       ) : null}
-                      {onRemoveQueueItem ? (
+                      {canEdit ? (
+                        <button
+                          type="button"
+                          data-testid="session-queue-edit"
+                          title={t('workbench.queue.edit')}
+                          aria-label={t('workbench.queue.edit')}
+                          onClick={() =>
+                            handleEditQueueEntry({
+                              kind: row.kind,
+                              id: row.id,
+                              text: row.text,
+                            })
+                          }
+                          className="nt-queue-btn"
+                        >
+                          <span>{t('workbench.queue.edit')}</span>
+                        </button>
+                      ) : null}
+                      {canRemove ? (
                         <button
                           type="button"
                           data-testid="session-queue-delete"
                           title={t('workbench.queue.remove')}
                           aria-label={t('workbench.queue.remove')}
-                          onClick={() => void onRemoveQueueItem(item.id)}
-                          className="nt-queue-rm"
+                          onClick={() => {
+                            if (row.kind === 'launch') {
+                              removeLaunchFollowUp(row.id);
+                            } else {
+                              void onRemoveQueueItem?.(row.id);
+                            }
+                          }}
+                          className="nt-queue-btn nt-queue-rm"
                         >
                           <Trash2 size={11} />
                           <span>{t('workbench.queue.remove')}</span>
                         </button>
                       ) : null}
-                    </>
-                  )}
-                </div>
+                    </div>
+                  </div>
                 );
               })}
             </div>
@@ -1182,33 +1502,6 @@ export default function Composer({
               );
             })}
           </div>
-        ) : movedUp.length ? (
-          <p
-            data-testid="composer-moved-up"
-            className="flex items-center gap-1.5 text-[11px] text-text-muted"
-          >
-            <ArrowUp size={12} className="shrink-0" />
-            <span>
-              {movedUp.length === 1
-                ? t('workbench.composer.movedUpOne')
-                : movedUp.length === 2
-                  ? t('workbench.composer.movedUpBoth')
-                  : t('workbench.composer.movedUpMany', { n: movedUp.length })}
-            </span>
-            {onShowInStream && movedTarget ? (
-              <>
-                <span aria-hidden>·</span>
-                <button
-                  type="button"
-                  data-testid="composer-moved-up-show"
-                  onClick={() => onShowInStream(movedTarget)}
-                  className="text-text-secondary underline-offset-2 hover:text-text-primary hover:underline"
-                >
-                  {t('workbench.composer.show')}
-                </button>
-              </>
-            ) : null}
-          </p>
         ) : null}
 
         {/* 单一提示槽位（R3-C1 / P0-3）：若上方已有直发或停止错误条，严禁叠出第二条 error 态 ComposerNotice */}
@@ -1308,19 +1601,6 @@ export default function Composer({
           </div>
         ) : null}
 
-        {launchPending ? (
-          <div className="cbox-launch-hint" data-testid="composer-launch-wait-hint">
-            <span className="l">
-              <Loader2 size={12} className="shrink-0 animate-spin text-text-muted" />
-              <span>
-                {armedForReady
-                  ? t('workbench.launch.composerDraftReadyHint')
-                  : t('workbench.launch.composerWaitHint')}
-              </span>
-            </span>
-          </div>
-        ) : null}
-
         <PromptComposerBox
           variant="compact"
           minLines={1}
@@ -1331,7 +1611,7 @@ export default function Composer({
           hideSubmitButton={showStopOnly}
           topEdgeOverlay={
             <LineWalker
-              walking={running || sending || launchPending}
+              walking={Boolean((running || sending || launchPending) && !launchFailed)}
               insetClass={isExpanded ? 'inset-x-4' : 'inset-x-6'}
             />
           }
@@ -1359,23 +1639,21 @@ export default function Composer({
           submitting={primarySubmitting}
           onSubmit={handlePrimarySubmit}
           onCancel={interruptConfirmOpen ? () => setInterruptConfirmOpen(false) : undefined}
-          disabled={Boolean(blocked && !launchPending)}
+          disabled={isBlocked}
           placeholder={
-            launchPending
-              ? t('workbench.launch.composerDraftPlaceholder')
-              : blocked
-                ? ''
-                : composerBusy
-                  ? family
-                    ? t('workbench.composer.placeholderBusyWithFamily', {
-                        family: familyLabel(family),
-                      })
-                    : t('workbench.composer.placeholderBusy')
-                  : family
-                    ? t('workbench.composer.placeholderWithFamily', {
-                        family: familyLabel(family),
-                      })
-                    : t('workbench.composer.placeholder')
+            isBlocked
+              ? ''
+              : composerBusy
+                ? family
+                  ? t('workbench.composer.placeholderBusyWithFamily', {
+                      family: familyLabel(family),
+                    })
+                  : t('workbench.composer.placeholderBusy')
+                : family
+                  ? t('workbench.composer.placeholderWithFamily', {
+                      family: familyLabel(family),
+                    })
+                  : t('workbench.composer.placeholder')
           }
           idPrefix="composer"
           menuPlacement="above"
@@ -1454,7 +1732,7 @@ export default function Composer({
                   )}
                   <span>{stopping ? t('workbench.composer.stopping') : t('workbench.composer.stop')}</span>
                 </button>
-              ) : composerBusy && hasDraft && !sending && !blocked ? (
+              ) : composerBusy && hasDraft && !sending && !blocked && !launchPending && !launchFailed ? (
                 <button
                   type="button"
                   data-testid="composer-interrupt-btn"
@@ -1491,19 +1769,15 @@ export default function Composer({
             </>
           }
           submitLabel={
-            launchPending
-              ? t('workbench.launch.composerWaitBtn')
-              : composerBusy
-                ? t('workbench.composer.queueNextTask')
-                : t('workbench.composer.send')
+            composerBusy && !launchFailed
+              ? t('workbench.composer.queueNextTask')
+              : t('workbench.composer.send')
           }
           submittingLabel={t('workbench.composer.sending')}
           submitAriaLabel={
-            launchPending
-              ? t('workbench.launch.composerWaitBtn')
-              : composerBusy
-                ? t('workbench.composer.queueNextTask')
-                : t('workbench.composer.send')
+            composerBusy && !launchFailed
+              ? t('workbench.composer.queueNextTask')
+              : t('workbench.composer.send')
           }
           submitTestId="composer-send"
         />

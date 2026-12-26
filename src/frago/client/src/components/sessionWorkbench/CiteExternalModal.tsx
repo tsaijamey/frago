@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, Globe, X } from 'lucide-react';
 import type { CiteDefinition } from '@/components/ui/citations';
@@ -17,7 +18,7 @@ export default function CiteExternalModal({ def, onClose }: CiteExternalModalPro
     onClose();
   };
 
-  return (
+  const modalNode = (
     <div
       className="cite-ext-modal-bd open"
       data-testid="cite-ext-modal"
@@ -87,4 +88,8 @@ export default function CiteExternalModal({ def, onClose }: CiteExternalModalPro
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(modalNode, document.body)
+    : modalNode;
 }

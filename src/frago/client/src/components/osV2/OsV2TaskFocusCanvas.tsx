@@ -12,8 +12,16 @@
  *   队列与底部输入区五处严格同频，绝不闪现「已完成」或裸露 UUID。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -46,10 +54,10 @@ import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { useUIStore } from '@/stores/uiStore';
 import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
 import {
-  computeLaunchElapsedMs,
   extractLaunchPromptPreview,
-  formatLaunchClock,
+  formatLaunchShortCwd,
 } from '@/utils/launchCopy';
+import type { AttachedDoc, AttachedImage } from '@/hooks/useAttachments';
 import { revealSessionPath } from '@/api';
 import {
   activityTs,
@@ -57,7 +65,7 @@ import {
   type WorkbenchSession,
 } from '@/hooks/useWorkbenchSessions';
 import { trailSettled, useWorkbenchRecords } from '@/hooks/useWorkbenchRecords';
-import type { SessionLaunch } from '@/hooks/useSessionLaunch';
+import type { LaunchFollowUpDraft, SessionLaunch } from '@/hooks/useSessionLaunch';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionDispatches } from '@/hooks/useSessionDispatches';
@@ -65,14 +73,25 @@ import { useSessionChildren } from '@/hooks/useSessionChildren';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
 import { useSessionObserver } from '@/hooks/useSessionObserver';
 import { useSessionFiles } from '@/hooks/useSessionFiles';
+import { useSessionMarksAndBranch } from '@/hooks/useSessionMarksAndBranch';
 import { formatHarnessDisplayName, formatModelDisplayName } from '@/utils/dispatchRecords';
 import { DecisionCardContext } from '@/components/sessionWorkbench/DecisionCard';
 import RecordStream from '@/components/sessionWorkbench/RecordStream';
+import CiteDrawer, { type CiteDrawerTarget } from '@/components/sessionWorkbench/CiteDrawer';
 import Composer from '@/components/sessionWorkbench/Composer';
 import SessionFiles from '@/components/sessionWorkbench/SessionFiles';
-import FileViewer from '@/components/sessionWorkbench/FileViewer';
+import FileViewer, { type FileEditSendPayload } from '@/components/sessionWorkbench/FileViewer';
+import StackPopover, { StackUndoToast } from '@/components/sessionWorkbench/StackPopover';
+import {
+  CITE_DRAWER_STANDARD_PCT,
+  CITE_DRAWER_WIDE_PCT,
+  CITE_DRAWER_WIDE_THRESHOLD_PCT,
+  computeDetailTrack,
+  computeResizedCiteDrawerPct,
+  readStoredCiteDrawerWidthPct,
+  writeStoredCiteDrawerWidthPct,
+} from '@/components/sessionWorkbench/SessionWorkbenchPage';
 import { sessionLifecycleOf, shortAge } from '@/components/sessionWorkbench/SessionItem';
-import { OsV2L3WarmingCard } from './OsV2LaunchUI';
 import { cleanV2SessionTitle, isV2SessionRunning } from './osV2Logic';
 
 export interface OsV2ReturnParentInfo {
@@ -83,38 +102,35 @@ export interface OsV2ReturnParentInfo {
 }
 
 export interface OsV2TaskFocusCanvasProps {
-  sessionId: string;
+  sessionId: string | null;
   session: WorkbenchSession | null;
   siblingSessions: WorkbenchSession[];
   isIndependent: boolean;
   pendingLaunch?: SessionLaunch | null;
+  onRetryLaunch?: () => void;
   onDismissLaunch?: () => void;
   onEditRetryLaunch?: () => void;
+  onEnqueueLaunchFollowUp?: (draft: Omit<LaunchFollowUpDraft, 'id' | 'createdAt'>) => void;
+  onRemoveLaunchFollowUp?: (itemId: string) => void;
+  onMoveLaunchFollowUp?: (itemId: string, direction: 'up' | 'down') => void;
+  onReplaceLaunchFollowUps?: (items: LaunchFollowUpDraft[]) => void;
+  onResendFromFailedLaunch?: (draft: {
+    text: string;
+    images: AttachedImage[];
+    documents: AttachedDoc[];
+    skills: string[];
+  }) => Promise<void> | void;
   onRecordsChange?: (sessionId: string | null, count: number) => void;
   onSelectSibling: (sessionId: string) => void;
+  /** 跨员工感知的会话跳转（分支「打开」与「带回主线」）；未传时回落至 onSelectSibling。 */
+  onOpenSession?: (sessionId: string) => void;
+  /** 分支发起/收口后通知外层刷新员工与会话清单。 */
+  onSessionsChanged?: () => void;
   onSelectChildSession?: (sessionId: string, dispatch?: DispatchRunProjection) => void;
   returnToParent?: OsV2ReturnParentInfo | null;
   onReturnToParent?: () => void;
   initialScrollTop?: number | null;
   onSessionReplied?: (sessionId: string) => void;
-}
-
-/**
- * 独立预热计时叶子组件：将 1s setInterval 隔离在最小文本节点内，彻底消除 OsV2TaskFocusCanvas 顶层整树每秒重渲染。
- */
-function WarmingClockBadge({ pendingLaunch }: { pendingLaunch: SessionLaunch }) {
-  const [warmNow, setWarmNow] = useState(() => Date.now());
-  useEffect(() => {
-    setWarmNow(Date.now());
-    const id = setInterval(() => setWarmNow(Date.now()), 1_000);
-    return () => clearInterval(id);
-  }, [pendingLaunch.handle]);
-
-  return (
-    <span className="v2-l3-warm-clock" data-testid="v2-l3-head-time">
-      {formatLaunchClock(computeLaunchElapsedMs(pendingLaunch, warmNow))}
-    </span>
-  );
 }
 
 export default function OsV2TaskFocusCanvas({
@@ -123,10 +139,18 @@ export default function OsV2TaskFocusCanvas({
   siblingSessions,
   isIndependent,
   pendingLaunch = null,
+  onRetryLaunch,
   onDismissLaunch,
   onEditRetryLaunch,
+  onEnqueueLaunchFollowUp,
+  onRemoveLaunchFollowUp,
+  onMoveLaunchFollowUp,
+  onReplaceLaunchFollowUps,
+  onResendFromFailedLaunch,
   onRecordsChange,
   onSelectSibling,
+  onOpenSession,
+  onSessionsChanged,
   onSelectChildSession,
   returnToParent = null,
   onReturnToParent,
@@ -161,7 +185,13 @@ export default function OsV2TaskFocusCanvas({
   );
 
   const baseRunning = projectedSession ? isV2SessionRunning(projectedSession) : false;
-  const live = projectedSession ? isSessionAlive(projectedSession) || baseRunning : true;
+  const launchFailed = Boolean(pendingLaunch && pendingLaunch.phase === 'failed');
+  const isLaunchActive = Boolean(pendingLaunch && pendingLaunch.phase !== 'failed');
+  // 只要启动尚未落盘首条真实记录，即保持记录流 live 轮询/推送，杜绝「列表先到但记录流停更导致首句挂死」
+  const live = Boolean(
+    (projectedSession ? isSessionAlive(projectedSession) || baseRunning : isLaunchActive) ||
+      isLaunchActive
+  );
 
   const {
     records,
@@ -179,18 +209,40 @@ export default function OsV2TaskFocusCanvas({
   } = useWorkbenchRecords(sessionId, { live });
 
   // 双保险防跨会话串流
-  const scopedRecords = recordsSessionId === sessionId ? records : [];
+  const scopedRecords = sessionId && recordsSessionId === sessionId ? records : [];
 
   useEffect(() => {
     onRecordsChange?.(recordsSessionId, scopedRecords.length);
   }, [recordsSessionId, scopedRecords.length, onRecordsChange]);
 
-  // 预热空窗统一判定：新会话刚认领切入 L3、尚未刷进全量列表（projectedSession 为空）时，五处同频按 warming 渲染
-  const isWarming = Boolean(
-    pendingLaunch && pendingLaunch.phase !== 'failed' && !projectedSession
-  );
+  // 启动空窗统一判定：新会话刚发起或刚认领、尚未刷进全量列表（projectedSession 为空）时，与常规运转态完全对齐
+  const isWarming = Boolean(isLaunchActive && !projectedSession);
+  const [failedLaunchPrefill, setFailedLaunchPrefill] = useState<{
+    text: string;
+    images?: AttachedImage[];
+    documents?: AttachedDoc[];
+    at: number;
+  } | null>(null);
+  const failedPrefillSeqRef = useRef(0);
+  const handleInPlaceEditRetry = useCallback(() => {
+    if (!pendingLaunch) {
+      onEditRetryLaunch?.();
+      return;
+    }
+    if (onResendFromFailedLaunch) {
+      failedPrefillSeqRef.current += 1;
+      setFailedLaunchPrefill({
+        text: pendingLaunch.draft?.text ?? pendingLaunch.text,
+        images: pendingLaunch.draft?.images ?? [],
+        documents: pendingLaunch.draft?.documents ?? [],
+        at: failedPrefillSeqRef.current,
+      });
+      return;
+    }
+    onEditRetryLaunch?.();
+  }, [pendingLaunch, onResendFromFailedLaunch, onEditRetryLaunch]);
 
-  // P1-2: 参照 SessionWorkbenchPage 计算 latestTrail / inFlight，令 sessionRunning 纳入 awaitingAgent、在途态与预热态
+  // P1-2: 参照 SessionWorkbenchPage 计算 latestTrail / inFlight，令 sessionRunning 纳入 awaitingAgent、在途态与启动空窗态
   const latestTrail = useMemo(() => {
     for (let i = trails.length - 1; i >= 0; i -= 1) {
       if (!trails[i].expired) return trails[i];
@@ -198,7 +250,9 @@ export default function OsV2TaskFocusCanvas({
     return null;
   }, [trails]);
   const inFlight = latestTrail !== null && !trailSettled(latestTrail);
-  const sessionRunning = Boolean(baseRunning || awaitingAgent || inFlight || isWarming);
+  const sessionRunning = Boolean(
+    !launchFailed && (baseRunning || awaitingAgent || inFlight || isWarming || isLaunchActive)
+  );
 
   // 100% 复用 1.0 未配对 tool.call 倒查逻辑，精确定位中断工具卡片
   const abortedToolInfo = useMemo<{ id: string; name: string } | null>(() => {
@@ -289,6 +343,246 @@ export default function OsV2TaskFocusCanvas({
   const [resumePrefillNotice, setResumePrefillNotice] = useState<string | null>(null);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
 
+  const openRelatedSession = useCallback(
+    (targetSid: string) => {
+      if (onOpenSession) onOpenSession(targetSid);
+      else onSelectSibling(targetSid);
+    },
+    [onOpenSession, onSelectSibling]
+  );
+
+  // 1.0/2.0 共享的划选引用、暂存、分支与跨会话交接账（零新增本体实体，零重复实现）
+  const {
+    marks,
+    activeStackMarks,
+    quoteMarks,
+    unloadedMarkIds,
+    inDraftMarkIds,
+    setComposerQuotes,
+    quote,
+    removeQuoteByMarkId,
+    stackPopover,
+    setStackPopover,
+    closeStackPopover,
+    handleOpenStackSummaryFromComposer,
+    fillFromStack,
+    removeFromDraft,
+    deleteStackWithUndo,
+    undoDeleteStack,
+    undoDeleteToast,
+    locateTarget,
+    locateState,
+    onLocateResult,
+    onLocateMark,
+    onQuote,
+    onStack,
+    onBranch,
+    onCloseBranch,
+    branchComposerNotice,
+    canBringBack,
+    bringBack,
+    registerRidingForIntent,
+    handleSendFailed: handleMarksSendFailed,
+    landOutbound,
+  } = useSessionMarksAndBranch({
+    sessionId,
+    session: projectedSession ?? session,
+    records: scopedRecords,
+    recordsSessionId,
+    trails,
+    onOpenSession: openRelatedSession,
+    onSessionsChanged,
+    showToast,
+  });
+
+  // L3 内联文档伴读抽屉托管（与右侧伴随栏自动让位、暂存轨自动退让为底栏小胶囊）
+  const [streamView, setStreamView] = useState<{
+    nonRail: boolean;
+    showMinimap: boolean;
+    hasStackGutter: boolean;
+  }>({
+    nonRail: true,
+    showMinimap: false,
+    hasStackGutter: false,
+  });
+  const [streamSbw, setStreamSbw] = useState(0);
+  const splitBodyRef = useRef<HTMLDivElement>(null);
+  const streamColRef = useRef<HTMLDivElement>(null);
+  const [citeDrawer, setCiteDrawer] = useState<CiteDrawerTarget | null>(null);
+  const [citeDrawerWidthPct, setCiteDrawerWidthPct] = useState<number | null>(() =>
+    readStoredCiteDrawerWidthPct()
+  );
+  const [isResizingCite, setIsResizingCite] = useState(false);
+  const citeResizeCleanupRef = useRef<(() => void) | null>(null);
+  const citePeekSeq = useRef(0);
+  const [citePeekRequest, setCitePeekRequest] = useState<{
+    sessionId: string;
+    path: string;
+    line?: string;
+    scope?: 'touched' | 'cited';
+    at: number;
+  } | null>(null);
+  const [packedPrompt, setPackedPrompt] = useState<{
+    text: string;
+    count: number;
+    tracePath: string;
+    at: number;
+  } | null>(null);
+  const packedSeq = useRef(0);
+  const [directSend, setDirectSend] = useState<{ text: string; at: number } | null>(null);
+  const directSendSeq = useRef(0);
+
+  const hasCiteDrawer = Boolean(citeDrawer && sessionId);
+  const isCiteDrawerWide =
+    citeDrawerWidthPct != null && citeDrawerWidthPct >= CITE_DRAWER_WIDE_THRESHOLD_PCT;
+
+  useEffect(() => {
+    setCiteDrawer(null);
+    setCitePeekRequest(null);
+    setPackedPrompt(null);
+    setDirectSend(null);
+  }, [sessionId]);
+
+  useEffect(
+    () => () => {
+      citeResizeCleanupRef.current?.();
+      citeResizeCleanupRef.current = null;
+    },
+    []
+  );
+
+  const handleStreamViewChange = useCallback(
+    (view: { nonRail: boolean; showMinimap: boolean; hasStackGutter: boolean }) => {
+      setStreamView((prev) =>
+        prev.nonRail === view.nonRail &&
+        prev.showMinimap === view.showMinimap &&
+        prev.hasStackGutter === view.hasStackGutter
+          ? prev
+          : view
+      );
+    },
+    []
+  );
+
+  const handleToggleCiteWide = useCallback(() => {
+    setCiteDrawerWidthPct((prev) => {
+      const next =
+        prev != null && prev >= CITE_DRAWER_WIDE_THRESHOLD_PCT
+          ? CITE_DRAWER_STANDARD_PCT
+          : CITE_DRAWER_WIDE_PCT;
+      writeStoredCiteDrawerWidthPct(next);
+      return next;
+    });
+  }, []);
+
+  const handleResetCiteWidth = useCallback(() => {
+    setCiteDrawerWidthPct(null);
+    writeStoredCiteDrawerWidthPct(null);
+  }, []);
+
+  const handleCiteResizeStart = useCallback((ev: ReactPointerEvent<HTMLDivElement>) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    const splitEl = splitBodyRef.current;
+    if (!splitEl) return;
+    citeResizeCleanupRef.current?.();
+    setIsResizingCite(true);
+    let latestPct: number | null = null;
+    const onMove = (moveEvent: PointerEvent) => {
+      const rect = splitEl.getBoundingClientRect();
+      const pct = computeResizedCiteDrawerPct(rect, moveEvent.clientX);
+      if (pct == null) return;
+      latestPct = pct;
+      setCiteDrawerWidthPct(pct);
+    };
+    const cleanup = () => {
+      setIsResizingCite(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      citeResizeCleanupRef.current = null;
+    };
+    const onUp = () => {
+      cleanup();
+      if (latestPct != null) {
+        writeStoredCiteDrawerWidthPct(latestPct);
+      }
+    };
+    citeResizeCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, []);
+
+  const [paneWidth, setPaneWidth] = useState(0);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
+  const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 1024px)').matches
+      : false
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const hasMq = typeof window.matchMedia === 'function';
+    const mqNarrow = hasMq ? window.matchMedia('(max-width: 1024px)') : null;
+    const sync = () => {
+      setViewportWidth(window.innerWidth);
+      if (mqNarrow) setIsNarrowViewport(mqNarrow.matches);
+    };
+    sync();
+    window.addEventListener('resize', sync);
+    mqNarrow?.addEventListener?.('change', sync);
+    return () => {
+      window.removeEventListener('resize', sync);
+      mqNarrow?.removeEventListener?.('change', sync);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const el = streamColRef.current;
+    if (!el) return undefined;
+    const syncWidth = () => {
+      const next = el.clientWidth;
+      setPaneWidth((prev) => (prev === next ? prev : next));
+    };
+    syncWidth();
+    if (typeof ResizeObserver !== 'function') return undefined;
+    const ro = new ResizeObserver(syncWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [sessionId, hasCiteDrawer]);
+
+  const isCompactStackCol =
+    isNarrowViewport || hasCiteDrawer || (paneWidth > 0 && paneWidth < 720);
+
+  const detailTrack = useMemo(
+    () =>
+      computeDetailTrack({
+        viewportWidth,
+        paneWidth,
+        showMinimap: streamView.showMinimap,
+        hasStackGutter: streamView.hasStackGutter && !isCompactStackCol,
+      }),
+    [viewportWidth, paneWidth, streamView.showMinimap, streamView.hasStackGutter, isCompactStackCol]
+  );
+
+  const mainPaneTrackStyle = useMemo(
+    () =>
+      ({
+        '--detail-gutter-l': `${detailTrack.gutterL}px`,
+        '--detail-gutter-r': `${detailTrack.gutterR}px`,
+        '--stream-sbw': `${streamSbw}px`,
+      }) as CSSProperties,
+    [detailTrack.gutterL, detailTrack.gutterR, streamSbw]
+  );
+
+  const isReadOnly = Boolean(
+    (projectedSession ?? session)?.read_only ||
+      ((projectedSession ?? session) &&
+        isHarnessDisabled((projectedSession ?? session)!.family, disabledHarnesses))
+  );
+
   const handleLocateAbort = useCallback(() => {
     setAbortLocateSeq((n) => n + 1);
     if (abortedToolInfo?.id) {
@@ -303,6 +597,7 @@ export default function OsV2TaskFocusCanvas({
         ? t('workbench.abort.resumeDraft', { tool: abortedToolInfo.name })
         : t('workbench.abort.resumeDraftGeneric')
       : t('osV2.abort.retryDraft');
+    if (!sessionId) return;
     useSessionLedgerStore.getState().queueDraftPrefill(sessionId, draft, 'replace');
     document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus();
     const readyCopy = isToolAborted
@@ -312,7 +607,9 @@ export default function OsV2TaskFocusCanvas({
     showToast(readyCopy, 'info');
   }, [sessionId, isToolAborted, abortedToolInfo?.name, showToast, t]);
 
-  const ledgerEntry = useSessionLedgerStore((state) => state.sessionsById[sessionId]);
+  const ledgerEntry = useSessionLedgerStore((state) =>
+    sessionId ? state.sessionsById[sessionId] : undefined
+  );
   const wsConnected = useSessionLedgerStore((state) => state.wsConnected);
   const wsReconciling = useSessionLedgerStore((state) => state.wsReconciling);
   const reconcileOffline = useSessionLedgerStore((state) => state.reconcileOffline);
@@ -327,7 +624,7 @@ export default function OsV2TaskFocusCanvas({
 
   const latestFailed = useMemo(() => selectLatestFailedIntent(ledgerEntry), [ledgerEntry]);
   const handleRetryFailedIntent = useCallback(() => {
-    if (!latestFailed) return;
+    if (!sessionId || !latestFailed) return;
     if (latestFailed.kind === 'queue_add' && latestFailed.text.trim()) {
       void sessionQueue.enqueue(latestFailed.text);
       return;
@@ -360,26 +657,33 @@ export default function OsV2TaskFocusCanvas({
     () =>
       resolveComposerNotice({
         decision: noticeDecision,
-        branchNotice: null,
+        branchNotice: branchComposerNotice,
         t,
-        onCheckStalled: () => {
-          void checkStalledIntents(sessionId);
-        },
-        onDismissFailed: () => {
-          useSessionLedgerStore.getState().dismissFailedIntent(sessionId);
-        },
+        onCheckStalled: sessionId
+          ? () => {
+              void checkStalledIntents(sessionId);
+            }
+          : undefined,
+        onDismissFailed: sessionId
+          ? () => {
+              useSessionLedgerStore.getState().dismissFailedIntent(sessionId);
+            }
+          : undefined,
         onRetryFailed:
-          latestFailed && latestFailed.kind !== 'outbound'
+          sessionId && latestFailed && latestFailed.kind !== 'outbound'
             ? handleRetryFailedIntent
             : undefined,
         queueCircuitBreakerReason,
         queueResuming: sessionQueue.resuming,
-        onResumeQueue: () => {
-          void sessionQueue.resume();
-        },
+        onResumeQueue: sessionId
+          ? () => {
+              void sessionQueue.resume();
+            }
+          : undefined,
       }),
     [
       noticeDecision,
+      branchComposerNotice,
       t,
       sessionId,
       latestFailed,
@@ -398,32 +702,37 @@ export default function OsV2TaskFocusCanvas({
     directSubmit: true,
     onAnswerSubmitted: () => {
       setResumePrefillNotice(null);
-      onSessionReplied?.(sessionId);
+      if (sessionId) onSessionReplied?.(sessionId);
       void reload();
     },
   });
 
   const handleSent = useCallback(() => {
     setResumePrefillNotice(null);
-    onSessionReplied?.(sessionId);
+    if (sessionId) onSessionReplied?.(sessionId);
     void reload();
   }, [sessionId, onSessionReplied, reload]);
-
-  const handleShowInStream = useCallback((recordId: string) => {
-    setScrollTarget({ recordId, at: Date.now() });
-  }, []);
 
   // 真实观察者旁路摘要与真实会话文件清单（P1-2: 解构稳定 ensure 引用，彻底消除失败重试死循环）
   const observer = useSessionObserver(sessionId);
   const sessionFiles = useSessionFiles(sessionId);
-  const { ensure: ensureSessionFiles } = sessionFiles;
+  const { ensure: ensureSessionFiles, reload: reloadSessionFiles } = sessionFiles;
+
+  const handleSendFileEdit = useCallback(
+    (payload: FileEditSendPayload) => {
+      setDirectSend({ text: payload.text, at: (directSendSeq.current += 1) });
+      reloadSessionFiles();
+    },
+    [reloadSessionFiles]
+  );
 
   useEffect(() => {
-    ensureSessionFiles();
+    if (sessionId) ensureSessionFiles();
   }, [sessionId, ensureSessionFiles]);
 
   const handleRevealFile = useCallback(
     async (filePath: string) => {
+      if (!sessionId) return;
       try {
         await revealSessionPath(sessionId, filePath);
       } catch (e) {
@@ -470,12 +779,16 @@ export default function OsV2TaskFocusCanvas({
     <div
       className="v2-container--full"
       data-testid="v2-l3-focus-canvas"
-      data-session-id={sessionId}
+      data-session-id={sessionId ?? ''}
       data-warming={isWarming ? 'true' : 'false'}
     >
-      <div className="v2-l3-layout">
-        {/* 左 ~70%：主对话与拍板流 + 暗红中断/失败告警横幅 + 底部安全留白 Composer */}
-        <div className="v2-tile-dense v2-l3-main" data-testid="v2-l3-main">
+      <div className={`v2-l3-layout${hasCiteDrawer ? ' has-cite-drawer' : ''}`}>
+        {/* 左 ~70%（开启内联文档伴读时自动占满 100%）：主对话与拍板流 + 暗红中断/失败告警横幅 + 底部安全留白 Composer */}
+        <div
+          className="v2-tile-dense v2-l3-main"
+          data-testid="v2-l3-main"
+          style={mainPaneTrackStyle}
+        >
           {/* OS 2.0 跨岗/无岗位子会话顶栏「← 返回父会话」来源回程条 */}
           {returnToParent && onReturnToParent ? (
             <div className="os2-v2-return-parent" data-testid="os2-return-parent-bar">
@@ -524,10 +837,10 @@ export default function OsV2TaskFocusCanvas({
 
           <div className="v2-l3-stream-head">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-              {isWarming ? (
-                <span className="v2-badge green" data-testid="v2-l3-warming-badge">
-                  <span className="v2-spinner is-sm" aria-hidden="true" />
-                  <span>{t('osV2.launch.warmingBadge')}</span>
+              {launchFailed ? (
+                <span className="v2-badge danger" data-testid="v2-l3-launch-failed-badge">
+                  <span className="v2-dot danger" />
+                  {t('workbench.launch.failedTitle')}
                 </span>
               ) : sessionRunning ? (
                 <span className="v2-badge green" data-testid="v2-l3-running-badge">
@@ -588,14 +901,25 @@ export default function OsV2TaskFocusCanvas({
                   </span>
                 );
               })()}
-              {isWarming && pendingLaunch ? (
-                <WarmingClockBadge pendingLaunch={pendingLaunch} />
-              ) : relTime ? (
+              {relTime ? (
                 <span
                   style={{ fontSize: 12, color: 'var(--text-muted)', flexShrink: 0 }}
                   data-testid="v2-l3-head-time"
                 >
                   {relTime}
+                </span>
+              ) : pendingLaunch?.cwd ? (
+                <span
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--text-muted)',
+                    fontFamily: 'var(--font-mono)',
+                    flexShrink: 0,
+                  }}
+                  title={pendingLaunch.cwd}
+                  data-testid="v2-l3-head-cwd"
+                >
+                  {formatLaunchShortCwd(pendingLaunch.cwd)}
                 </span>
               ) : null}
             </div>
@@ -648,120 +972,215 @@ export default function OsV2TaskFocusCanvas({
           ) : null}
 
           <DecisionCardContext.Provider value={cards.host}>
-            <div className="v2-l3-stream-body">
-              {isWarming && pendingLaunch && scopedRecords.length === 0 ? (
-                <OsV2L3WarmingCard launch={pendingLaunch} />
-              ) : (
-                <RecordStream
-                  sessionId={sessionId}
-                  pendingLaunch={pendingLaunch}
-                  onDismissLaunch={onDismissLaunch}
-                  onEditRetryLaunch={onEditRetryLaunch}
-                  records={scopedRecords}
-                  loading={loading}
-                  loadingOlder={loadingOlder}
-                  hasOlder={hasOlder}
-                  error={error}
-                  onLoadOlder={loadOlder}
-                  awaitingAgent={awaitingAgent}
-                  sessionRunning={sessionRunning}
-                  trails={trails}
-                  scrollTarget={scrollTarget}
-                  initialScrollTop={initialScrollTop}
-                  abortedToolCallId={isToolAborted ? (abortedToolInfo?.id ?? null) : null}
-                  abortLocateSeq={abortLocateSeq}
-                  sessionFiles={sessionFiles.files}
-                  onRevealFile={handleRevealFile}
-                  childrenData={sessionChildren.data}
-                  childrenLoading={sessionChildren.loading}
-                  dispatches={sessionDispatches.dispatches}
-                  locatedDispatchJobId={dispatchLocateTarget?.jobId ?? null}
-                  dispatchLocateSeq={dispatchLocateTarget?.seq ?? 0}
-                  hasBottomCoaxialBar={hasBottomCoaxialBar}
-                  onSelectSession={(sid) =>
-                    onSelectChildSession ? onSelectChildSession(sid) : onSelectSibling(sid)
-                  }
-                  onSelectDispatchSession={(sid, dispatch) =>
-                    onSelectChildSession
-                      ? onSelectChildSession(sid, dispatch)
-                      : onSelectSibling(sid)
-                  }
-                />
-              )}
-            </div>
-
-            {pendingLaunch && pendingLaunch.phase === 'failed' ? null : (
+            <div
+              ref={splitBodyRef}
+              data-testid="v2-l3-split-body"
+              className={`wb-detail-split relative flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden${
+                hasCiteDrawer ? ' has-cite-drawer' : ''
+              }${isResizingCite ? ' is-resizing' : ''}`}
+            >
               <div
-                className={`v2-l3-composer-wrap ${resumePrefillNotice ? 'is-resumed-highlight' : ''}`}
-                data-testid="v2-l3-composer"
+                ref={streamColRef}
+                data-testid="v2-l3-stream-col"
+                className="wb-detail-stream-col flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
               >
-                {resumePrefillNotice ? (
-                  <div className="v2-l3-resume-toast" data-testid="v2-l3-resume-prefill-notice">
-                    <Check size={13} strokeWidth={2.2} aria-hidden="true" />
-                    <span>{resumePrefillNotice}</span>
-                  </div>
-                ) : null}
-                <Composer
-                  sessionId={sessionId}
-                  family={projectedSession?.family ?? session?.family ?? null}
-                  readOnly={Boolean(
-                    (projectedSession ?? session)?.read_only ||
-                      ((projectedSession ?? session) &&
-                        isHarnessDisabled((projectedSession ?? session)!.family, disabledHarnesses))
-                  )}
-                  launchPending={Boolean(
-                    isWarming || (pendingLaunch && !sessionId && pendingLaunch.phase !== 'failed')
-                  )}
-                  running={
-                    sessionRunning ||
-                    Boolean(pendingLaunch && pendingLaunch.phase !== 'failed')
-                  }
-                  onSendStart={cards.onSendStart}
-                  onSent={() => {
-                    handleSent();
-                    void callbackInbox.reload();
-                    void sessionDispatches.reload();
-                  }}
-                  onSendFailed={cards.onSendFailed}
-                  deliveredAt={deliveredAt}
-                  outbound={outbound}
-                  trails={trails}
-                  onShowInStream={handleShowInStream}
-                  answer={cards.answer}
-                  notice={inlineNotice}
-                  queueItems={sessionQueue.items}
-                  queueBlockedByCard={sessionQueue.blockedByCard}
-                  queueSuspended={sessionQueue.queueSuspended}
-                  queueBlockReason={sessionQueue.blockReason}
-                  callbackInbox={callbackInbox.inbox}
-                  callbackHolding={callbackHolding}
-                  dispatches={sessionDispatches.dispatches}
-                  onLocateDispatch={handleLocateDispatch}
-                  onJumpDispatch={(sid, dispatch) =>
-                    onSelectChildSession
-                      ? onSelectChildSession(sid, dispatch)
-                      : onSelectSibling(sid)
-                  }
-                  onStopDispatch={async (dispatch) => {
-                    if (!dispatch.target_session_id) return;
-                    await sessionDispatches.stopChildSession(dispatch.target_session_id);
-                    void sessionChildren.reload();
-                  }}
-                  onEnqueue={sessionQueue.enqueue}
-                  onRemoveQueueItem={sessionQueue.remove}
-                  onMoveQueueItem={sessionQueue.move}
-                  onInterruptSent={() => {
-                    void sessionQueue.reload();
-                    void reload();
-                  }}
-                  onStopped={() => {
-                    void reload();
-                    void sessionChildren.reload();
-                    void sessionDispatches.reload();
-                  }}
-                />
+                <div className="v2-l3-stream-body">
+                  <RecordStream
+                    sessionId={sessionId}
+                    pendingLaunch={pendingLaunch}
+                    onRetryLaunch={onRetryLaunch}
+                    retryingLaunch={Boolean(pendingLaunch?.retrying)}
+                    onDismissLaunch={onDismissLaunch}
+                    onEditRetryLaunch={handleInPlaceEditRetry}
+                    records={scopedRecords}
+                    loading={loading}
+                    loadingOlder={loadingOlder}
+                    hasOlder={hasOlder}
+                    error={error}
+                    onLoadOlder={loadOlder}
+                    awaitingAgent={awaitingAgent}
+                    sessionRunning={sessionRunning}
+                    trails={trails}
+                    scrollTarget={scrollTarget}
+                    initialScrollTop={initialScrollTop}
+                    abortedToolCallId={isToolAborted ? (abortedToolInfo?.id ?? null) : null}
+                    abortLocateSeq={abortLocateSeq}
+                    onQuote={onQuote}
+                    onStack={onStack}
+                    onBranch={
+                      isReadOnly
+                        ? undefined
+                        : (anchor, note, extras) => void onBranch(anchor, note, extras)
+                    }
+                    onOpenBranch={openRelatedSession}
+                    onCloseBranch={onCloseBranch}
+                    marks={marks.marks}
+                    minimap
+                    hideStackRail={isCompactStackCol}
+                    inDraftMarkIds={inDraftMarkIds}
+                    stackPopover={stackPopover}
+                    onOpenStackPopover={setStackPopover}
+                    onCloseStackPopover={closeStackPopover}
+                    onStreamViewChange={handleStreamViewChange}
+                    onStreamScrollbarWidthChange={setStreamSbw}
+                    locateTarget={locateTarget}
+                    onLocateResult={onLocateResult}
+                    onLocateMark={onLocateMark}
+                    fileViewerOpen={viewerIndex !== null}
+                    onCloseFileViewer={() => setViewerIndex(null)}
+                    citeDrawer={citeDrawer}
+                    onCiteDrawerChange={setCiteDrawer}
+                    externalCiteDrawer
+                    citePeekRequest={
+                      citePeekRequest && citePeekRequest.sessionId === sessionId
+                        ? citePeekRequest
+                        : null
+                    }
+                    sessionFiles={sessionFiles.files}
+                    onRevealFile={handleRevealFile}
+                    onPackPrompt={(payload) =>
+                      setPackedPrompt({ ...payload, at: (packedSeq.current += 1) })
+                    }
+                    onSendFileEdit={handleSendFileEdit}
+                    childrenData={sessionChildren.data}
+                    childrenLoading={sessionChildren.loading}
+                    dispatches={sessionDispatches.dispatches}
+                    locatedDispatchJobId={dispatchLocateTarget?.jobId ?? null}
+                    dispatchLocateSeq={dispatchLocateTarget?.seq ?? 0}
+                    hasBottomCoaxialBar={hasBottomCoaxialBar}
+                    onSelectSession={(sid) =>
+                      onSelectChildSession ? onSelectChildSession(sid) : openRelatedSession(sid)
+                    }
+                    onSelectDispatchSession={(sid, dispatch) =>
+                      onSelectChildSession
+                        ? onSelectChildSession(sid, dispatch)
+                        : openRelatedSession(sid)
+                    }
+                  />
+                </div>
+
+                <div
+                  className={`v2-l3-composer-wrap ${resumePrefillNotice ? 'is-resumed-highlight' : ''}`}
+                  data-testid="v2-l3-composer"
+                >
+                  {resumePrefillNotice ? (
+                    <div className="v2-l3-resume-toast" data-testid="v2-l3-resume-prefill-notice">
+                      <Check size={13} strokeWidth={2.2} aria-hidden="true" />
+                      <span>{resumePrefillNotice}</span>
+                    </div>
+                  ) : null}
+                  <Composer
+                    sessionId={sessionId}
+                    family={projectedSession?.family ?? session?.family ?? null}
+                    readOnly={isReadOnly}
+                    launchPending={Boolean(
+                      (isWarming && scopedRecords.length === 0) || (isLaunchActive && !sessionId)
+                    )}
+                    launchFailed={launchFailed}
+                    launchFollowUps={pendingLaunch?.queuedFollowUps}
+                    onEnqueueLaunchFollowUp={onEnqueueLaunchFollowUp}
+                    onRemoveLaunchFollowUp={onRemoveLaunchFollowUp}
+                    onMoveLaunchFollowUp={onMoveLaunchFollowUp}
+                    onReplaceLaunchFollowUps={onReplaceLaunchFollowUps}
+                    onStopLaunch={onDismissLaunch}
+                    failedLaunchPrefill={failedLaunchPrefill}
+                    onResendFromFailedLaunch={onResendFromFailedLaunch}
+                    running={sessionRunning}
+                    onSendStart={cards.onSendStart}
+                    onIntentCreated={registerRidingForIntent}
+                    onSent={(outboundId) => {
+                      handleSent();
+                      void callbackInbox.reload();
+                      void sessionDispatches.reload();
+                      if (outboundId) landOutbound(outboundId);
+                    }}
+                    onSendFailed={(outboundId) => {
+                      cards.onSendFailed?.(outboundId);
+                      handleMarksSendFailed(outboundId);
+                    }}
+                    deliveredAt={deliveredAt}
+                    outbound={outbound}
+                    trails={trails}
+                    quote={quote}
+                    removeQuoteByMarkId={removeQuoteByMarkId}
+                    onQuotesChange={setComposerQuotes}
+                    stackCount={activeStackMarks.length}
+                    quoteCount={quoteMarks.length}
+                    showStackPill={streamView.nonRail || isCompactStackCol}
+                    onOpenStackSummary={handleOpenStackSummaryFromComposer}
+                    packedPrompt={packedPrompt}
+                    directSend={directSend}
+                    onBringBack={canBringBack ? bringBack : undefined}
+                    answer={cards.answer}
+                    notice={inlineNotice}
+                    queueItems={sessionQueue.items}
+                    queueBlockedByCard={sessionQueue.blockedByCard}
+                    queueSuspended={sessionQueue.queueSuspended}
+                    queueBlockReason={sessionQueue.blockReason}
+                    callbackInbox={callbackInbox.inbox}
+                    callbackHolding={callbackHolding}
+                    dispatches={sessionDispatches.dispatches}
+                    onLocateDispatch={handleLocateDispatch}
+                    onJumpDispatch={(sid, dispatch) =>
+                      onSelectChildSession
+                        ? onSelectChildSession(sid, dispatch)
+                        : openRelatedSession(sid)
+                    }
+                    onStopDispatch={async (dispatch) => {
+                      if (!dispatch.target_session_id) return;
+                      await sessionDispatches.stopChildSession(dispatch.target_session_id);
+                      void sessionChildren.reload();
+                    }}
+                    onEnqueue={sessionQueue.enqueue}
+                    onRemoveQueueItem={sessionQueue.remove}
+                    onMoveQueueItem={sessionQueue.move}
+                    onInterruptSent={() => {
+                      void sessionQueue.reload();
+                      void reload();
+                    }}
+                    onStopped={() => {
+                      void reload();
+                      void sessionChildren.reload();
+                      void sessionDispatches.reload();
+                    }}
+                  />
+                </div>
               </div>
-            )}
+
+              {hasCiteDrawer && sessionId && citeDrawer ? (
+                <>
+                  <div
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label={t('workbench.citations.resizerAria')}
+                    data-testid="cite-drawer-resizer"
+                    title={t('workbench.citations.resizerHint')}
+                    className={`cite-resizer${isResizingCite ? ' is-dragging' : ''}`}
+                    onPointerDown={handleCiteResizeStart}
+                    onDoubleClick={handleResetCiteWidth}
+                  />
+                  <CiteDrawer
+                    sessionId={sessionId}
+                    target={citeDrawer}
+                    widthPct={citeDrawerWidthPct}
+                    isWide={isCiteDrawerWide}
+                    onToggleWide={handleToggleCiteWide}
+                    onClose={() => setCiteDrawer(null)}
+                    onReveal={(p) => void handleRevealFile(p)}
+                    onOpenFullViewer={(p, line) => {
+                      setCiteDrawer(null);
+                      setCitePeekRequest({
+                        sessionId,
+                        path: p,
+                        line,
+                        scope: 'cited',
+                        at: (citePeekSeq.current += 1),
+                      });
+                    }}
+                  />
+                </>
+              ) : null}
+            </div>
           </DecisionCardContext.Provider>
         </div>
 
@@ -787,9 +1206,9 @@ export default function OsV2TaskFocusCanvas({
               ) : null}
             </div>
 
-            {isWarming ? (
+            {isWarming || launchFailed ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                {t('osV2.launch.warmingObserverHint')}
+                {t('osV2.l3.observerEmpty')}
               </div>
             ) : obsState && obsState.status === 'unbound' && !isToolAborted && !isGeneralError ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
@@ -916,8 +1335,46 @@ export default function OsV2TaskFocusCanvas({
               </span>
             </div>
 
-            {visibleSiblings.length > 0 ? (
+            {visibleSiblings.length > 0 || (pendingLaunch && (!sessionId || !visibleSiblings.some((s) => s.session_id === sessionId))) ? (
               <div>
+                {pendingLaunch && (!sessionId || !visibleSiblings.some((s) => s.session_id === sessionId)) ? (
+                  <div
+                    className={`v2-sibling-row active ${launchFailed ? 'is-danger' : ''}`}
+                    data-testid="v2-l3-sibling-launching"
+                    data-sibling-status={launchFailed ? 'danger' : 'green'}
+                    title={title}
+                  >
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        minWidth: 0,
+                      }}
+                    >
+                      <span className={`v2-dot ${launchFailed ? 'danger' : 'green'}`} />
+                      <span
+                        style={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {title}
+                      </span>
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        color: launchFailed ? 'var(--v2-danger)' : 'var(--v2-brand-green)',
+                        fontWeight: launchFailed ? 600 : 400,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {t('osV2.launch.justNow')}
+                    </span>
+                  </div>
+                ) : null}
                 {visibleSiblings.map((sib) => {
                   const isCurrent = sib.session_id === sessionId;
                   const sibTitle = cleanV2SessionTitle(sib);
@@ -986,24 +1443,81 @@ export default function OsV2TaskFocusCanvas({
         </aside>
       </div>
 
-      {/* 会话文件预览浮窗（复用真实 FileViewer） */}
-      {viewerIndex !== null && sessionFiles.files && sessionFiles.files[viewerIndex]
-        ? createPortal(
-            <FileViewer
-              sessionId={sessionId}
-              files={sessionFiles.files}
-              index={viewerIndex}
-              onClose={() => setViewerIndex(null)}
-              onStep={(delta) => {
-                const len = sessionFiles.files?.length ?? 0;
-                if (len <= 0) return;
-                setViewerIndex((prev) => ((prev ?? 0) + delta + len) % len);
-              }}
-              onReveal={(p) => void handleRevealFile(p)}
-            />,
-            document.body
+      {/* 暂存 3 态浮层与 4 秒撤销条（内部统一 Portal 至 document.body，实底不透明零裁切） */}
+      <StackPopover
+        state={stackPopover}
+        marks={marks.marks}
+        inDraftMarkIds={inDraftMarkIds}
+        unloadedMarkIds={unloadedMarkIds}
+        locateState={locateState}
+        onClose={closeStackPopover}
+        onSwitchToItem={(markId, backTo) =>
+          setStackPopover((prev) =>
+            prev
+              ? {
+                  mode: 'item',
+                  markId,
+                  anchorRect: prev.anchorRect,
+                  triggerEl: prev.triggerEl,
+                  placement: prev.placement,
+                  backTo,
+                }
+              : null
           )
-        : null}
+        }
+        onBack={() =>
+          setStackPopover((prev) => {
+            if (!prev || prev.mode !== 'item' || !prev.backTo) return prev;
+            if (prev.backTo.mode === 'cluster') {
+              return {
+                mode: 'cluster',
+                clusterId: prev.backTo.clusterId,
+                markIds: prev.backTo.markIds,
+                anchorRect: prev.anchorRect,
+                triggerEl: prev.triggerEl,
+                placement: prev.placement,
+              };
+            }
+            return {
+              mode: 'summary',
+              anchorRect: prev.anchorRect,
+              triggerEl: prev.triggerEl,
+              placement: prev.placement,
+            };
+          })
+        }
+        onFill={fillFromStack}
+        onRemoveFromDraft={removeFromDraft}
+        onLocate={onLocateMark}
+        onDelete={deleteStackWithUndo}
+        onNoteChange={marks.setNote}
+      />
+
+      <StackUndoToast
+        visible={Boolean(undoDeleteToast)}
+        onUndo={undoDeleteStack}
+        inOsV2
+      />
+
+      {/* 会话文件预览浮窗（FileViewer 内部已统一 Portal 至 document.body，并接通批注回填与编辑直发） */}
+      {sessionId && viewerIndex !== null && sessionFiles.files && sessionFiles.files[viewerIndex] ? (
+        <FileViewer
+          sessionId={sessionId}
+          files={sessionFiles.files}
+          index={viewerIndex}
+          onClose={() => setViewerIndex(null)}
+          onStep={(delta) => {
+            const len = sessionFiles.files?.length ?? 0;
+            if (len <= 0) return;
+            setViewerIndex((prev) => ((prev ?? 0) + delta + len) % len);
+          }}
+          onReveal={(p) => void handleRevealFile(p)}
+          onPackPrompt={(payload) =>
+            setPackedPrompt({ ...payload, at: (packedSeq.current += 1) })
+          }
+          onSendFileEdit={handleSendFileEdit}
+        />
+      ) : null}
     </div>
   );
 }

@@ -20,7 +20,7 @@ class TestKnownAgentCores:
         cores = known_agent_cores()
         assert cores == {t.value for t in ACTIVE_AGENT_TYPES}
         assert cores == set(active_agent_kernels())
-        assert "claude" not in cores
+        assert "claude" in cores
         assert "cursor" not in cores
         assert "cline" not in cores
 

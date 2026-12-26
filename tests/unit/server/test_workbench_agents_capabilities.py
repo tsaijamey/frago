@@ -9,12 +9,20 @@ from frago.server.services.workbench_agents import list_agents
 
 def test_list_agents_contains_capabilities_and_ui_features() -> None:
     agents = list_agents()
-    assert len(agents) >= 4
+    assert len(agents) >= 5
 
     agents_by_type = {a.agent_type: a for a in agents}
 
-    # 1. Claude 已临时禁用，不得出现在活跃工作台清单中
-    assert "claude" not in agents_by_type
+    # 1. Claude Code（已恢复启用，五家均支持 cold_start_prompt_delivery=native）
+    claude = agents_by_type.get("claude")
+    assert claude is not None
+    assert claude.capabilities.get("identity_probe") == "native"
+    assert claude.capabilities.get("busy_probe") == "native"
+    assert claude.capabilities.get("cold_start_prompt_delivery") == "native"
+    assert claude.runs_in_tmux is True
+    assert claude.supports_resume is True
+    assert claude.supports_branch is True
+    assert claude.supports_for_you is True
 
     # 2. AGY
     agy = agents_by_type.get("agy")

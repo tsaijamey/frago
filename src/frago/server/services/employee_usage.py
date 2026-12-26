@@ -12,11 +12,13 @@ Truth source hierarchy (no fragile sidecar state; strictly in-process memory SWR
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import os
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
@@ -55,6 +57,18 @@ _inflight_event: threading.Event | None = None
 _inflight_result: _SnapshotTuple | None = None
 _inflight_error: BaseException | None = None
 _bg_refresh_keys: set[tuple[tuple[str, str, str], tuple[tuple[str, tuple[str, ...]], ...]]] = set()
+_bg_refresh_executor: ThreadPoolExecutor | None = None
+
+
+def shutdown_background_executor(*, wait: bool = False) -> None:
+    """Shut down the shared single-worker SWR refresh executor on server teardown."""
+    global _bg_refresh_executor
+    with _lock:
+        executor = _bg_refresh_executor
+        _bg_refresh_executor = None
+    if executor is not None:
+        with contextlib.suppress(Exception):
+            executor.shutdown(wait=wait, cancel_futures=True)
 
 
 def _env_key() -> tuple[str, str, str]:
@@ -304,15 +318,35 @@ def _compute_usage_counts_and_work_summary(
         open_names = set()
         core_alive = {}
 
+    onto_by_sid: dict[str, Any] | None = None
+
+    def _get_onto_by_sid() -> dict[str, Any]:
+        nonlocal onto_by_sid
+        if onto_by_sid is None:
+            try:
+                from frago.session.service import get_default_session_service
+
+                onto_by_sid = {
+                    rec.session_id: rec
+                    for rec in get_default_session_service().list_sessions()
+                    if getattr(rec, "session_id", None)
+                }
+            except Exception:  # noqa: BLE001
+                onto_by_sid = {}
+        return onto_by_sid
+
     liveness = _UsageLiveness(open_names, core_alive, tmux_name_for)
     try:
         sig = inspect.signature(record_reader.list_sessions)
-        accepts_liveness = "liveness" in sig.parameters or any(
+        has_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
-        cards = record_reader.list_sessions(
-            **({"liveness": liveness} if accepts_liveness else {}),
-        )
+        list_kwargs: dict[str, Any] = {}
+        if "liveness" in sig.parameters or has_var_kw:
+            list_kwargs["liveness"] = liveness
+        if "onto_by_sid" in sig.parameters or has_var_kw:
+            list_kwargs["onto_by_sid"] = _get_onto_by_sid()
+        cards = record_reader.list_sessions(**list_kwargs)
     except Exception:  # noqa: BLE001 — 会话目录不可读时降级，不阻断员工清单
         cards = []
 
@@ -379,24 +413,8 @@ def _compute_usage_counts_and_work_summary(
     now_s = time.time()
     now_ms = int(now_s * 1000)
 
-    onto_by_sid: dict[str, Any] | None = None
     probes: Any | None = None
     probes_loaded = False
-
-    def _get_onto_by_sid() -> dict[str, Any]:
-        nonlocal onto_by_sid
-        if onto_by_sid is None:
-            try:
-                from frago.session.service import get_default_session_service
-
-                onto_by_sid = {
-                    rec.session_id: rec
-                    for rec in get_default_session_service().list_sessions()
-                    if getattr(rec, "session_id", None)
-                }
-            except Exception:  # noqa: BLE001
-                onto_by_sid = {}
-        return onto_by_sid
 
     def _get_probes() -> Any | None:
         nonlocal probes, probes_loaded
@@ -1128,12 +1146,19 @@ def _schedule_background_refresh(
     sig: tuple[tuple[str, tuple[str, ...]], ...],
     records: tuple[EmployeePostRecord, ...],
 ) -> bool:
-    """Singleflight 后台异步刷新进程内内存快照；同 key 已在飞则合并跳过。"""
+    """Singleflight 后台异步刷新进程内内存快照；复用常驻单线程执行器避免短命线程抖动。"""
+    global _bg_refresh_executor
     key = (env, sig)
     with _lock:
         if key in _bg_refresh_keys or _inflight_key == key:
             return False
         _bg_refresh_keys.add(key)
+        if _bg_refresh_executor is None:
+            _bg_refresh_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="frago-employee-usage-swr",
+            )
+        executor = _bg_refresh_executor
 
     def _worker() -> None:
         try:
@@ -1148,12 +1173,12 @@ def _schedule_background_refresh(
             with _lock:
                 _bg_refresh_keys.discard(key)
 
-    thread = threading.Thread(
-        target=_worker,
-        name="frago-employee-usage-swr",
-        daemon=True,
-    )
-    thread.start()
+    try:
+        executor.submit(_worker)
+    except RuntimeError:
+        with _lock:
+            _bg_refresh_keys.discard(key)
+        return False
     return True
 
 

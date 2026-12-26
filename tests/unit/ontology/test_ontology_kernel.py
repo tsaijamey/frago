@@ -2983,6 +2983,7 @@ class TestAgentKernelOntologyAndProjector:
             "context_watermark",
             "hook_injection",
             "subscription_probe",
+            "cold_start_prompt_delivery",
         }
 
     def test_agent_capability_matrix_and_query_helper(self) -> None:
@@ -3031,7 +3032,7 @@ class TestAgentKernelOntologyAndProjector:
         )
 
         all_kernels = list_agent_kernels()
-        assert set(all_kernels) == {"agy", "opencode", "codex", "coreagent"}
+        assert set(all_kernels) == {"claude", "agy", "opencode", "codex", "coreagent"}
         assert set(list_agent_kernels(include_disabled=True)) == {
             "claude",
             "agy",

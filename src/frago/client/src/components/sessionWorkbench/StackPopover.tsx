@@ -9,6 +9,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
@@ -721,7 +722,7 @@ export default function StackPopover({
     );
   };
 
-  return (
+  const popoverNode = (
     <div
       ref={popRef}
       role="dialog"
@@ -740,4 +741,41 @@ export default function StackPopover({
       {renderContent()}
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(popoverNode, document.body)
+    : popoverNode;
+}
+
+export interface StackUndoToastProps {
+  visible: boolean;
+  onUndo: () => void;
+  inOsV2?: boolean;
+}
+
+/** 删除暂存 4 秒可撤回轻 Toast：统一视口顶层挂载，避开 OS 2.0 玻璃容器与底部 Dock。 */
+export function StackUndoToast({ visible, onUndo, inOsV2 = false }: StackUndoToastProps) {
+  const { t } = useTranslation();
+  if (!visible) return null;
+  const toastNode = (
+    <div
+      className={`stack-toast${inOsV2 ? ' is-osv2' : ''}`}
+      data-testid="stack-delete-toast"
+      role="status"
+      aria-live="polite"
+    >
+      <span>{t('workbench.stack.deletedToast')}</span>
+      <button
+        type="button"
+        data-testid="stack-toast-undo"
+        className="stack-toast-undo"
+        onClick={onUndo}
+      >
+        {t('workbench.stack.undo')}
+      </button>
+    </div>
+  );
+  return typeof document !== 'undefined'
+    ? createPortal(toastNode, document.body)
+    : toastNode;
 }

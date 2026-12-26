@@ -85,6 +85,7 @@ CAPABILITY_UNSUPPORTED: str = "unsupported"
 AGENT_ORTHOGONAL_FACETS: tuple[str, ...] = (
     "identity_probe",
     "lifecycle_action",
+    "cold_start_prompt_delivery",
     "transcript_sync",
     "awaiting_input_probe",
     "busy_probe",
@@ -97,6 +98,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "claude": {
         "identity_probe": CAPABILITY_NATIVE,
         "lifecycle_action": CAPABILITY_NATIVE,
+        "cold_start_prompt_delivery": CAPABILITY_NATIVE,
         "transcript_sync": CAPABILITY_NATIVE,
         "awaiting_input_probe": CAPABILITY_ADAPTED,
         "busy_probe": CAPABILITY_NATIVE,
@@ -107,6 +109,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "agy": {
         "identity_probe": CAPABILITY_ADAPTED,
         "lifecycle_action": CAPABILITY_NATIVE,
+        "cold_start_prompt_delivery": CAPABILITY_NATIVE,
         "transcript_sync": CAPABILITY_ADAPTED,
         "awaiting_input_probe": CAPABILITY_FALLBACK,
         "busy_probe": CAPABILITY_ADAPTED,
@@ -117,6 +120,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "opencode": {
         "identity_probe": CAPABILITY_ADAPTED,
         "lifecycle_action": CAPABILITY_NATIVE,
+        "cold_start_prompt_delivery": CAPABILITY_NATIVE,
         "transcript_sync": CAPABILITY_ADAPTED,
         "awaiting_input_probe": CAPABILITY_FALLBACK,
         "busy_probe": CAPABILITY_ADAPTED,
@@ -127,6 +131,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "codex": {
         "identity_probe": CAPABILITY_ADAPTED,
         "lifecycle_action": CAPABILITY_NATIVE,
+        "cold_start_prompt_delivery": CAPABILITY_NATIVE,
         "transcript_sync": CAPABILITY_ADAPTED,
         "awaiting_input_probe": CAPABILITY_ADAPTED,
         "busy_probe": CAPABILITY_ADAPTED,
@@ -137,6 +142,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
     "coreagent": {
         "identity_probe": CAPABILITY_NATIVE,
         "lifecycle_action": CAPABILITY_NATIVE,
+        "cold_start_prompt_delivery": CAPABILITY_NATIVE,
         "transcript_sync": CAPABILITY_NATIVE,
         "awaiting_input_probe": CAPABILITY_ADAPTED,
         "busy_probe": CAPABILITY_NATIVE,
@@ -159,6 +165,7 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "native_model_injection": "cli_flag",
         "capability_tier": "tier1",
         "profile_mode": "file_and_env",
+        "cold_start_prompt_delivery_note": "--resume <ID> -- \"<短指令>\" 直传（25s 确认窗 + 目标目录 realpath 信任预写）",
         "capabilities": AGENT_CAPABILITY_MATRIX["claude"],
     },
     "agy": {
@@ -173,6 +180,7 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "native_model_injection": "cli_flag",
         "capability_tier": "tier2",
         "profile_mode": "file_and_env",
+        "cold_start_prompt_delivery_note": "--resume <ID> -i \"<短指令>\" 直传（15s 确认窗 + realpath 目录信任预写）",
         "capabilities": AGENT_CAPABILITY_MATRIX["agy"],
     },
     "opencode": {
@@ -187,6 +195,7 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "native_model_injection": "session_env",
         "capability_tier": "tier2",
         "profile_mode": "file_and_env",
+        "cold_start_prompt_delivery_note": "-s -p <session.directory> 直传 + 就绪后四条件唯一单键 Enter 竞态兜底（20s 确认窗）",
         "capabilities": AGENT_CAPABILITY_MATRIX["opencode"],
     },
     "codex": {
@@ -201,6 +210,7 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "native_model_injection": "cli_flag",
         "capability_tier": "tier1",
         "profile_mode": "file_and_env",
+        "cold_start_prompt_delivery_note": "resume <ID> \"<短指令>\" 直传（10s 暂锁确认窗 + rollout 原目录 realpath 同目录锁定）",
         "capabilities": AGENT_CAPABILITY_MATRIX["codex"],
     },
     "coreagent": {
@@ -215,6 +225,7 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "native_model_injection": "none",
         "capability_tier": "tier1",
         "profile_mode": "native_kernel",
+        "cold_start_prompt_delivery_note": "流式 JSON 标准输入管道（stream-json），不经终端模拟输入",
         "capabilities": AGENT_CAPABILITY_MATRIX["coreagent"],
     },
 }
@@ -2084,29 +2095,56 @@ QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD_PCT: int = 15
 QUOTA_EXHAUSTED_THRESHOLD_PCT: int = 5
 
 
+def is_agy_gemini_quota_group(group_name: str | None) -> bool:
+    """Return True iff ``group_name`` identifies Antigravity's authoritative ``Gemini Models`` bucket."""
+    return "gemini" in str(group_name or "").strip().lower()
+
+
+def select_agy_authoritative_quota_group(
+    quota_groups: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """Select the authoritative ``Gemini Models`` quota group for ``agy``.
+
+    Hard rule: ``agy`` quota MUST come strictly from ``Gemini Models`` weekly remaining pct,
+    NEVER from ``Claude and GPT models`` and NEVER by taking ``min(...)`` across groups/windows.
+    """
+    for grp in quota_groups:
+        if isinstance(grp, Mapping) and is_agy_gemini_quota_group(grp.get("group_name")):
+            return grp
+    return None
+
+
 def derive_harness_quota_status(
     *,
     subscription_status: str | None,
     weekly_remaining_pct: int | None = None,
     short_window_remaining_pct: int | None = None,
     active_signals: Sequence[Mapping[str, Any]] = (),
+    agent_type: str | None = None,
 ) -> tuple[str, int | None]:
     """Pure Gate 2 projection: derive ``(quota_status, effective_remaining_pct)`` for one harness.
 
-    Merges official dual-window percentages (``min(weekly, short_window)``) with
-    active runtime cooldown signals (``rate_limited`` / ``quota_exhausted``).
+    For ``agent_type == "agy"``, strictly uses ``weekly_remaining_pct`` (from ``Gemini Models``)
+    and active runtime cooldown signals; ``short_window_remaining_pct`` NEVER participates in
+    ``min(...)`` or triggers ``tight`` / ``exhausted``.
+    For other harnesses, merges official dual-window percentages (``min(weekly, short_window)``)
+    with active runtime cooldown signals (``rate_limited`` / ``quota_exhausted``).
     Never reads disk or spawns subprocesses.
     """
     sub = str(subscription_status or "").strip().lower()
     if sub != "subscribed":
         return "unsubscribed", None
 
-    pct_values: list[int] = []
-    if weekly_remaining_pct is not None:
-        pct_values.append(int(weekly_remaining_pct))
-    if short_window_remaining_pct is not None:
-        pct_values.append(int(short_window_remaining_pct))
-    eff_pct: int | None = min(pct_values) if pct_values else None
+    is_agy = str(agent_type or "").strip().lower() == "agy"
+    if is_agy:
+        eff_pct: int | None = int(weekly_remaining_pct) if weekly_remaining_pct is not None else None
+    else:
+        pct_values: list[int] = []
+        if weekly_remaining_pct is not None:
+            pct_values.append(int(weekly_remaining_pct))
+        if short_window_remaining_pct is not None:
+            pct_values.append(int(short_window_remaining_pct))
+        eff_pct = min(pct_values) if pct_values else None
 
     has_exhausted_signal = any(
         str(sig.get("kind") or "").strip().lower() == "quota_exhausted"
@@ -2126,7 +2164,11 @@ def derive_harness_quota_status(
 
     if has_rate_limit_signal:
         return "tight", eff_pct
-    if short_window_remaining_pct is not None and int(short_window_remaining_pct) < QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD_PCT:
+    if (
+        not is_agy
+        and short_window_remaining_pct is not None
+        and int(short_window_remaining_pct) < QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD_PCT
+    ):
         return "tight", eff_pct
     if eff_pct is not None and eff_pct < QUOTA_WEEKLY_TIGHT_THRESHOLD_PCT:
         return "tight", eff_pct
@@ -2193,17 +2235,35 @@ def derive_model_routing_mode(
 
     def _pct_hint(q: Mapping[str, Any]) -> str:
         eff = q.get("effective_remaining_pct")
-        return f"（有效余量 {eff}%）" if eff is not None else ""
+        if eff is None:
+            return ""
+        if str(q.get("agent_type") or "").strip().lower() == "agy":
+            return f"（Gemini 周余量 {eff}%）"
+        return f"（有效余量 {eff}%）"
 
     if main_is_sub and main_q is not None:
         m_status = str(main_q.get("quota_status") or "abundant")
         m_name = str(main_q.get("display_name") or norm_main)
         m_signals = int(main_q.get("active_signal_count") or 0)
         groups = main_q.get("quota_groups") or []
-        any_group_tight = any(
-            isinstance(g, Mapping) and str(g.get("quota_status") or "") in ("tight", "exhausted")
-            for g in groups
-        )
+        if norm_main == "agy":
+            # agy 唯一权威额度口径 = Gemini Models 周余量；
+            # 严禁让 Claude and GPT models 分组或 5h 短窗把 agy 底座拖入 hybrid_overflow / exhausted。
+            gemini_grp = select_agy_authoritative_quota_group(groups)
+            gemini_weekly = (
+                gemini_grp.get("weekly_remaining_pct")
+                if isinstance(gemini_grp, Mapping)
+                else None
+            )
+            any_group_tight = (
+                gemini_weekly is not None
+                and int(gemini_weekly) < QUOTA_WEEKLY_TIGHT_THRESHOLD_PCT
+            )
+        else:
+            any_group_tight = any(
+                isinstance(g, Mapping) and str(g.get("quota_status") or "") in ("tight", "exhausted")
+                for g in groups
+            )
         if m_status == "abundant" and not any_group_tight:
             return (
                 "subscription_first",
@@ -2289,6 +2349,25 @@ CHANNEL_CONVERSATION_PUBLIC_FIELDS: tuple[str, ...] = (
     "updated_at",
 )
 
+CHANNEL_ROLLOVER_KINDS: tuple[str, ...] = (
+    "auto",
+    "manual_handoff",
+    "manual_new",
+)
+
+CHANNEL_SESSION_WORKBENCH_PROJECTION_FIELDS: tuple[str, ...] = (
+    "channel_conv_key",
+    "channel_generation",
+    "channel_rollover_kind",
+    "channel_rollover_reason",
+)
+
+_CHANNEL_GEN_SUFFIX_RE = re.compile(r"#g(\d+)$")
+_CHANNEL_REASON_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
+_CHANNEL_REASON_PREFIXES: frozenset[str] = frozenset(
+    {"auto_rollover", "auto", "soft", "hard", "manual"}
+)
+
 
 def _opt_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
@@ -2302,6 +2381,207 @@ def _opt_int(val: Any) -> int | None:
         return int(float(text))
     except ValueError:
         return None
+
+
+def _opt_pos_int(val: Any) -> int | None:
+    num = _opt_int(val)
+    return num if (num is not None and num >= 1) else None
+
+
+def _strip_channel_gen_suffix(raw: Any) -> str | None:
+    text = _opt_clean_str(raw)
+    if not text or text == "__fallback__":
+        return None
+    base = _CHANNEL_GEN_SUFFIX_RE.sub("", text).strip()
+    if not base or base == "__fallback__":
+        return None
+    return base
+
+
+def _extract_gen_from_slot_key(slot_key: Any, *, conv_key: str | None) -> int | None:
+    text = _opt_clean_str(slot_key)
+    if not text or text == "__fallback__":
+        return None
+    m = _CHANNEL_GEN_SUFFIX_RE.search(text)
+    if m is not None:
+        return _opt_pos_int(m.group(1))
+    if conv_key and text == conv_key:
+        return 1
+    return None
+
+
+def _opt_carry_context_flag(gen_row: Mapping[str, Any] | None) -> bool | None:
+    if not isinstance(gen_row, Mapping):
+        return None
+    raw = gen_row.get("carry_handoff_context")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    num = _opt_int(raw)
+    if num is not None:
+        return num != 0
+    return None
+
+
+def _normalize_channel_rollover_reason(raw: Any) -> str | None:
+    """Normalize a raw rollover reason into a structured machine-readable enum code (no UI prose)."""
+    text = _opt_clean_str(raw)
+    if not text:
+        return None
+    cur = text.lower()
+    for _ in range(2):
+        if ":" not in cur:
+            break
+        prefix, rest = cur.split(":", 1)
+        if prefix.strip() in _CHANNEL_REASON_PREFIXES:
+            cur = rest.strip()
+        else:
+            break
+    if not cur or not _CHANNEL_REASON_CODE_RE.match(cur):
+        return None
+    return cur
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChannelSessionWorkbenchProjection:
+    """Read-only 4-field channel lineage projection for `/api/workbench/sessions` cards.
+
+    Non-channel sessions strictly project all four fields as ``None``.
+    """
+
+    channel_conv_key: str | None = None
+    channel_generation: int | None = None
+    channel_rollover_kind: str | None = None
+    channel_rollover_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            field: getattr(self, field)
+            for field in CHANNEL_SESSION_WORKBENCH_PROJECTION_FIELDS
+        }
+
+
+def project_channel_session_workbench_fields(
+    *,
+    is_channel_session: bool,
+    gen_row: Mapping[str, Any] | None = None,
+    conv_row: Mapping[str, Any] | None = None,
+    session_extra: Mapping[str, Any] | None = None,
+    relation_kind: str | None = None,
+    relation_note: str | None = None,
+) -> ChannelSessionWorkbenchProjection:
+    """Single authoritative read-only projector for channel conversation grouping & rollover metadata.
+
+    Precedence & invariants:
+    1. Non-channel sessions (human / web / terminal / worker / schedule / clone) ALWAYS return all ``None``.
+    2. ``channel_conv_key`` prefers ``channel_conversation_generations.conv_key`` ->
+       ``channel_conversations.conv_key`` -> ``sessions.extra_json.conv_key`` -> stripped ``slot_key``.
+    3. ``channel_generation`` prefers ``channel_conversation_generations.generation`` ->
+       ``sessions.extra_json.generation`` -> ``channel_conversations.active_generation`` ->
+       ``#g<N>`` suffix parsed from ``slot_key``.
+    4. ``channel_rollover_kind`` & ``channel_rollover_reason`` describe **how this generation was entered**
+       (never the retirement reason written onto a superseded generation row):
+       - Generation 1 (root) ALWAYS projects ``(None, None)``.
+       - Primary source is ``session_relations.note`` (``auto_rollover:<reason>`` / ``manual:<reason>``)
+         combined with ``channel_conversation_generations.carry_handoff_context`` to cleanly separate
+         ``"auto"``, ``"manual_handoff"``, and ``"manual_new"``.
+       - Only when ``relation_note`` is absent on G2+ does it fall back to ``gen_row`` (and only reads
+         ``gen_row.rollover_reason`` if ``gen_row.superseded_by`` is empty so a retirement reason is
+         never misattributed as an entry reason).
+    """
+    if not is_channel_session:
+        return ChannelSessionWorkbenchProjection()
+
+    extra = session_extra if isinstance(session_extra, Mapping) else {}
+    gen = gen_row if isinstance(gen_row, Mapping) else None
+    conv = conv_row if isinstance(conv_row, Mapping) else None
+
+    conv_key = (
+        _strip_channel_gen_suffix(gen.get("conv_key") if gen is not None else None)
+        or _strip_channel_gen_suffix(conv.get("conv_key") if conv is not None else None)
+        or _strip_channel_gen_suffix(extra.get("conv_key"))
+        or _strip_channel_gen_suffix(gen.get("slot_key") if gen is not None else None)
+        or _strip_channel_gen_suffix(extra.get("slot_key"))
+    )
+
+    generation = (
+        _opt_pos_int(gen.get("generation") if gen is not None else None)
+        or _opt_pos_int(extra.get("generation"))
+        or _opt_pos_int(conv.get("active_generation") if conv is not None else None)
+        or _extract_gen_from_slot_key(
+            gen.get("slot_key") if gen is not None else None, conv_key=conv_key
+        )
+        or _extract_gen_from_slot_key(extra.get("slot_key"), conv_key=conv_key)
+    )
+
+    clean_rel_kind = str(relation_kind or "").strip().lower() or None
+    clean_note = _opt_clean_str(relation_note)
+    note_low = clean_note.lower() if clean_note else ""
+    carry_context = _opt_carry_context_flag(gen)
+
+    rollover_kind: str | None = None
+    rollover_reason: str | None = None
+
+    # Generation 1 is always the original conversation root unless an explicit rollover note says otherwise.
+    is_g1_root = generation == 1 and not (
+        note_low.startswith("auto_rollover:") or note_low.startswith("manual:")
+    )
+    if not is_g1_root:
+        if note_low.startswith("auto_rollover:") and clean_rel_kind in (None, "handoff"):
+            rollover_kind = "auto"
+            rollover_reason = _normalize_channel_rollover_reason(
+                clean_note.split(":", 1)[1] if clean_note else None
+            )
+        elif note_low.startswith("manual:") and clean_rel_kind in (None, "handoff"):
+            parsed_reason = _normalize_channel_rollover_reason(
+                clean_note.split(":", 1)[1] if clean_note else None
+            )
+            if carry_context is False or parsed_reason in ("manual_new", "new"):
+                rollover_kind = "manual_new"
+            else:
+                rollover_kind = "manual_handoff"
+            rollover_reason = parsed_reason or rollover_kind
+        elif generation is not None and generation >= 2:
+            # Fallback when session_relations.note is absent on a G2+ row.
+            is_retired = bool(_opt_clean_str(gen.get("superseded_by")) if gen is not None else None)
+            raw_gen_reason = _opt_clean_str(gen.get("rollover_reason")) if gen is not None else None
+            if carry_context is False:
+                rollover_kind = "manual_new"
+                fallback_reason = (
+                    _normalize_channel_rollover_reason(raw_gen_reason)
+                    if not is_retired
+                    else None
+                )
+                rollover_reason = fallback_reason or "manual_new"
+            elif not is_retired and raw_gen_reason:
+                norm_reason = _normalize_channel_rollover_reason(raw_gen_reason)
+                if raw_gen_reason.lower().startswith("manual") or norm_reason in (
+                    "manual_new",
+                    "manual_handoff",
+                    "new",
+                    "handoff",
+                ):
+                    rollover_kind = (
+                        "manual_new"
+                        if norm_reason in ("manual_new", "new")
+                        else "manual_handoff"
+                    )
+                    rollover_reason = norm_reason or rollover_kind
+                elif norm_reason:
+                    rollover_kind = "auto"
+                    rollover_reason = norm_reason
+            elif clean_rel_kind == "handoff":
+                # Retired G2+ row missing relation_note: do not misattribute retirement rollover_reason.
+                rollover_kind = "auto"
+                rollover_reason = None
+
+    return ChannelSessionWorkbenchProjection(
+        channel_conv_key=conv_key,
+        channel_generation=generation,
+        channel_rollover_kind=rollover_kind,
+        channel_rollover_reason=rollover_reason,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)

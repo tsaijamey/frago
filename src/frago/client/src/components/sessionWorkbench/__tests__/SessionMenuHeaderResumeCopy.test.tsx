@@ -8,6 +8,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
+import { resetAgentClientsCache, warmupAgentClients } from '@/hooks/useAgentClients';
 import i18n from '@/i18n';
 
 beforeAll(async () => {
@@ -73,6 +74,7 @@ vi.mock('../RecordStream', () => ({
 function session(
   id: string,
   family: WorkbenchSession['family'] = 'codex',
+  over: Partial<WorkbenchSession> = {},
 ): WorkbenchSession {
   const now = Date.now();
   return {
@@ -89,11 +91,13 @@ function session(
     digest_stuck: null,
     origin: 'human',
     parent_session_id: null,
+    ...over,
   };
 }
 
 beforeEach(() => {
   page.sessions = [];
+  resetAgentClientsCache();
   vi.stubGlobal(
     'fetch',
     vi.fn(async () => ({ ok: true, json: async () => ({ viewed: {} }) }))
@@ -102,6 +106,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.unstubAllGlobals();
+  resetAgentClientsCache();
   const { usePageStore } = await import('@/stores/pageStore');
   usePageStore.getState().setWorkbenchSessionId(null);
 });
@@ -130,7 +135,7 @@ describe('详情页头的复制续接命令', () => {
     expect(headerMenu).toBeTruthy();
     fireEvent.click(headerMenu!);
 
-    expect(screen.getByTestId('copy-resume').textContent).toBe('复制续接命令');
+    expect(screen.getByTestId('copy-resume').textContent).toBe('复制终端命令');
     await act(async () => {
       fireEvent.click(screen.getByTestId('copy-resume'));
     });
@@ -138,7 +143,9 @@ describe('详情页头的复制续接命令', () => {
     expect(writeText).toHaveBeenCalledWith(`codex resume ${MAIN}`);
   });
 
-  it('历史 claude-code 会话在页头菜单隐藏复制终端续接命令', async () => {
+  it('活跃 claude-code 会话在页头菜单恢复展示复制终端命令，仅在 read_only 或服务端禁用时隐藏', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     page.sessions = [session(MAIN, 'claude-code')];
     const view = await mountOn(MAIN);
 
@@ -148,6 +155,47 @@ describe('详情页头的复制续接命令', () => {
     expect(headerMenu).toBeTruthy();
     fireEvent.click(headerMenu!);
 
+    expect(screen.getByTestId('copy-resume').textContent).toBe('复制终端命令');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('copy-resume'));
+    });
+    expect(writeText).toHaveBeenCalledWith(`claude --resume ${MAIN}`);
+    view.unmount();
+
+    // 当服务端动态返回 disabled_harnesses: ['claude'] 时自动收敛隐藏
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/workbench/agents')) {
+          return {
+            ok: true,
+            json: async () => ({ agents: [], default: 'agy', disabled_harnesses: ['claude'] }),
+          };
+        }
+        return { ok: true, json: async () => ({ viewed: {} }) };
+      })
+    );
+    await warmupAgentClients({ refresh: true });
+
+    const disabledView = await mountOn(MAIN);
+    const disabledHeaderMenu = disabledView.container.querySelector(
+      'button[data-testid="session-menu-button"][data-variant="header"]'
+    );
+    expect(disabledHeaderMenu).toBeTruthy();
+    fireEvent.click(disabledHeaderMenu!);
+    expect(screen.queryByTestId('copy-resume')).toBeNull();
+    disabledView.unmount();
+
+    // 带 read_only 标记的历史会话亦隐藏复制终端命令
+    resetAgentClientsCache();
+    page.sessions = [session(MAIN, 'claude-code', { read_only: true })];
+    const roView = await mountOn(MAIN);
+    const roHeaderMenu = roView.container.querySelector(
+      'button[data-testid="session-menu-button"][data-variant="header"]'
+    );
+    expect(roHeaderMenu).toBeTruthy();
+    fireEvent.click(roHeaderMenu!);
     expect(screen.queryByTestId('copy-resume')).toBeNull();
   });
 

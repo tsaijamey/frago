@@ -41,9 +41,14 @@ def _seed_ranking_snapshot(tmp_path: Path) -> None:
                 "quota_groups": [
                     {
                         "group_name": "Gemini Models",
-                        "weekly_remaining_pct": 77,
-                        "short_window_remaining_pct": 92,
-                    }
+                        "weekly_remaining_pct": 99,
+                        "short_window_remaining_pct": 95,
+                    },
+                    {
+                        "group_name": "Claude and GPT models",
+                        "weekly_remaining_pct": 60,
+                        "short_window_remaining_pct": 100,
+                    },
                 ],
             },
             {
@@ -137,9 +142,11 @@ class TestEmployeeRankingGuidanceHeader:
         assert "策略:" in text
         assert "frago book model-routing-guide" in text
         assert expected_cmd_token in text
-        assert "`claude`:" not in text
         if not slim:
+            assert "`claude`:" in text
             assert "单目标/全坐标/死红线/明验收" in text
+            assert "`agy`:订阅(余99%)→" in text
+            assert "(余60%)" not in text
 
     def test_clone_depth_one_context_block_stays_within_budget(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

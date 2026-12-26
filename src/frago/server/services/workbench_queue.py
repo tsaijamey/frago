@@ -21,8 +21,11 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+from frago.server.services.timer_wheel import TimerHandle, get_default_timer_scheduler
 
 try:
     import fcntl
@@ -145,8 +148,8 @@ _active_abort_epoch: dict[str, int] = {}
 _queued_sessions: set[str] = set()
 _seeded_from_disk: bool = False
 
-#: 每场会话的后台静置重试定时器（session_id → Timer），用于跨过 Stop hook 忙碌窗口。
-_settle_timers: dict[str, threading.Timer] = {}
+#: 每场会话的后台静置重试定时器（session_id → TimerHandle），由共享单线程时间轮统一调度。
+_settle_timers: dict[str, TimerHandle] = {}
 
 #: 后台巡检瞬时 ``kind=busy`` 退避内存态：``session_id -> (item_id, consecutive_busy, next_retry_monotonic)``。
 _busy_retry_state: dict[str, tuple[str, int, float]] = {}
@@ -3492,14 +3495,16 @@ def schedule_auto_inject_after_settle(
     limit = len(SETTLE_RETRY_DELAYS) if max_retries is None else max(0, int(max_retries))
 
     def _schedule_step(wait_s: float, attempt: int) -> None:
-        timer = threading.Timer(max(0.0, float(wait_s)), _run_step, args=(attempt,))
-        timer.daemon = True
         with _locks_guard:
             old = _settle_timers.get(session_id)
-            if old is not None and old is not timer:
-                old.cancel()
+            timer = get_default_timer_scheduler().schedule(
+                max(0.0, float(wait_s)),
+                _run_step,
+                args=(attempt,),
+            )
             _settle_timers[session_id] = timer
-        timer.start()
+        if old is not None and old is not timer:
+            old.cancel()
 
     def _run_step(attempt: int) -> None:
         with _locks_guard:
@@ -3627,16 +3632,34 @@ def patrol_active_queues(*, sync: bool = False) -> list[str]:
 
 
 _patrolling = False
+_patrol_executor: ThreadPoolExecutor | None = None
+
+
+def shutdown_patrol_executor(*, wait: bool = False) -> None:
+    """Shut down the bounded single-worker patrol executor (invoked on server teardown)."""
+    global _patrol_executor
+    with _locks_guard:
+        executor = _patrol_executor
+        _patrol_executor = None
+    if executor is not None:
+        with contextlib.suppress(Exception):
+            executor.shutdown(wait=wait, cancel_futures=True)
 
 
 def patrol_active_queues_async() -> None:
-    """在独立守护线程中触发一次队列巡检，避免阻塞 ``GET /api/workbench/sessions`` 列表响应。"""
-    global _patrolling
+    """在共享单线程有界执行器中触发一次队列巡检，避免每次新启短命守护线程。"""
+    global _patrolling, _patrol_executor
     _seed_queued_sessions_once()
     with _locks_guard:
         if not _queued_sessions or _patrolling:
             return
         _patrolling = True
+        if _patrol_executor is None:
+            _patrol_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="frago-queue-patrol",
+            )
+        executor = _patrol_executor
 
     def _worker() -> None:
         global _patrolling
@@ -3646,6 +3669,10 @@ def patrol_active_queues_async() -> None:
             with _locks_guard:
                 _patrolling = False
 
-    threading.Thread(target=_worker, name="workbench-queue-patrol", daemon=True).start()
+    try:
+        executor.submit(_worker)
+    except RuntimeError:
+        with _locks_guard:
+            _patrolling = False
 
 

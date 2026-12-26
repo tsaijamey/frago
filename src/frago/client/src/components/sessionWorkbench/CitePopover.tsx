@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import type { CiteDefinition } from '@/components/ui/citations';
 
@@ -46,7 +47,7 @@ export default function CitePopover({
     ? def.uri
     : `${def.filePath ?? ''}${def.line ? `:${def.line}` : ''}`;
 
-  return (
+  const popoverNode = (
     <div
       ref={popRef}
       className="cite-popover open"
@@ -85,4 +86,8 @@ export default function CitePopover({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(popoverNode, document.body)
+    : popoverNode;
 }

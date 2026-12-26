@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -32,7 +33,7 @@ class FakeTmux:
 
     def __call__(self, argv: list[str]) -> str:
         self.commands.append(argv)
-        if argv[:1] == ["tmux"] and argv[1:2] == ["capture-pane"]:
+        if argv and Path(argv[0]).name == "tmux" and argv[1:2] == ["capture-pane"]:
             return self._panes.pop(0) if len(self._panes) > 1 else self._panes[0]
         return ""
 
@@ -198,7 +199,7 @@ def test_send_positive_timeout_still_caps_the_turn() -> None:
 
 
 # ── driver 注册表 ──────────────────────────────────────────────────
-from frago.agent_driver.drivers.claude import CLAUDE_DRIVER
+from frago.agent_driver.drivers.claude import CLAUDE_DRIVER  # noqa: E402
 
 
 def test_load_driver_known_agents() -> None:
@@ -219,7 +220,8 @@ def test_claude_submit_single_enter() -> None:
     sess = TmuxAgentSession("c", driver, cwd="/tmp", runner=fake, sleep=_no_sleep)
     driver.submit(sess, "hello")
     keys = fake.sent_keys()
-    assert ["tmux", "send-keys", "-t", sess.tmux_name, "-l", "--", "hello"] in keys
+    normalized_keys = [[Path(c[0]).name, *c[1:]] for c in keys]
+    assert ["tmux", "send-keys", "-t", sess.tmux_name, "-l", "--", "hello"] in normalized_keys
     enter_count = sum(1 for k in keys if k[-1] == "Enter")
     assert enter_count == 1
 
@@ -1106,7 +1108,9 @@ def test_send_text_chunks_small_enough_not_to_read_as_one_paste() -> None:
     assert [c[-1] for c in sent] == ["x" * chunk, "x" * chunk, "x" * (1001 - 2 * chunk)]
     # 每块都走同一条字面投喂（`-l` + `--`），块间停一口气，第一块之前不停。
     assert all(
-        c[:6] == ["tmux", "send-keys", "-t", sess.tmux_name, "-l", "--"] for c in sent
+        Path(c[0]).name == "tmux"
+        and c[1:6] == ["send-keys", "-t", sess.tmux_name, "-l", "--"]
+        for c in sent
     ), sent
     assert sleeps == [TmuxAgentSession._SEND_TEXT_PAUSE_S] * (len(sent) - 1)
     # 短正文不拆、也不停。
@@ -1309,7 +1313,9 @@ def test_native_tmux_uses_isolated_socket_when_authorized(monkeypatch) -> None:
     monkeypatch.setattr(mod, "_default_runner", lambda argv: (seen.append(argv) or ""))
     sess = TmuxAgentSession("sock-1", _echo_driver(), cwd="/tmp", sleep=_no_sleep)
     sess._tmux("list-sessions")
-    assert seen == [["tmux", "-L", "frago-iso-test-sock", "list-sessions"]]
+    assert len(seen) == 1
+    assert Path(seen[0][0]).name == "tmux"
+    assert seen[0][1:] == ["-L", "frago-iso-test-sock", "list-sessions"]
 
 
 def test_send_text_off_windows_never_gates(monkeypatch) -> None:

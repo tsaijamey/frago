@@ -112,10 +112,20 @@ def test_resolve_profile_coreagent_endpoint_and_incompat(fake_profiles):
         resolve_kernel_profile_launch("coreagent", "p-agy")
 
 
-def test_resolve_profile_claude_endpoint_env_and_model(fake_profiles):
-    # Claude Code 已临时禁用，resolve_kernel_profile_launch 拒绝 claude 并对活跃内核 opencode 正常解析
-    with pytest.raises(ProfileLaunchError):
-        resolve_kernel_profile_launch("claude", "DeepSeek-V3")
+def test_resolve_profile_claude_endpoint_env_and_model(fake_profiles, monkeypatch):
+    # Claude Code 恢复启用后正常解析 endpoint env 与 model；当总闸禁用时拒绝
+    import frago.ontology.runtime as ont_runtime
+
+    cl_spec = resolve_kernel_profile_launch("claude", "DeepSeek-V3")
+    assert cl_spec.profile_id == "p-ds"
+    assert cl_spec.kernel_profile_id is None
+    assert cl_spec.model == "deepseek-chat"
+    assert cl_spec.env.get("ANTHROPIC_API_KEY")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
+        with pytest.raises(ProfileLaunchError):
+            resolve_kernel_profile_launch("claude", "DeepSeek-V3")
 
     spec = resolve_kernel_profile_launch("opencode", "DeepSeek-V3")
     assert spec.profile_id == "p-ds"

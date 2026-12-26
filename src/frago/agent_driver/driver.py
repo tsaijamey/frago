@@ -48,6 +48,46 @@ class LaunchCtx:
     # 执行的，写在命令行上会进 shell 历史、也会留在屏上。``profile_env`` 把三样都放进
     # 环境，launch 从这里读出地址与模型拼开关，密钥原样留在环境里。
     env: Mapping[str, str] = field(default_factory=dict)
+    # 冷启动首句直传内容（非 None 时由支持 native 冷启动直传的驱动拼入启动命令参数）。
+    # 缺省 None：保持纯预热启动（frago agent start）及既有三段式 fallback 路径零变更。
+    initial_prompt: str | None = None
+    # 是否强制要求目标会话记录在底层原生存储中真实存在（已停会话恢复场景为 True）。
+    # 缺失时驱动 MUST 抛 TmuxSendError(..., error_kind="session_record_missing")，
+    # 严禁静默降级为裸起新会话。
+    require_existing_session: bool = False
+
+
+@dataclass(frozen=True)
+class ColdStartSpec:
+    """驱动声明的冷启动首句直传契约（零末端特判，一切特异性收敛到驱动侧）。"""
+
+    #: 有界启动确认窗（秒）：满窗进程存活但转录零推进即抛 submit_unconfirmed，严禁自动重发。
+    confirm_window_s: float
+    #: 是否支持对已有已停会话执行冷启动首句直传恢复。
+    supports_resume_delivery: bool = True
+    #: 是否支持对全新未建会话执行冷启动首句直传。
+    supports_new_session_delivery: bool = False
+    #: 启动前存在性硬校验：针对目标续接会话核验原生存储是否存在；返回 False 触发 409 session_record_missing。
+    verify_resume_target_exists: Callable[[LaunchCtx], bool] | None = None
+    #: 启动前/确认窗内读取原生转录基线快照，用于核验首句落地与三条件回退闸门的「转录零变化」。
+    transcript_baseline: Callable[[TmuxAgentSession], Any] | None = None
+    #: 判断当前转录快照相对启动前基线是否已发生真实推进。
+    has_transcript_advanced: Callable[[TmuxAgentSession, Any, Any], bool] | None = None
+    #: TC-4a 会话记录缺失错误特征（全回滚区匹配 → 映射 session_record_missing，严禁回退重试）。
+    missing_session_patterns: tuple[str, ...] = ()
+    #: TC-4b 非法参数标志特征（即刻非零退出 + 全回滚区命中 + 转录零变化 → 单次静默降级 fallback 并缓存）。
+    unsupported_flag_patterns: tuple[str, ...] = ()
+    #: 启动确认窗内鉴权登录墙 / 目录信任 / 危险模式 / API Key / 跨目录选择模态阻断特征。
+    startup_block_patterns: tuple[str, ...] = ()
+    #: 可选：驱动级短载体压缩函数；未提供时走通用 prepare_cold_start_prompt。
+    prepare_prompt: Callable[[str, LaunchCtx], str] | None = None
+    #: 可选：确认窗内确定性就绪后动作钩子（如 OpenCode 四条件唯一单键 Enter 竞态兜底）。
+    #: 签名：(session, pane, baseline, now_mono, state_dict) -> None
+    post_launch_poll_hook: (
+        Callable[[TmuxAgentSession, str, Any, float, dict[str, Any]], None] | None
+    ) = None
+    #: 三条件静默回退判定窗口（秒）：仅在此短窗口内即刻非零退出才符合静默降级条件之一。
+    fallback_exit_window_s: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -123,6 +163,9 @@ class LifecycleActionFacet:
     accepts_session_id: bool = False
     clear_input: Callable[[TmuxAgentSession], bool] | None = None
     exception_handlers: list[ExceptionHandler] = field(default_factory=list)
+    cold_start_prompt_delivery: str = "fallback"
+    cold_start_spec: ColdStartSpec | None = None
+    resolve_launch_cwd: Callable[[LaunchCtx], str] | None = None
     capability_level: str = "native"
 
 
@@ -372,6 +415,10 @@ class AgentDriver:
     merges_tool_context_into_result: bool = False
     # 可选：该内核原生的补丁类工具名元组，供钩子引擎拆解为文件级 Write/Edit 事件（codex 为 ("apply_patch",)）。
     patch_tool_names: tuple[str, ...] = ()
+    # 可选：冷启动首句直传契约（零末端特判，驱动自声明确认窗/校验/特征词/兜底状态机）。
+    cold_start_spec: ColdStartSpec | None = None
+    # 可选：启动工作目录归一化/同目录锁定钩子（如 Codex rollout 原目录 realpath 锁定）。
+    resolve_launch_cwd: Callable[[LaunchCtx], str] | None = None
     # 可选：外部显式注入的完整切面结构覆盖。
     facets_override: AgentDriverFacets | None = None
 
@@ -430,6 +477,9 @@ class AgentDriver:
                 accepts_session_id=self.accepts_session_id,
                 clear_input=self.clear_input,
                 exception_handlers=list(self.exception_handlers),
+                cold_start_prompt_delivery=self.get_capability_level("cold_start_prompt_delivery"),
+                cold_start_spec=self.cold_start_spec,
+                resolve_launch_cwd=self.resolve_launch_cwd,
                 capability_level=self.get_capability_level("lifecycle_action"),
             ),
             transcript_sync=TranscriptSyncFacet(
@@ -507,6 +557,7 @@ class AgentDriver:
             "native_model_injection": meta.get("native_model_injection", "none"),
             "capability_tier": meta.get("capability_tier", "tier2"),
             "profile_mode": self.facets.hook_injection.profile_mode,
+            "cold_start_prompt_delivery_note": meta.get("cold_start_prompt_delivery_note", ""),
             "capabilities": dict(meta.get("capabilities", {})),
         }
 

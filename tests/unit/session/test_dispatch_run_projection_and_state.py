@@ -314,6 +314,8 @@ def test_read_handle_only_when_unambiguous_and_after_native_lookup(isolated_env)
         "disp-claimed-first", target_sid=CHILD_SID_1, launch_handle=HANDLE_SID, session_jump_ready=True
     )
     async_dispatch.save_dispatch_job(first)
+    # A parent lookup may have primed the snapshot before the first handle lookup.
+    assert CHILD_SID_1 in async_dispatch.latest_dispatch_parents_by_target()
     prefix = HANDLE_SID[:8]
     assert list(session_read_candidates(prefix)) == [prefix, CHILD_SID_1]
     second = _make_job(

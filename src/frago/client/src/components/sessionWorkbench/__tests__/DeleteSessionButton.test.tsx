@@ -134,10 +134,32 @@ describe('Delete session（菜单项）', () => {
     await confirmDelete();
 
     await waitFor(() => expect(screen.getByTestId('session-delete-error')).toBeTruthy());
-    expect(screen.getByTestId('session-delete-error').textContent).toContain('关闭 tmux 会话');
-    // 拒绝就是真的什么都没删，确认那一段也不许自己收掉——人正好在同一个菜单里先关 tmux。
+    const errText = screen.getByTestId('session-delete-error').textContent ?? '';
+    expect(errText).toContain('结束后台运行');
+    expect(errText).not.toMatch(/tmux/i);
+    // 拒绝就是真的什么都没删，确认那一段也不许自己收掉——人正好在同一个菜单里先结束后台运行。
     expect(onDeleted).not.toHaveBeenCalled();
     expect(screen.getByTestId('session-delete-confirm')).toBeTruthy();
+  });
+
+  it('英文界面删不动提示指向 Stop background 且不含 tmux', async () => {
+    await i18n.changeLanguage('en');
+    try {
+      mockDelete({
+        ok: false,
+        status: 409,
+        body: { detail: 'still running' },
+      });
+      openDelete(vi.fn());
+      await confirmDelete();
+
+      await waitFor(() => expect(screen.getByTestId('session-delete-error')).toBeTruthy());
+      const errText = screen.getByTestId('session-delete-error').textContent ?? '';
+      expect(errText).toContain('Stop background');
+      expect(errText).not.toMatch(/tmux/i);
+    } finally {
+      await i18n.changeLanguage('zh');
+    }
   });
 
   it('本机已经没有这场时，说的是不用再删，而不是没删掉', async () => {

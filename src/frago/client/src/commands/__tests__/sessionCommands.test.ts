@@ -289,6 +289,24 @@ describe('Rev.3 · L2 sessionCommands 与 inFlightRegistry 存活锁网关', () 
     ).toBe('submit_unconfirmed');
     expect(
       classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'session_record_missing',
+        blockReason: null,
+      })
+    ).toBe('session_record_missing');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'startup_auth_or_trust_blocked',
+        blockReason: null,
+      })
+    ).toBe('startup_auth_or_trust_blocked');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'startup_process_exited',
+        blockReason: null,
+      })
+    ).toBe('startup_process_exited');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
         errorKind: 'other',
         blockReason: 'card_session_mismatch',
       })
@@ -341,6 +359,39 @@ describe('Rev.3 · L2 sessionCommands 与 inFlightRegistry 存活锁网关', () 
           error_kind: 'submit_unconfirmed',
         },
         expectedCode: 'submit_unconfirmed',
+        expectedBlockReason: null,
+      },
+      {
+        name: 'session_record_missing',
+        status: 409,
+        body: {
+          detail: 'RAW_INTERNAL_UUID_MISSING_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'session_record_missing',
+        },
+        expectedCode: 'session_record_missing',
+        expectedBlockReason: null,
+      },
+      {
+        name: 'startup_auth_or_trust_blocked',
+        status: 409,
+        body: {
+          detail: 'RAW_AUTH_WALL_DETAIL_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'startup_auth_or_trust_blocked',
+        },
+        expectedCode: 'startup_auth_or_trust_blocked',
+        expectedBlockReason: null,
+      },
+      {
+        name: 'startup_process_exited',
+        status: 409,
+        body: {
+          detail: 'RAW_EXIT_RC1_DETAIL_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'startup_process_exited',
+        },
+        expectedCode: 'startup_process_exited',
         expectedBlockReason: null,
       },
       {

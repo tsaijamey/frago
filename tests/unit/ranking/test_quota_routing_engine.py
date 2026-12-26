@@ -1,7 +1,7 @@
-"""WP-2 自动化单测：双轨额度信号采集、5h 短窗归并与两阶段订阅优先分流引擎。
+"""WP-2 自动化单测：双轨额度信号采集、agy Gemini 周额度权威口径与两阶段订阅优先分流引擎。
 
-覆盖 04a 4.4 节全部核心断言：
-1. `agy` 周余量 70% 但 5h 短窗 10% 时准确触发 `tight` + `hybrid_overflow`（`routing.primaryQuotaTight`），且 `_parse_agy_usage` 准确解析双窗；
+覆盖核心断言：
+1. `_parse_agy_usage` 准确解析双窗供设置页工具卡展示，且 `agy` 汇总与本体判定严格只取 `Gemini Models` 周余量，绝不对四个额度取最小值；
 2. 运行期 429 信号写入/去重/15 分钟内连续 2 次升级 `quota_exhausted`/过期自愈/脱敏/零正文误触发；
 3. 三类零先验用户画像：纯订阅无 API、订阅紧张 + 低价健康 API、纯 API 无订阅；
 4. 常态订阅严格压过免费通道与按量 API，紧张态 T3 攻坚/读图留订阅、T1/T2 纯文本具体活分流低价健康外部 API。
@@ -17,6 +17,10 @@ from typing import Any
 import pytest
 
 from frago.init.subscription_probe import _parse_agy_usage
+from frago.ontology.projectors import (
+    derive_harness_quota_status,
+    derive_model_routing_mode,
+)
 from frago.ranking import (
     build_routing_overview,
     clear_quota_signals,
@@ -25,12 +29,15 @@ from frago.ranking import (
     recommend_for_tier,
     record_quota_signal,
 )
+from frago.ranking.engine import _match_agy_quota_info, _match_agy_quota_pct
 
 
 def _sample_snapshot(
     *,
     agy_weekly: int | None = 75,
     agy_short: int | None = 90,
+    agy_3p_weekly: int | None = None,
+    agy_3p_short: int | None = None,
     agy_sub_status: str = "subscribed",
     include_api: bool = True,
     include_free: bool = True,
@@ -127,8 +134,9 @@ def _sample_snapshot(
             }
         )
 
-    agy_groups = (
-        [
+    agy_groups: list[dict[str, Any]] = []
+    if agy_sub_status == "subscribed":
+        agy_groups.append(
             {
                 "group_name": "Gemini Models",
                 "weekly_remaining_pct": agy_weekly,
@@ -136,10 +144,17 @@ def _sample_snapshot(
                 "weekly_reset_at": "2026-12-26T00:00:00+08:00",
                 "short_window_reset_at": "2026-12-22T01:00:00+08:00",
             }
-        ]
-        if agy_sub_status == "subscribed"
-        else []
-    )
+        )
+        if agy_3p_weekly is not None or agy_3p_short is not None:
+            agy_groups.append(
+                {
+                    "group_name": "Claude and GPT models",
+                    "weekly_remaining_pct": agy_3p_weekly,
+                    "short_window_remaining_pct": agy_3p_short,
+                    "weekly_reset_at": "2026-12-25T18:00:00+08:00",
+                    "short_window_reset_at": None,
+                }
+            )
     return {
         "schema_version": "1.0",
         "snapshot_date": "2026-12-21",
@@ -220,22 +235,168 @@ class TestDualWindowQuotaParsingAndTightTrigger:
         assert groups[0]["short_window_remaining_pct"] == 10
         assert groups[0]["short_window_reset_at"] == "2026-12-21T23:00:00Z"
 
-    def test_agy_weekly_70_short_10_triggers_tight_and_hybrid_overflow(
+    def test_agy_strictly_uses_gemini_weekly_when_3p_and_5h_are_lower(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """实机回归 1：Gemini 周 99% / 5h 95% + Claude/GPT 周 60% / 5h 100% -> 严禁取最小值 60%，必须报 99%。"""
         monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
-        snap = _sample_snapshot(agy_weekly=70, agy_short=10, include_api=True)
+        snap = _sample_snapshot(
+            agy_weekly=99,
+            agy_short=95,
+            agy_3p_weekly=60,
+            agy_3p_short=100,
+            include_api=True,
+        )
         overview = build_routing_overview(snap, main_harness="agy", quota_signals=[])
 
         agy_q = next(q for q in overview["harness_quotas"] if q["agent_type"] == "agy")
-        assert agy_q["weekly_remaining_pct"] == 70
-        assert agy_q["short_window_remaining_pct"] == 10
-        assert agy_q["effective_remaining_pct"] == 10
+        assert agy_q["weekly_remaining_pct"] == 99
+        assert agy_q["effective_remaining_pct"] == 99
+        assert agy_q["short_window_remaining_pct"] is None
+        assert agy_q["reset_at"] == "2026-12-26T00:00:00+08:00"
+        assert agy_q["quota_status"] == "abundant"
+        assert overview["routing_mode"] == "subscription_first"
+        assert overview["routing_reason_code"] == "routing.subscriptionAbundant"
+        assert overview["recommendations"]["hybrid_overflow_api"] is None
+        # 原始分组探测明细仍完整保留供设置页下方工具卡展示
+        by_group = {g["group_name"]: g for g in agy_q["quota_groups"]}
+        assert set(by_group.keys()) == {"Gemini Models", "Claude and GPT models"}
+        assert by_group["Gemini Models"]["weekly_remaining_pct"] == 99
+        assert by_group["Gemini Models"]["short_window_remaining_pct"] == 95
+        assert by_group["Claude and GPT models"]["weekly_remaining_pct"] == 60
+        assert by_group["Claude and GPT models"]["short_window_remaining_pct"] == 100
+
+    def test_agy_claude_gpt_zero_and_gemini_5h_10_still_abundant_99_subscription_first(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """实机回归 2：Claude/GPT 周 0% 且 Gemini 5h 10%，但 Gemini 周 99% -> 仍判定 99% abundant / subscription_first。"""
+        monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+        snap = _sample_snapshot(
+            agy_weekly=99,
+            agy_short=10,
+            agy_3p_weekly=0,
+            agy_3p_short=0,
+            include_api=True,
+        )
+        overview = build_routing_overview(snap, main_harness="agy", quota_signals=[])
+
+        agy_q = next(q for q in overview["harness_quotas"] if q["agent_type"] == "agy")
+        assert agy_q["weekly_remaining_pct"] == 99
+        assert agy_q["effective_remaining_pct"] == 99
+        assert agy_q["short_window_remaining_pct"] is None
+        assert agy_q["quota_status"] == "abundant"
+        assert overview["routing_mode"] == "subscription_first"
+        assert overview["routing_reason_code"] == "routing.subscriptionAbundant"
+        assert overview["recommendations"]["hybrid_overflow_api"] is None
+        assert overview["recommendations"]["concrete_execution"].startswith("agy:official:")
+
+        # 直接验证本体纯函数投影同样不受 5h 短窗与 Claude/GPT 分组拖累
+        st, eff = derive_harness_quota_status(
+            subscription_status="subscribed",
+            weekly_remaining_pct=99,
+            short_window_remaining_pct=10,
+            agent_type="agy",
+        )
+        assert (st, eff) == ("abundant", 99)
+
+        mode, code, _reason = derive_model_routing_mode(
+            main_harness="agy",
+            harness_quotas=[
+                {
+                    "agent_type": "agy",
+                    "display_name": "Antigravity CLI",
+                    "subscription_status": "subscribed",
+                    "quota_status": "abundant",
+                    "effective_remaining_pct": 99,
+                    "quota_groups": [
+                        {
+                            "group_name": "Gemini Models",
+                            "weekly_remaining_pct": 99,
+                            "short_window_remaining_pct": 10,
+                            "quota_status": "tight",  # 模拟脏短窗状态也绝不拖累
+                        },
+                        {
+                            "group_name": "Claude and GPT models",
+                            "weekly_remaining_pct": 0,
+                            "short_window_remaining_pct": 0,
+                            "quota_status": "exhausted",
+                        },
+                    ],
+                }
+            ],
+            has_snapshot=True,
+        )
+        assert mode == "subscription_first"
+        assert code == "routing.subscriptionAbundant"
+
+    def test_agy_gemini_weekly_below_20_triggers_tight_and_match_helpers_ignore_5h_and_3p(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+        snap = _sample_snapshot(
+            agy_weekly=15,
+            agy_short=95,
+            agy_3p_weekly=100,
+            agy_3p_short=100,
+            include_api=True,
+        )
+        overview = build_routing_overview(snap, main_harness="agy", quota_signals=[])
+
+        agy_q = next(q for q in overview["harness_quotas"] if q["agent_type"] == "agy")
+        assert agy_q["weekly_remaining_pct"] == 15
+        assert agy_q["effective_remaining_pct"] == 15
+        assert agy_q["short_window_remaining_pct"] is None
         assert agy_q["quota_status"] == "tight"
         assert overview["routing_mode"] == "hybrid_overflow"
         assert overview["routing_reason_code"] == "routing.primaryQuotaTight"
         assert overview["recommendations"]["hybrid_overflow_api"] == "api:ds-prof:deepseek-chat"
         assert overview["recommendations"]["concrete_execution"] == "api:ds-prof:deepseek-chat"
+
+        groups = [
+            {
+                "group_name": "Gemini Models",
+                "weekly_remaining_pct": 99,
+                "weekly_reset_at": "2026-12-27T01:00:24Z",
+                "short_window_remaining_pct": 10,
+                "short_window_reset_at": "2026-12-25T04:30:16Z",
+            },
+            {
+                "group_name": "Claude and GPT models",
+                "weekly_remaining_pct": 0,
+                "weekly_reset_at": "2026-12-26T18:44:42Z",
+                "short_window_remaining_pct": 0,
+                "short_window_reset_at": None,
+            },
+        ]
+        for model_id in ("gemini-4-neon-xhigh", "claude-opus-5-5-high"):
+            info = _match_agy_quota_info(model_id, groups)
+            assert info["group_name"] == "Gemini Models"
+            assert info["weekly_remaining_pct"] == 99
+            assert info["effective_remaining_pct"] == 99
+            assert info["short_window_remaining_pct"] is None
+            assert info["reset_at"] == "2026-12-27T01:00:24Z"
+            assert _match_agy_quota_pct(model_id, groups) == 99
+
+        # 缺失 Gemini Models 分组时绝不借用 Claude and GPT models 充数
+        only_3p = [groups[1]]
+        assert _match_agy_quota_pct("gemini-4-neon-xhigh", only_3p) is None
+        assert _match_agy_quota_pct("claude-opus-5-5-high", only_3p) is None
+
+        # 运行期 3P 分组信号不拉低 agy 主底座，gemini 信号正常触发冷却
+        snap_ok = _sample_snapshot(agy_weekly=99, agy_short=95, agy_3p_weekly=60, agy_3p_short=100)
+        ov_3p_sig = build_routing_overview(
+            snap_ok,
+            main_harness="agy",
+            quota_signals=[{"harness": "agy", "model_group": "claude", "kind": "quota_exhausted"}],
+        )
+        assert ov_3p_sig["routing_mode"] == "subscription_first"
+        ov_gem_sig = build_routing_overview(
+            snap_ok,
+            main_harness="agy",
+            quota_signals=[{"harness": "agy", "model_group": "gemini", "kind": "rate_limited"}],
+        )
+        assert ov_gem_sig["routing_mode"] == "hybrid_overflow"
+        assert ov_gem_sig["routing_reason_code"] == "routing.runtimeCooldownActive"
 
 
 class TestRuntimeQuotaSignalLifecycle:
@@ -287,10 +448,14 @@ class TestRuntimeQuotaSignalLifecycle:
         cleared_again, _ = clear_quota_signals(harness="agy", now_utc=t0)
         assert cleared_again == 0  # 幂等
 
-        # 5. 已禁用底座 claude 不得写入运行期信号
-        rec_claude, bcast_claude = record_quota_signal("claude", kind="rate_limited", now_utc=t0)
-        assert rec_claude is None
-        assert bcast_claude is False
+        # 5. 当总闸将 claude 设为临时禁用时不得写入运行期信号
+        import frago.ontology.runtime as ont_runtime
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
+            rec_claude, bcast_claude = record_quota_signal("claude", kind="rate_limited", now_utc=t0)
+            assert rec_claude is None
+            assert bcast_claude is False
 
     def test_observe_runtime_quota_text_ignores_normal_prose(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -44,13 +44,11 @@ import SessionFiles from './SessionFiles';
 import { SessionTerminal } from './SessionTerminal';
 import FileViewer, { type FileEditSendPayload } from './FileViewer';
 import { shortenPathMiddle, withTilde } from './filePaths';
-import { marksAboard, quotesAboard, type LocateState } from './StackPanel';
-import StackPopover, { type StackPopoverState } from './StackPopover';
+import StackPopover, { StackUndoToast } from './StackPopover';
 import Composer, { blockReason, type ComposerNotice, type ComposerUsage } from './Composer';
 import SessionRecipeOverlay, { type SessionRecipeOverlayRecord } from './SessionRecipeOverlay';
 import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 import type { RecipeItem } from '@/types/api';
-import { squeeze, type BranchExtras, type MarkAnchor } from './SelectionQuote';
 import { DecisionCardContext } from './DecisionCard';
 import DecisionInboxView from './DecisionInboxView';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
@@ -76,7 +74,7 @@ import { formatClock, formatDuration } from './RecordCard';
 import { ForYouChip, resumeCommand, shortAge } from './SessionItem';
 import { loadYaml, parseUiComponentOutput, trailingDecision, yamlNow } from '@/utils/decisionBlock';
 import { useSessionLaunch } from '@/hooks/useSessionLaunch';
-import { useSessionMarks, type WorkbenchMark } from '@/hooks/useSessionMarks';
+import { useSessionMarksAndBranch } from '@/hooks/useSessionMarksAndBranch';
 import { useSessionObserver } from '@/hooks/useSessionObserver';
 import { useSessionChildren } from '@/hooks/useSessionChildren';
 import { useCallbackInbox } from '@/hooks/useCallbackInbox';
@@ -84,10 +82,13 @@ import { useSessionDispatches } from '@/hooks/useSessionDispatches';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
 import {
+  groupChannelConversations,
+  isChannelSessionProjection,
   isHarnessDisabled,
   isQueueCircuitBreakerBlockReason,
   isSessionRunningProjection,
 } from '@/ontology/runtime';
+import { formatRolloverReasonText } from '@/utils/channelRollover';
 import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
@@ -95,21 +96,17 @@ import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
 import { prefetchEmployeePicker } from '@/hooks/useEmployees';
 import {
-  fetchPending,
   handoffSession,
   useDisabledHarnesses,
-  waitForSession,
 } from '@/hooks/useAgentClients';
 import {
-  closeBranch,
   generateSessionTitle,
   revealSessionPath,
-  startBranch,
   updateSessionTitle,
 } from '@/api';
 import { recipeAppUrl } from '@/api/client';
 import { useSessionFiles } from '@/hooks/useSessionFiles';
-import { stripTextQuoteBlocks, type ComposerQuoteItem } from '@/utils/textQuoteBlocks';
+import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
 
 export interface DetailTrackLayout {
@@ -265,31 +262,6 @@ export function computeDetailTrack(params: {
     gutterL: 20,
     gutterR,
   };
-}
-
-/**
- * 起分支之后输入框上方那一行说到哪一步了。只属于起分支的那场会话（`parent`），切走就撤。
- *
- * - starting：请求在路上，或者分支会话的编号还在等认领；
- * - ready：起来了，关联也记上了，给「打开」；
- * - unrecorded：分支起来了，但编号没认到（或关系账没写上），关联没记上；
- * - failed：没起来，换成失败原因。
- */
-interface BranchNotice {
-  parent: string;
-  state: 'starting' | 'ready' | 'unrecorded' | 'failed';
-  title?: string;
-  child?: string | null;
-  reason?: string;
-  /** 分支起来了、关联记上了，但这场主线存不了标注（CoreAgent 那一家），原文上不画线。 */
-  markNotSaved?: boolean;
-}
-
-/** 分支会话里「带回主线」要带走的那一份：切回哪一场、哪一条分支、最后一段回复。 */
-interface BringBack {
-  parent: string;
-  child: string;
-  text: string;
 }
 
 /**
@@ -528,6 +500,7 @@ export default function SessionWorkbenchPage() {
   // 文件一动服务端就推增量，轮询只是断连时的兜底。**不活着的只在点开时取一次**（主人
   // 09-30 定）。从前这里用的是 `selectedInTmux`，而 CoreAgent 不跑在 tmux 里、被判成死的，
   // 于是它这一场推送不建、轮询又自己关掉，页面永久停在发出那句话的那一刻。
+  const [launchLiveSid, setLaunchLiveSid] = useState<string | null>(null);
   const selectedAlive =
     selected !== null &&
     (isSessionAlive(selected) || forYou.rows.some((r) => r.session_id === selected.session_id));
@@ -544,7 +517,11 @@ export default function SessionWorkbenchPage() {
     outbound,
     deliveredAt,
     trails,
-  } = useWorkbenchRecords(selectedId, { live: selectedAlive });
+  } = useWorkbenchRecords(selectedId, {
+    live:
+      selectedAlive ||
+      (selectedId !== null && (selected === null || launchLiveSid === selectedId)),
+  });
 
   useEffect(() => {
     if (!selectedId || recordsSessionId !== selectedId) {
@@ -718,40 +695,90 @@ export default function SessionWorkbenchPage() {
     return null;
   }, [latestTrail, inFlight, selectedForYou]);
 
+  const openSession = useCallback(
+    (sid: string) => {
+      setCreatingNew(false);
+      setWorkbenchSessionId(sid);
+      void sessions.reload();
+    },
+    [setWorkbenchSessionId, sessions]
+  );
+
   /**
-   * 这场会话的标注：引用过、暂存过的那些文字。存在服务端的会话备份目录里，记录流按它
-   * 着色，右栏下半按它列暂存。
+   * 原位保留哪一场：人在选中的那张卡上发出了消息。切到别的会话那一刻放开，它回到该在的
+   * 位置（见 `SessionRail` 的 `HeldSlot`）。
    */
-  const marks = useSessionMarks(selectedId);
+  const [holdId, setHoldId] = useState<string | null>(null);
+  useEffect(() => setHoldId(null), [selectedId]);
+
+  const handleIntentRegistered = useCallback(
+    (sid: string) => {
+      forYou.suppress(sid);
+      setHoldId(sid);
+    },
+    [forYou]
+  );
+
+  const isBranchParentAvailable = useCallback(
+    (parentId: string) => sessions.sessions.some((s) => s.session_id === parentId),
+    [sessions.sessions]
+  );
+
+  const handleMarksSessionsChanged = useCallback(() => {
+    void sessions.reload();
+  }, [sessions]);
+
+  /**
+   * 1.0 与 2.0 共享的标注/引用/暂存/分支状态机（单一真源实现，含跨会话交接账）。
+   */
+  const {
+    marks,
+    activeStackMarks,
+    quoteMarks,
+    unloadedMarkIds,
+    inDraftMarkIds,
+    setComposerQuotes,
+    quote,
+    removeQuoteByMarkId,
+    stackPopover,
+    setStackPopover,
+    closeStackPopover,
+    handleOpenStackSummaryFromComposer,
+    fillFromStack,
+    removeFromDraft,
+    deleteStackWithUndo,
+    undoDeleteStack,
+    undoDeleteToast,
+    locateTarget,
+    locateState,
+    onLocateResult,
+    onLocateMark,
+    onQuote,
+    onStack,
+    onBranch,
+    onCloseBranch,
+    branchComposerNotice,
+    canBringBack,
+    bringBack,
+    registerRidingForIntent,
+    handleSendFailed: onSendFailed,
+    landOutbound,
+  } = useSessionMarksAndBranch({
+    sessionId: selectedId,
+    session: selected,
+    records,
+    recordsSessionId,
+    trails,
+    onOpenSession: openSession,
+    onSessionsChanged: handleMarksSessionsChanged,
+    isBranchParentAvailable,
+    onIntentRegistered: handleIntentRegistered,
+    showToast,
+  });
+
   const observer = useSessionObserver(selectedId);
   const sessionChildren = useSessionChildren(selectedId, { live: selectedAlive });
-  const marksRef = useRef<WorkbenchMark[]>(marks.marks);
-  marksRef.current = marks.marks;
 
-  /**
-   * 暂存条目是否已填入当前草稿箱（由 Composer 上报的 `quotes[].sourceMarkId` 双向同步）：
-   * 填入输入框即刻亮起「已入草稿」状态，从输入框删除或从浮层「移出草稿」即刻回退为待处理；
-   * 发出成功（落进会话或进队列）且发出原文中仍带着对应引用时，才永久标为已用过。
-   */
-  const [composerQuotes, setComposerQuotes] = useState<ComposerQuoteItem[]>([]);
-  const inDraftMarkIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const q of composerQuotes) {
-      if (q.sourceMarkId) ids.add(q.sourceMarkId);
-    }
-    return ids;
-  }, [composerQuotes]);
-  const inDraftMarkIdsRef = useRef<ReadonlySet<string>>(inDraftMarkIds);
-  inDraftMarkIdsRef.current = inDraftMarkIds;
-
-  const [removeQuoteByMarkId, setRemoveQuoteByMarkId] = useState<{
-    markId: string;
-    note?: string;
-    at: number;
-  } | null>(null);
-  const removeQuoteSeq = useRef(0);
-
-  const [stackPopover, setStackPopover] = useState<StackPopoverState | null>(null);
   const [streamView, setStreamView] = useState<{
     nonRail: boolean;
     showMinimap: boolean;
@@ -912,109 +939,6 @@ export default function SessionWorkbenchPage() {
     [detailTrack.gutterL, detailTrack.gutterR, streamSbw]
   );
 
-  const [undoDeleteToast, setUndoDeleteToast] = useState<{
-    mark: WorkbenchMark;
-    index: number;
-  } | null>(null);
-  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-    },
-    []
-  );
-
-  /**
-   * 信封编号 → 这一单是哪一场发的、带出去了哪几条暂存。接口回来成功才标用过，失败退回
-   * 待发出。换会话**不清**这份：接口要等整整一轮才回来，人发完就切去别处是常事，回来时
-   * 照样要把那一场的那几条标上。
-   */
-  const riding = useRef(new Map<string, { sid: string; ids: string[] }>());
-  // 换会话清掉当前输入区的草稿同步态与浮层：上一场的暂存只在上一场有效。
-  useEffect(() => {
-    setComposerQuotes([]);
-    setRemoveQuoteByMarkId(null);
-    setStackPopover(null);
-    setUndoDeleteToast(null);
-    if (undoTimerRef.current) {
-      clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-  }, [selectedId]);
-
-  /**
-   * 引用的留痕时机与暂存「用过了」同一个道理：点「引用」只把原文填进输入框，那一刻
-   * **不**记标注——填进去之后删掉、改写、或者干脆没发，那段话就没被回应过，涂上「回应过
-   * 了」的底色是在说假话，而且刷新也撤不掉。点了只记成待发出（只在内存里）；这场会话发出
-   * 成功、发出去的那句话里还带着那段原文，才落成引用标注。
-   */
-  const [pendingQuotes, setPendingQuotes] = useState<MarkAnchor[]>([]);
-  const pendingQuotesRef = useRef<MarkAnchor[]>([]);
-  pendingQuotesRef.current = pendingQuotes;
-  /** 信封编号 → 这一单是哪一场发的、带出去了哪几段引用。与 `riding` 同一个道理。 */
-  const ridingQuotes = useRef(new Map<string, { sid: string; anchors: MarkAnchor[] }>());
-  useEffect(() => setPendingQuotes([]), [selectedId]);
-
-  /** 这一单带出去的引用落成标注。同一单只落一次——见下面 `landOutbound`。 */
-  const { addMarks, markUsed } = marks;
-  const landQuotes = useCallback(
-    (outboundId: string) => {
-      const quoted = ridingQuotes.current.get(outboundId);
-      if (!quoted) return;
-      ridingQuotes.current.delete(outboundId);
-      addMarks(
-        quoted.anchors.map((a) => ({ kind: 'quote' as const, ...a })),
-        quoted.sid
-      );
-    },
-    [addMarks]
-  );
-
-  /**
-   * 带回主线那一份（见下面 `bringBack`）：切过去之前先记在这里，到了原会话再填进输入框；
-   * 填进去之后转成「待收口」，那一句发出成功才收口。
-   */
-  const bringBackRef = useRef<BringBack | null>(null);
-  const [pendingClose, setPendingClose] = useState<BringBack | null>(null);
-  const pendingCloseRef = useRef<BringBack | null>(null);
-  pendingCloseRef.current = pendingClose;
-  /** 信封编号 → 这一单发出成功后要收口的那条分支。与暂存的 `riding` 同一个道理。 */
-  const ridingBranch = useRef(new Map<string, BringBack>());
-
-  /**
-   * 原位保留哪一场：人在选中的那张卡上发出了消息。切到别的会话那一刻放开，它回到该在的
-   * 位置（见 `SessionRail` 的 `HeldSlot`）。
-   */
-  const [holdId, setHoldId] = useState<string | null>(null);
-  useEffect(() => setHoldId(null), [selectedId]);
-
-  /**
-   * 发出那一刻这一场离开 For you——这是它唯一由人触发的出口。左栏那张卡原位不动，状态行
-   * 换成 Sending → Agent on it，切走才归位。
-   */
-  const registerRidingForIntent = useCallback(
-    (id: string, text: string) => {
-      if (!selectedId) return;
-      forYou.suppress(selectedId);
-      setHoldId(selectedId);
-      const aboard = marksAboard(text, Array.from(inDraftMarkIdsRef.current), marksRef.current);
-      if (aboard.length) {
-        riding.current.set(id, { sid: selectedId, ids: aboard });
-      }
-      const quoted = quotesAboard(text, pendingQuotesRef.current);
-      if (quoted.length) {
-        ridingQuotes.current.set(id, { sid: selectedId, anchors: quoted });
-        setPendingQuotes((prev) => prev.filter((q) => !quoted.includes(q)));
-      }
-      const back = pendingCloseRef.current;
-      if (back && back.parent === selectedId && squeeze(text).includes(squeeze(back.text))) {
-        ridingBranch.current.set(id, back);
-        setPendingClose(null);
-      }
-    },
-    [selectedId, forYou]
-  );
-
   const onSendStart = useCallback(() => {
     if (selectedId) {
       forYou.suppress(selectedId);
@@ -1022,27 +946,6 @@ export default function SessionWorkbenchPage() {
     }
     return undefined;
   }, [selectedId, forYou]);
-
-  const onSendFailed = useCallback(
-    (outboundId?: string) => {
-      if (outboundId) {
-        riding.current.delete(outboundId);
-      }
-      const quoted = outboundId ? ridingQuotes.current.get(outboundId) : undefined;
-      if (outboundId && quoted) {
-        ridingQuotes.current.delete(outboundId);
-        if (quoted.sid === selectedId) {
-          setPendingQuotes((prev) => [...prev, ...quoted.anchors.filter((q) => !prev.includes(q))]);
-        }
-      }
-      const back = outboundId ? ridingBranch.current.get(outboundId) : undefined;
-      if (outboundId && back) {
-        ridingBranch.current.delete(outboundId);
-        if (back.parent === selectedId) setPendingClose(back);
-      }
-    },
-    [selectedId]
-  );
 
   const cards = useDecisionCards({
     sessionId: selectedId,
@@ -1057,22 +960,6 @@ export default function SessionWorkbenchPage() {
       void sessions.reload();
     },
   });
-
-  /**
-   * 人从记录流里引过来的那段话，等着落进输入框。
-   *
-   * 编号用自增的次数而不是时间：同一段话连引两次，时间戳可能一模一样，输入区会以为
-   * 是同一件事而把第二次吃掉。
-   */
-  const [quote, setQuote] = useState<{
-    text: string;
-    note?: string;
-    sourceMarkId?: string;
-    at: number;
-  } | null>(null);
-  const quoteSeq = useRef(0);
-  // 换会话把没落地的引用收掉——那段话是从上一场的记录里圈的。
-  useEffect(() => setQuote(null), [selectedId]);
 
   /** FileViewer 里打包过来的文档批注 prompt，等着填入输入框。 */
   const [packedPrompt, setPackedPrompt] = useState<{
@@ -1202,69 +1089,6 @@ export default function SessionWorkbenchPage() {
 
   const activeSessionOverlay = selectedId ? overlaysBySession[selectedId] ?? null : null;
 
-  /** 暂存条目「填入输入框」：带 sourceMarkId 落进 Composer 草稿，并自动关闭单条浮层。 */
-  const fillFromStack = useCallback((mark: WorkbenchMark) => {
-    setQuote({
-      text: mark.text,
-      note: mark.note,
-      sourceMarkId: mark.id,
-      at: (quoteSeq.current += 1),
-    });
-    setStackPopover(null);
-    requestAnimationFrame(() => {
-      const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]');
-      if (ta) {
-        ta.focus();
-      }
-    });
-  }, []);
-
-  /** 从 Composer 草稿箱撤回某条暂存引用，保持暂存条目在轨道上退回「待使用」。 */
-  const removeFromDraft = useCallback((mark: WorkbenchMark) => {
-    setRemoveQuoteByMarkId({
-      markId: mark.id,
-      note: mark.note,
-      at: (removeQuoteSeq.current += 1),
-    });
-  }, []);
-
-  /** 删除暂存条目并提供 4 秒底部居中撤销条。 */
-  const deleteStackWithUndo = useCallback(
-    (mark: WorkbenchMark) => {
-      const idx = marksRef.current.findIndex((m) => m.id === mark.id);
-      marks.remove(mark.id);
-      if (inDraftMarkIdsRef.current.has(mark.id)) {
-        removeFromDraft(mark);
-      }
-      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-      setUndoDeleteToast({ mark, index: idx >= 0 ? idx : marksRef.current.length });
-      undoTimerRef.current = setTimeout(() => {
-        undoTimerRef.current = null;
-        setUndoDeleteToast(null);
-      }, 4000);
-    },
-    [marks, removeFromDraft]
-  );
-
-  const undoDeleteStack = useCallback(() => {
-    if (!undoDeleteToast) return;
-    if (undoTimerRef.current) {
-      clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-    marks.restoreMark?.(undoDeleteToast.mark, undoDeleteToast.index);
-    setUndoDeleteToast(null);
-  }, [marks, undoDeleteToast]);
-
-  const closeStackPopover = useCallback((opts?: { restoreFocus?: boolean }) => {
-    setStackPopover((prev) => {
-      if (opts?.restoreFocus && prev?.triggerEl && typeof prev.triggerEl.focus === 'function') {
-        requestAnimationFrame(() => prev.triggerEl?.focus());
-      }
-      return null;
-    });
-  }, []);
-
   const handleStreamViewChange = useCallback(
     (view: { nonRail: boolean; showMinimap: boolean; hasStackGutter: boolean }) => {
       setStreamView((prev) =>
@@ -1278,35 +1102,6 @@ export default function SessionWorkbenchPage() {
     []
   );
 
-  const handleOpenStackSummaryFromComposer = useCallback((triggerEl: HTMLElement) => {
-    const r = triggerEl.getBoundingClientRect();
-    setStackPopover({
-      mode: 'summary',
-      anchorRect: { top: r.top, left: r.left, right: r.right, bottom: r.bottom },
-      triggerEl,
-      placement: 'above-left',
-    });
-  }, []);
-
-  /**
-   * 暂存列表「点原文」：让记录流滚回那段文字。原处还没加载就往前翻页找，找到之前条目上
-   * 写「正在往前找」，翻到开头也找不到就写「没找到原处」，NEVER 跳去别的地方。
-   */
-  const [locateTarget, setLocateTarget] = useState<{ mark: WorkbenchMark; at: number } | null>(null);
-  const [locateState, setLocateState] = useState<Record<string, LocateState>>({});
-  useEffect(() => {
-    setLocateTarget(null);
-    setLocateState({});
-  }, [selectedId]);
-  const onLocateResult = useCallback((id: string, result: LocateState | 'found') => {
-    setLocateState((prev) => {
-      const next = { ...prev };
-      if (result === 'found') delete next[id];
-      else next[id] = result;
-      return next;
-    });
-  }, []);
-
   /**
    * 新建那一场从「点了创建」到「界面上真的有它」之间的那段路。
    *
@@ -1316,15 +1111,37 @@ export default function SessionWorkbenchPage() {
    * 接过来那一刻先把中栏腾空（`setWorkbenchSessionId(null)`），启动面板才占得住位置；编号一到
    * 就切进那一场，但**人这中间自己挑了别的会话就不抢**——他已经改看别处了。
    */
-  const { launch, begin, dismiss } = useSessionLaunch({
+  const {
+    launch,
+    begin,
+    dismiss,
+    enqueueFollowUp,
+    removeFollowUp,
+    moveFollowUp,
+    replaceFollowUps,
+    retry: retryLaunch,
+  } = useSessionLaunch({
     sessions: sessions.sessions,
     reload: sessions.reload,
     onReady: (sid) => {
       if (usePageStore.getState().workbenchSessionId === null) setWorkbenchSessionId(sid);
     },
+    viewingSessionId: selectedId,
     recordsSessionId,
     recordCount: records.length,
   });
+
+  useEffect(() => {
+    setLaunchLiveSid(launch && launch.phase !== 'failed' ? launch.sessionId : null);
+  }, [launch]);
+
+  const [failedLaunchPrefill, setFailedLaunchPrefill] = useState<{
+    text: string;
+    images?: NewSessionDraft['images'];
+    documents?: NewSessionDraft['documents'];
+    at: number;
+  } | null>(null);
+  const failedLaunchPrefillSeq = useRef(0);
 
   useEffect(() => {
     if (!pendingWorkbenchLaunch) return;
@@ -1372,88 +1189,6 @@ export default function SessionWorkbenchPage() {
     }
     return { model, context, total };
   }, [records, recordsSessionId, selectedId]);
-
-  /**
-   * 起分支（spec 20260928-webui-session-branch）：圈一段原文、写一句话，服务端起一场新会话
-   * 专门处理这个旁支问题。**页面不跳走**——主线接着谈，输入框上方一行说分支去了哪，点「打开」
-   * 才过去。切走会话或点关闭，这一行就撤。
-   */
-  const [branchNotice, setBranchNotice] = useState<BranchNotice | null>(null);
-  useEffect(() => setBranchNotice(null), [selectedId]);
-  /** 每起一次分支加一：回来晚的那次不许盖掉后来那次的提示。 */
-  const branchSeq = useRef(0);
-  const onBranch = useCallback(
-    async (anchor: MarkAnchor, note: string, extras?: BranchExtras) => {
-      const parent = selectedId;
-      if (!parent) return;
-      const seq = (branchSeq.current += 1);
-      // 人已经切走、或者又起了一次：这一次的下场不再往那一行上写。
-      const current = () =>
-        branchSeq.current === seq && usePageStore.getState().workbenchSessionId === parent;
-      const show = (next: Omit<BranchNotice, 'parent'>) => {
-        if (current()) setBranchNotice({ parent, ...next });
-      };
-      show({ state: 'starting' });
-      let launch;
-      try {
-        launch = await startBranch(parent, {
-          ...anchor,
-          note,
-          ...(extras?.images?.length ? { images: extras.images } : {}),
-          ...(extras?.documents?.length ? { documents: extras.documents } : {}),
-          ...(extras?.skills?.length ? { skills: extras.skills } : {}),
-          ...(extras?.employee ? { employee: extras.employee } : {}),
-        });
-      } catch (e) {
-        show({ state: 'failed', reason: e instanceof Error ? e.message : String(e) });
-        return;
-      }
-      const title = launch.title;
-      if (launch.session_id) {
-        show({
-          state: launch.recorded === false ? 'unrecorded' : 'ready',
-          title,
-          child: launch.session_id,
-          markNotSaved: launch.mark_saved === false,
-        });
-        if (current()) void marks.syncBranches();
-        void sessions.reload();
-        return;
-      }
-      // 编号要等认领的那两家：先说「正在起」，认到了再给「打开」。服务端认到编号才记账，
-      // 所以标注比编号晚到一拍，隔一会儿再取一次。
-      show({ state: 'starting', title });
-      try {
-        const child = await waitForSession(launch.handle);
-        show({ state: 'ready', title, child });
-        void sessions.reload();
-        if (current()) {
-          void marks.syncBranches();
-          setTimeout(() => {
-            if (current()) void marks.syncBranches();
-          }, 2_000);
-        }
-      } catch (e) {
-        // 首轮跑完仍没认到编号：分支是起了的，只是关联记不上——与「没起来」分开说。
-        const last = await fetchPending(launch.handle).catch(() => null);
-        if (last && last.finished && !last.session_id && !last.error) {
-          show({ state: 'unrecorded', title, child: null });
-        } else {
-          show({ state: 'failed', reason: e instanceof Error ? e.message : String(e) });
-        }
-      }
-    },
-    [selectedId, marks, sessions]
-  );
-
-  const openSession = useCallback(
-    (sid: string) => {
-      setCreatingNew(false);
-      setWorkbenchSessionId(sid);
-      void sessions.reload();
-    },
-    [setWorkbenchSessionId, sessions]
-  );
 
   /**
    * 「这一场改过哪些文件」那一档，以及点开某一份文件的那个浮窗。
@@ -1628,40 +1363,6 @@ export default function SessionWorkbenchPage() {
     }
   }, [selectedId, latestFailed, sessionQueue]);
 
-  const branchComposerNotice = useMemo<ComposerNotice | null>(() => {
-    if (!branchNotice || branchNotice.parent !== selectedId) return null;
-    const dismiss = () => setBranchNotice(null);
-    const child = branchNotice.child;
-    const open = child
-      ? { actionLabel: t('workbench.branch.open'), onAction: () => openSession(child) }
-      : {};
-    switch (branchNotice.state) {
-      case 'starting':
-        return {
-          text: branchNotice.title
-            ? t('workbench.branch.startingTitled', { title: branchNotice.title })
-            : t('workbench.branch.starting'),
-          onDismiss: dismiss,
-        };
-      case 'ready':
-        return {
-          text: branchNotice.markNotSaved
-            ? `${t('workbench.branch.started', { title: branchNotice.title ?? '' })} ${t('workbench.branch.markNotSaved')}`
-            : t('workbench.branch.started', { title: branchNotice.title ?? '' }),
-          ...open,
-          onDismiss: dismiss,
-        };
-      case 'unrecorded':
-        return { text: t('workbench.branch.notRecorded'), ...open, onDismiss: dismiss };
-      default:
-        return {
-          text: t('workbench.branch.failed', { reason: branchNotice.reason ?? '' }),
-          tone: 'error',
-          onDismiss: dismiss,
-        };
-    }
-  }, [branchNotice, selectedId, t, openSession]);
-
   const queueCircuitBreakerReason =
     sessionQueue.queueSuspended && isQueueCircuitBreakerBlockReason(sessionQueue.blockReason)
       ? sessionQueue.blockReason
@@ -1671,6 +1372,37 @@ export default function SessionWorkbenchPage() {
   const isSelectedReadOnly = Boolean(
     selected?.read_only || (selected && isHarnessDisabled(selected.family, disabledHarnesses)),
   );
+
+  /** 事项 B：外部消息通道多世代上下文条（历史代提供「跳至最新 #N →」一键跳转）。 */
+  const selectedChannelContext = useMemo(() => {
+    if (!selected || !isChannelSessionProjection(selected)) return null;
+    const convs = groupChannelConversations(sessions.sessions);
+    const group = convs.find((c) => c.all.some((x) => x.session_id === selected.session_id));
+    if (!group) return null;
+    const total = Math.max(group.totalGenerations, group.all.length);
+    if (total <= 1 && group.all.length <= 1) return null;
+    const idx = group.all.findIndex((x) => x.session_id === selected.session_id);
+    const current =
+      selected.channel_generation ?? (idx >= 0 ? Math.max(1, total - idx) : total);
+    const latestGen = group.latest.channel_generation ?? total;
+    const isHistorical = group.latest.session_id !== selected.session_id;
+    const channelLabel =
+      (selected.channel_label || '').trim() || t('workbench.rail.channelDefaultLabel');
+    const reasonText = formatRolloverReasonText(
+      t,
+      selected.channel_rollover_kind,
+      selected.channel_rollover_reason
+    );
+    return {
+      channelLabel,
+      current,
+      total,
+      latestSessionId: group.latest.session_id,
+      latestGen,
+      isHistorical,
+      reasonText,
+    };
+  }, [selected, sessions.sessions, t]);
 
   const composerNotice = useMemo<ComposerNotice | null>(
     () =>
@@ -1712,104 +1444,6 @@ export default function SessionWorkbenchPage() {
       sessionQueue.resume,
     ]
   );
-
-  /**
-   * 带回主线：分支会话里点了，切回原会话，把分支最后一段代理回复按引用格式落进输入框，
-   * 不自动发出。主线那一句**发出成功**才算这条分支收口；填了没发、切走、或者发出去的话里
-   * 已经没有这段回复了，都不算——与暂存「用过了」同一个判法。
-   */
-  // 必须排在上面「换会话把引用收掉」那条之后：同一拍里先清、再填，填进去的才留得住。
-  useEffect(() => {
-    const back = bringBackRef.current;
-    bringBackRef.current = null;
-    if (back && selectedId === back.parent) {
-      setQuote({ text: back.text, at: (quoteSeq.current += 1) });
-      setPendingClose(back);
-    } else {
-      setPendingClose(null);
-    }
-  }, [selectedId]);
-
-  const branchParent =
-    selected?.relation?.kind === 'branch' && selected.parent_session_id
-      ? selected.parent_session_id
-      : null;
-  // 原会话被删了、或者不在清单里：「带回主线」不出现（spec 边界情况）。
-  const canBringBack =
-    Boolean(branchParent) && sessions.sessions.some((s) => s.session_id === branchParent);
-  const bringBack = useCallback(() => {
-    if (!selectedId || !branchParent) return;
-    let reply = '';
-    if (recordsSessionId === selectedId) {
-      for (let i = records.length - 1; i >= 0; i -= 1) {
-        const r = records[i];
-        if (r.kind !== 'agent.say' || r.agent_path.length) continue;
-        const text = typeof r.payload.text === 'string' ? r.payload.text.trim() : '';
-        if (text) {
-          reply = text;
-          break;
-        }
-      }
-    }
-    if (!reply) {
-      showToast(t('workbench.branch.noReply'), 'error');
-      return;
-    }
-    bringBackRef.current = { parent: branchParent, child: selectedId, text: reply };
-    setCreatingNew(false);
-    setWorkbenchSessionId(branchParent);
-  }, [selectedId, branchParent, records, recordsSessionId, setWorkbenchSessionId, showToast, t]);
-
-  /** 关系账与主线标注由服务端一起改；改完把主线的虚线换成中性底、左栏跟着刷新。 */
-  const settleBranch = useCallback(
-    async (parent: string, child: string, by: 'bring-back' | 'manual') => {
-      try {
-        await closeBranch(parent, child, by);
-        if (usePageStore.getState().workbenchSessionId === parent) await marks.syncBranches();
-        void sessions.reload();
-      } catch (e) {
-        showToast(
-          t('workbench.branch.closeFailed', { reason: e instanceof Error ? e.message : String(e) }),
-          'error'
-        );
-      }
-    },
-    [marks, sessions, showToast, t]
-  );
-
-  /**
-   * 一单发出成功之后该发生的三件事：带出去的引用落成标注、带出去的暂存标用过、带回主线
-   * 的那条分支收口。三张账各自按信封编号取、取完即删，所以同一单每件事只做一次，谁先到
-   * 谁做。
-   *
-   * **「发出成功」认的是这句话落进会话，不是发送接口回来。** 那条接口要等整整一轮说完
-   * 才回来，上限 180 秒；这一轮跑得比它久（常事），它就以超时收场，而那时话早已在会话
-   * 里，页面按「已送达」悄悄收掉、不再走成功那条路——症状是发出去了、引用不上色、暂存
-   * 不转用过、分支不收口。所以主路是进度里「进了会话 / 进了插话队列」那一步，接口回来
-   * 那条留着兜底（人早切走了、进度认不出落地时靠它）。
-   */
-  const landOutbound = useCallback(
-    (outboundId: string) => {
-      landQuotes(outboundId);
-      const aboard = riding.current.get(outboundId);
-      if (aboard) {
-        riding.current.delete(outboundId);
-        markUsed(aboard.ids, aboard.sid);
-      }
-      const back = ridingBranch.current.get(outboundId);
-      if (back) {
-        ridingBranch.current.delete(outboundId);
-        void settleBranch(back.parent, back.child, 'bring-back');
-      }
-    },
-    [landQuotes, markUsed, settleBranch]
-  );
-  useEffect(() => {
-    for (const tr of trails) {
-      if (tr.steps.failed !== undefined) continue;
-      if (tr.steps.in_the_session !== undefined || tr.steps.queued !== undefined) landOutbound(tr.id);
-    }
-  }, [trails, landOutbound]);
 
   /**
    * 交接到新会话。拼第一句话、起名都在服务端；这里只把回执当成一次普通的新建接过去——
@@ -1917,28 +1551,6 @@ export default function SessionWorkbenchPage() {
     }
   };
 
-  const activeStackMarks = useMemo(
-    () => marks.marks.filter((m) => m.kind === 'stack' && !m.used),
-    [marks.marks]
-  );
-  const quoteMarks = useMemo(
-    () => marks.marks.filter((m) => m.kind === 'quote'),
-    [marks.marks]
-  );
-  const loadedRecordIds = useMemo(
-    () => new Set((recordsSessionId === selectedId ? records : []).map((r) => r.id)),
-    [records, recordsSessionId, selectedId]
-  );
-  const unloadedMarkIds = useMemo(
-    () =>
-      new Set(
-        [...activeStackMarks, ...quoteMarks]
-          .filter((m) => !loadedRecordIds.has(m.record_id))
-          .map((m) => m.id)
-      ),
-    [activeStackMarks, quoteMarks, loadedRecordIds]
-  );
-
   const hasMainPane = Boolean(selectedId || isInboxOpen || showLaunch || creatingNew);
 
   return (
@@ -1968,7 +1580,12 @@ export default function SessionWorkbenchPage() {
             }
             setWorkbenchSessionId('inbox');
           }}
-          launch={launch}
+          launch={
+            launch &&
+            !(launch.sessionId && sessions.sessions.some((s) => s.session_id === launch.sessionId))
+              ? launch
+              : null
+          }
           onDismissLaunch={dismiss}
           onCreated={(pending, text) => {
             setCreatingNew(false);
@@ -2273,33 +1890,23 @@ export default function SessionWorkbenchPage() {
                   </span>
                 ) : (
                   <>
-                    {launch.phase !== 'claiming' ? (
-                      <>
-                        <span
-                          data-testid="head-dual-state"
-                          data-state="busy"
-                          className="cbox-state-chip is-busy"
-                        >
-                          <span aria-hidden className="csc-dot" />
-                          <span>{t('workbench.composer.dualState.headBusy')}</span>
-                        </span>
-                        <span aria-hidden className="wb-meta-sep">·</span>
-                      </>
-                    ) : null}
+                    <span
+                      data-testid="head-dual-state"
+                      data-state="busy"
+                      className="cbox-state-chip is-busy"
+                    >
+                      <span aria-hidden className="csc-dot" />
+                      <span>{t('workbench.composer.dualState.headBusy')}</span>
+                    </span>
+                    <span aria-hidden className="wb-meta-sep">·</span>
                     <span
                       data-testid="head-launch-status"
                       data-phase={launch.phase}
                       className="flex min-w-0 shrink-0 items-center gap-1 text-accent-primary"
                     >
-                      {launch.phase === 'claiming' ? (
-                        <Loader2 size={10} className="shrink-0 animate-spin" />
-                      ) : (
-                        <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent-primary" />
-                      )}
+                      <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent-primary" />
                       <span className="truncate">
-                        {launch.phase === 'claiming'
-                          ? t('workbench.launch.railClaiming', { name: launch.agentName })
-                          : t('workbench.launch.railWarming', { name: launch.agentName })}
+                        {t('workbench.launch.railWarming', { name: launch.agentName })}
                       </span>
                       <span aria-hidden className="wb-meta-sep">·</span>
                     </span>
@@ -2369,6 +1976,49 @@ export default function SessionWorkbenchPage() {
           ) : null}
         </header>
 
+        {selectedChannelContext ? (
+          <div className="wb-channel-ctx-strip" data-testid="channel-ctx-strip">
+            <span className="wb-channel-ctx-tag">
+              {t('workbench.rail.channelDetailTag', {
+                label: selectedChannelContext.channelLabel,
+                current: selectedChannelContext.current,
+                total: selectedChannelContext.total,
+              })}
+            </span>
+            <span>
+              {selectedChannelContext.isHistorical
+                ? selectedChannelContext.reasonText
+                  ? t('workbench.rail.channelDetailHistoricalWithReason', {
+                      n: selectedChannelContext.current,
+                      reason: selectedChannelContext.reasonText,
+                    })
+                  : t('workbench.rail.channelDetailHistorical', {
+                      n: selectedChannelContext.current,
+                    })
+                : selectedChannelContext.reasonText
+                  ? t('workbench.rail.channelDetailLatestWithReason', {
+                      n: selectedChannelContext.current,
+                      reason: selectedChannelContext.reasonText,
+                    })
+                  : t('workbench.rail.channelDetailLatest', {
+                      n: selectedChannelContext.current,
+                    })}
+            </span>
+            {selectedChannelContext.isHistorical ? (
+              <button
+                type="button"
+                className="wb-channel-ctx-btn"
+                data-testid="channel-jump-latest"
+                onClick={() => openSession(selectedChannelContext.latestSessionId)}
+              >
+                {t('workbench.rail.channelJumpLatest', {
+                  n: selectedChannelContext.latestGen,
+                })}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         <div
           ref={splitBodyRef}
           data-testid="detail-split-body"
@@ -2386,20 +2036,31 @@ export default function SessionWorkbenchPage() {
             <RecordStream
               sessionId={selectedId}
               pendingLaunch={showLaunch ? launch : null}
+              onRetryLaunch={
+                showLaunch && launch && typeof retryLaunch === 'function'
+                  ? () => {
+                      void retryLaunch(launch.handle).then((nextPending) => {
+                        if (nextPending?.session_id) {
+                          setWorkbenchSessionId(nextPending.session_id);
+                        } else if (nextPending) {
+                          setWorkbenchSessionId(null);
+                        }
+                      });
+                    }
+                  : undefined
+              }
+              retryingLaunch={Boolean(showLaunch && launch?.retrying)}
               onDismissLaunch={dismiss}
               onEditRetryLaunch={() => {
                 if (launch) {
-                  setRetryDraft(
-                    launch.draft ?? {
-                      text: launch.text,
-                      images: [],
-                      documents: [],
-                      cwd: launch.cwd,
-                    }
-                  );
+                  failedLaunchPrefillSeq.current += 1;
+                  setFailedLaunchPrefill({
+                    text: launch.draft?.text ?? launch.text,
+                    images: launch.draft?.images ?? [],
+                    documents: launch.draft?.documents ?? [],
+                    at: failedLaunchPrefillSeq.current,
+                  });
                 }
-                dismiss();
-                setCreatingNew(true);
               }}
               forYou={Boolean(selectedId && forYou.infoOf(selectedId))}
               // 换会话那一拍手上还是上一场的记录，不摆出来：摆了人会以为新这一场就长这样。
@@ -2414,23 +2075,15 @@ export default function SessionWorkbenchPage() {
               trails={trails}
               scrollTarget={scrollTarget}
               abortedToolCallId={isToolAborted ? (abortedToolInfo?.id ?? null) : null}
-              onQuote={(text, anchor) => {
-                setQuote({ text, at: (quoteSeq.current += 1) });
-                // 这一刻只记成待发出，发出成功才留痕——见 `pendingQuotes`。
-                if (anchor) setPendingQuotes((prev) => [...prev, anchor]);
-              }}
-              onStack={(anchor, note) => marks.addMark({ kind: 'stack', ...anchor, note })}
+              onQuote={onQuote}
+              onStack={onStack}
               onBranch={
                 isSelectedReadOnly
                   ? undefined
                   : (anchor, note, extras) => void onBranch(anchor, note, extras)
               }
               onOpenBranch={openSession}
-              onCloseBranch={(mark) => {
-                if (selectedId && mark.child_session_id) {
-                  void settleBranch(selectedId, mark.child_session_id, 'manual');
-                }
-              }}
+              onCloseBranch={onCloseBranch}
               marks={marks.marks}
               minimap
               inDraftMarkIds={inDraftMarkIds}
@@ -2446,11 +2099,7 @@ export default function SessionWorkbenchPage() {
               hasBottomCoaxialBar={hasBottomCoaxialBar}
               locateTarget={locateTarget}
               onLocateResult={onLocateResult}
-              onLocateMark={(mark) => {
-                onLocateResult(mark.id, 'found');
-                setLocateTarget({ mark, at: Date.now() });
-                setStackPopover(null);
-              }}
+              onLocateMark={onLocateMark}
               /* 「文件」那一档：与镜头同一排的兄弟按钮，清单由这一页备好交过来——它要调
                  这一页的浮窗、要在换会话时跟着收掉，状态留在这一页才不用两头同步。 */
               filesView={
@@ -2525,16 +2174,58 @@ export default function SessionWorkbenchPage() {
             </DecisionCardContext.Provider>
         </div>
 
-        {/* 统一真实两头圆胶囊输入框：新建空窗期（sessionId 尚未认领）照常可打字草拟并提示就绪后继续追问 */}
-        {showLaunch && launch?.phase === 'failed' ? null : (
+        {/* 统一真实两头圆胶囊输入框：启动空窗期与常规运转态完全一致，追问 0ms 落入待发队列；失败态小人停步静坐并支持编辑重发 */}
         <Composer
           sessionId={selectedId}
           family={selected?.family ?? null}
           readOnly={isSelectedReadOnly}
-          launchPending={Boolean(showLaunch && launch && !selectedId && launch.phase !== 'failed')}
+          launchPending={Boolean(
+            showLaunch &&
+              launch &&
+              launch.phase !== 'failed' &&
+              (!selectedId || (!selected && records.length === 0))
+          )}
+          launchFailed={Boolean(showLaunch && launch?.phase === 'failed')}
+          launchFollowUps={showLaunch ? launch?.queuedFollowUps : undefined}
+          onEnqueueLaunchFollowUp={
+            showLaunch && launch && typeof enqueueFollowUp === 'function'
+              ? (draft) => enqueueFollowUp(launch.handle, draft)
+              : undefined
+          }
+          onRemoveLaunchFollowUp={
+            showLaunch && launch && typeof removeFollowUp === 'function'
+              ? (itemId) => removeFollowUp(launch.handle, itemId)
+              : undefined
+          }
+          onMoveLaunchFollowUp={
+            showLaunch && launch && typeof moveFollowUp === 'function'
+              ? (itemId, dir) => moveFollowUp(launch.handle, itemId, dir)
+              : undefined
+          }
+          onReplaceLaunchFollowUps={
+            showLaunch && launch && typeof replaceFollowUps === 'function'
+              ? (items) => replaceFollowUps(launch.handle, items)
+              : undefined
+          }
+          onStopLaunch={showLaunch && launch ? () => dismiss(launch.handle) : undefined}
+          failedLaunchPrefill={failedLaunchPrefill}
+          onResendFromFailedLaunch={
+            showLaunch && launch && typeof retryLaunch === 'function'
+              ? async (draft) => {
+                  const nextPending = await retryLaunch(launch.handle, draft);
+                  if (nextPending?.session_id) {
+                    setWorkbenchSessionId(nextPending.session_id);
+                  } else if (nextPending) {
+                    setWorkbenchSessionId(null);
+                  }
+                }
+              : undefined
+          }
           // 上沿那条线上的小人跟着这一场走：会话在跑、或者刚发出去还没等到 agent 开口，
-          // 他就在线上踱步；两样都落下他才坐下。
-          running={sessionRunning || Boolean(showLaunch && launch && launch.phase !== 'failed')}
+          // 他就在线上踱步；启动失败或一轮落下时他就地静坐。
+          running={
+            sessionRunning || Boolean(showLaunch && launch && launch.phase !== 'failed')
+          }
           onSendStart={cards.onSendStart}
           onIntentCreated={registerRidingForIntent}
           onSendFailed={cards.onSendFailed}
@@ -2543,7 +2234,6 @@ export default function SessionWorkbenchPage() {
           deliveredAt={deliveredAt}
           outbound={outbound}
           trails={trails}
-          onShowInStream={(recordId) => setScrollTarget({ recordId, at: Date.now() })}
           quote={quote}
           removeQuoteByMarkId={removeQuoteByMarkId}
           onQuotesChange={setComposerQuotes}
@@ -2593,7 +2283,6 @@ export default function SessionWorkbenchPage() {
             if (outboundId) landOutbound(outboundId);
           }}
         />
-        )}
         </div>
         {hasCiteDrawer && selectedId && citeDrawer ? (
           <>
@@ -2678,34 +2367,16 @@ export default function SessionWorkbenchPage() {
           }
           onFill={fillFromStack}
           onRemoveFromDraft={removeFromDraft}
-          onLocate={(mark) => {
-            onLocateResult(mark.id, 'found');
-            setLocateTarget({ mark, at: Date.now() });
-            setStackPopover(null);
-          }}
+          onLocate={onLocateMark}
           onDelete={deleteStackWithUndo}
           onNoteChange={marks.setNote}
         />
       ) : null}
 
-      {undoDeleteToast ? (
-        <div
-          className="stack-toast"
-          data-testid="stack-delete-toast"
-          role="status"
-          aria-live="polite"
-        >
-          <span>{t('workbench.stack.deletedToast')}</span>
-          <button
-            type="button"
-            data-testid="stack-toast-undo"
-            className="stack-toast-undo"
-            onClick={undoDeleteStack}
-          >
-            {t('workbench.stack.undo')}
-          </button>
-        </div>
-      ) : null}
+      <StackUndoToast
+        visible={Boolean(undoDeleteToast)}
+        onUndo={undoDeleteStack}
+      />
 
       {/* 浮窗挂在整页这一层，不挂在记录流里面：它要盖住整屏（连同左栏），摆在中栏里
           会被那一栏的滚动区裁掉一半。 */}

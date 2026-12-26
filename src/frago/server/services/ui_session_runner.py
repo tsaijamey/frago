@@ -109,6 +109,7 @@ class UiSessionRunner:
         profile_env: dict[str, str] | None = None,
         model: str | None = None,
         on_stage: Callable[[str], None] | None = None,
+        require_existing_session: bool = False,
     ) -> SessionActivation:
         """向该 session_id 的常驻会话投喂一轮，返回激活态。
 
@@ -144,6 +145,8 @@ class UiSessionRunner:
             run_kwargs["model"] = model
         if on_stage is not None and _accepts_kw(self._pool.run, "on_stage"):
             run_kwargs["on_stage"] = on_stage
+        if require_existing_session and _accepts_kw(self._pool.run, "require_existing_session"):
+            run_kwargs["require_existing_session"] = True
         try:
             result = self._pool.run(text, **run_kwargs)
         except TmuxSendError as exc:
@@ -216,6 +219,7 @@ class UiSessionRunner:
         poll_s: float = 1.0,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        require_existing_session: bool = False,
     ) -> Literal["landed", "not_now"]:
         """会话空闲时把这段话打进去，等它出现在会话记录里；不等这一轮答完。
 
@@ -236,12 +240,30 @@ class UiSessionRunner:
         }
         if _accepts_kw(self._pool.acquire, "env"):
             acquire_kwargs["env"] = {"FRAGO_SURFACE": "webui"}
-        session = self._pool.acquire(
-            agent_type or self._agent_type,
-            session_id,
-            cwd or self._cwd,
-            **acquire_kwargs,
-        )
+        cold_submit_fn = getattr(self._pool, "acquire_or_cold_start_submit", None)
+        if callable(cold_submit_fn):
+            cold_kwargs = dict(acquire_kwargs)
+            if require_existing_session and _accepts_kw(cold_submit_fn, "require_existing_session"):
+                cold_kwargs["require_existing_session"] = True
+            session, already_landed = cold_submit_fn(
+                agent_type or self._agent_type,
+                session_id,
+                cwd or self._cwd,
+                text,
+                **cold_kwargs,
+            )
+            if already_landed:
+                session.last_active_at = datetime.now(UTC)
+                return "landed"
+        else:
+            if require_existing_session and _accepts_kw(self._pool.acquire, "require_existing_session"):
+                acquire_kwargs["require_existing_session"] = True
+            session = self._pool.acquire(
+                agent_type or self._agent_type,
+                session_id,
+                cwd or self._cwd,
+                **acquire_kwargs,
+            )
         # 四重防竞态闸门（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1）+ 跨池/跨进程物理窗格写锁：
         # 将最终空闲复核、一次性冷启动首拍豁免消费与 submit() 纳入同一物理窗格写锁 + _submit_lock 临界区，
         # 杜绝 PA/WebUI 双池实例及外部 CLI 并发交错打字，并防止冷启动新承载被已死旧进程的遗留后台任务死锁。

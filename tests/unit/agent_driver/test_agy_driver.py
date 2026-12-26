@@ -19,6 +19,7 @@
 import json
 import os
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -1654,7 +1655,7 @@ def test_tmux_open_injects_agy_mac_option_as_alt_disable_by_default(app_dir):
 
     def _fake_runner(argv: list[str]) -> str:
         calls.append(list(argv))
-        if argv[:2] == ["tmux", "capture-pane"]:
+        if Path(argv[0]).name == "tmux" and argv[1:2] == ["capture-pane"]:
             return ">\n? for shortcuts\n"
         return ""
 
@@ -1667,7 +1668,9 @@ def test_tmux_open_injects_agy_mac_option_as_alt_disable_by_default(app_dir):
         sleep=lambda _s: None,
     )
     sess.open(ready_timeout_s=1.0)
-    new_session_cmd = next(c for c in calls if c[:2] == ["tmux", "new-session"])
+    new_session_cmd = next(
+        c for c in calls if Path(c[0]).name == "tmux" and c[1:2] == ["new-session"]
+    )
     assert "AGY_CLI_MAC_OPTION_AS_ALT=0" in new_session_cmd
 
     calls.clear()
@@ -1680,7 +1683,9 @@ def test_tmux_open_injects_agy_mac_option_as_alt_disable_by_default(app_dir):
         sleep=lambda _s: None,
     )
     sess_override.open(ready_timeout_s=1.0)
-    override_cmd = next(c for c in calls if c[:2] == ["tmux", "new-session"])
+    override_cmd = next(
+        c for c in calls if Path(c[0]).name == "tmux" and c[1:2] == ["new-session"]
+    )
     assert "AGY_CLI_MAC_OPTION_AS_ALT=1" in override_cmd
     assert "AGY_CLI_MAC_OPTION_AS_ALT=0" not in override_cmd
 

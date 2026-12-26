@@ -26,7 +26,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import re
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass
@@ -36,6 +38,7 @@ from weakref import WeakKeyDictionary
 
 from frago.agent_driver.driver import (
     AgentDriver,
+    ColdStartSpec,
     CompletionVerdict,
     ExceptionHandler,
     LaunchCtx,
@@ -231,32 +234,184 @@ def _bound_session_id(session: TmuxAgentSession) -> str | None:
     return opencode_store.get_binding(session.session_id)
 
 
+def _cold_start_prompt_and_dir(target_sid: str, ctx: LaunchCtx) -> str:
+    """构造 OpenCode 冷启动直传后缀：``-p "<短指令>" <session.directory>``（末尾强制追加原生目录）。"""
+    if ctx.initial_prompt is None:
+        return ""
+    recorded_dir = opencode_store.session_directory(target_sid)
+    target_dir = (recorded_dir or "").strip()
+    if not target_dir and ctx.cwd:
+        target_dir = os.path.realpath(ctx.cwd)
+    dir_part = f" {shlex.quote(target_dir)}" if target_dir else ""
+    return f" -p {shlex.quote(ctx.initial_prompt)}{dir_part}"
+
+
 def _launch(ctx: LaunchCtx) -> str:
-    """启动命令。发 ``-s`` 之前先确认那个会话在库里还在。
+    """启动命令。恢复已停会话前硬核验 ``opencode_store.session_exists``，缺失即抛 409 严禁静默裸起。
 
-    用户在 opencode 里删掉会话后，``opencode -s <已删除 id>`` 会立刻打印
-    ``Error: Session not found`` 并退出：就绪信号永不出现，本轮等满超时才失败，
-    而绑定还在文件里——下次启动再走一遍同一条死路，该 frago 会话就此永久不可用。
-    所以这里自愈：会话没了就清掉绑定、改为裸起（spec 的 Edge Cases 要求）。
-    ``session_exists`` 在库不可读时返回 True，故读失败 NEVER 误清好绑定。
-
-    带上 ``--standalone``（本机这份认它时）：会话跑在自己的私有服务端上，注入的
-    profile 当场生效，也不会在机器上留常驻进程（理由见 ``_standalone_flag``）。
+    - 携带 ``ctx.initial_prompt`` 时走第一梯队冷启动直传原型：
+      ``opencode [--standalone] -s <ID> -p "<短指令>" <session.directory>``；
+    - 末尾强制追加原生 SQLite 读出的原始 ``session.directory`` 根除跨目录双 location 竞态。
     """
-    # native：调用方给的就是 opencode 原生会话 id，直接续接、跳过映射查询。
-    # 原生 id 同样可能已被删除，故一并检查；但 native 情况 NEVER 写映射文件。
     standalone = f" {_standalone_flag()}".rstrip()
     if ctx.native_session_id:
-        if opencode_store.session_exists(ctx.session_id):
-            return f"opencode{standalone} -s {ctx.session_id}"
-        return f"opencode{standalone}"
+        if not opencode_store.session_exists(ctx.session_id):
+            raise TmuxSendError(
+                ctx.session_id,
+                "原会话记录已不存在或无法读取，请新建任务继续。",
+                error_kind="session_record_missing",
+            )
+        extra = _cold_start_prompt_and_dir(ctx.session_id, ctx)
+        return f"opencode{standalone} -s {ctx.session_id}{extra}"
     bound = opencode_store.get_binding(ctx.session_id)
     if bound:
         if opencode_store.session_exists(bound):
-            return f"opencode{standalone} -s {bound}"
+            extra = _cold_start_prompt_and_dir(bound, ctx)
+            return f"opencode{standalone} -s {bound}{extra}"
+        if ctx.require_existing_session:
+            raise TmuxSendError(
+                ctx.session_id,
+                "原会话记录已不存在或无法读取，请新建任务继续。",
+                error_kind="session_record_missing",
+            )
         opencode_store.drop_binding(ctx.session_id)
-    # 尚未认领过 / 绑定已失效：裸起。会话行会在首轮提交那一刻由 opencode 自己建。
+    elif ctx.require_existing_session:
+        raise TmuxSendError(
+            ctx.session_id,
+            "原会话记录已不存在或无法读取，请新建任务继续。",
+            error_kind="session_record_missing",
+        )
+    # 尚未认领过 / 非强恢复绑定已失效：裸起。会话行会在首轮提交那一刻由 opencode 自己建。
     return f"opencode{standalone}"
+
+
+OPENCODE_COLD_START_CONFIRM_WINDOW_S: float = 20.0
+OPENCODE_SINGLE_ENTER_OBSERVE_S: float = 2.1
+_UNAVAILABLE_MODEL_RE = re.compile(r"\(unavailable\)|Model\s+unavailable", re.IGNORECASE)
+
+
+def _is_bottom_bar_model_available(pane: str) -> bool:
+    """条件 ①：底栏已就绪且消除 ``(unavailable)``，同时界面无 ``Model unavailable`` 告警。"""
+    if not pane:
+        return False
+    plain = _ANSI_ESCAPE_RE.sub("", pane)
+    if _UNAVAILABLE_MODEL_RE.search(plain) is not None:
+        return False
+    return _READY.matches(plain)
+
+
+def _verify_resume_target_exists(ctx: LaunchCtx) -> bool:
+    target_sid = ctx.session_id if ctx.native_session_id else opencode_store.get_binding(ctx.session_id)
+    if not target_sid:
+        return False
+    return bool(opencode_store.session_exists(target_sid))
+
+
+def _cold_start_baseline(session: TmuxAgentSession) -> tuple[int | None, Any, str | None] | None:
+    sid = _bound_session_id(session)
+    if not sid:
+        return None
+    user_cnt = opencode_store.user_message_count(sid)
+    cursor = opencode_store.latest_cursor(sid)
+    turn = opencode_store.latest_turn(sid)
+    parent_id = turn.parent_id if turn is not None else None
+    if user_cnt is None and cursor is None and parent_id is None:
+        return None
+    return (user_cnt, cursor, parent_id)
+
+
+def _cold_start_advanced(
+    _session: TmuxAgentSession,
+    baseline: tuple[int | None, Any, str | None] | None,
+    current: tuple[int | None, Any, str | None] | None,
+) -> bool:
+    if current is None:
+        return False
+    if baseline is None:
+        return (current[0] or 0) > 0 or current[2] is not None
+    base_u, base_cur, base_parent = baseline
+    cur_u, cur_cur, cur_parent = current
+    if base_u is not None and cur_u is not None:
+        return cur_u > base_u
+    if cur_parent is not None and cur_parent != base_parent:
+        return True
+    return cur_cur is not None and cur_cur != base_cur
+
+
+def _opencode_cold_start_poll_hook(
+    session: TmuxAgentSession,
+    pane: str,
+    baseline: Any,
+    now: float,
+    state: dict[str, Any],
+) -> None:
+    """OpenCode 2.6.3 第一梯队四条件唯一单键 Enter 确定性兜底状态机（全局至多发 1 次，零重发）。
+
+    四条件缺一不可：
+    1. 底栏消除 ``(unavailable)`` 且无 ``Model unavailable`` 告警；
+    2. 底栏可用后静默观察满 ``OPENCODE_SINGLE_ENTER_OBSERVE_S``（2.1s）；
+    3. 原生 SQLite 中该会话 ``user_count`` 增量仍为 ``0``；
+    4. 输入框（``┃``）内仍保留预填短指令正文。
+    """
+    if state.get("enter_sent"):
+        return
+
+    # 条件 ①：底栏模型可用且无 Model unavailable 告警
+    if not _is_bottom_bar_model_available(pane):
+        state["bar_available_since"] = None
+        return
+    bar_since = state.get("bar_available_since")
+    if bar_since is None:
+        state["bar_available_since"] = now
+        return
+
+    # 条件 ②：底栏可用后静默观察满 ~2.1s
+    if (now - float(bar_since)) < OPENCODE_SINGLE_ENTER_OBSERVE_S:
+        return
+
+    # 条件 ③：原生库 user_count 增量仍为 0（若已递增则属 native_auto，零补发）
+    cur = _cold_start_baseline(session)
+    if _cold_start_advanced(session, baseline, cur):
+        state["path"] = "native_auto"
+        return
+
+    # 条件 ④：输入框 ┃ 内仍保留预填短指令正文
+    prepared = str(state.get("prepared_prompt") or "")
+    squeezed_prepared = "".join(prepared.split())
+    tail = _tail_marker(prepared)
+    box_text = _input_box_text(pane)
+    if not box_text or not squeezed_prepared:
+        return
+    prefix_probe = squeezed_prepared[:24]
+    if tail not in box_text and prefix_probe not in box_text:
+        return
+
+    # 四条件全部成立：发送全局唯一一次单键 Enter
+    state["enter_sent"] = True
+    state["path"] = "single_enter_kick"
+    state["enter_sent_at"] = now
+    session.send_keys("Enter")
+
+
+_OPENCODE_COLD_START_SPEC = ColdStartSpec(
+    confirm_window_s=OPENCODE_COLD_START_CONFIRM_WINDOW_S,
+    supports_resume_delivery=True,
+    supports_new_session_delivery=False,
+    verify_resume_target_exists=_verify_resume_target_exists,
+    transcript_baseline=_cold_start_baseline,
+    has_transcript_advanced=_cold_start_advanced,
+    missing_session_patterns=(r"Session\s+not\s+found",),
+    unsupported_flag_patterns=(r"Unrecognized flag:",),
+    startup_block_patterns=(
+        r"invalid\s+api\s+key",
+        r"api\s+key[^\n]{0,40}(?:invalid|expired)",
+        r"not\s+logged\s+in",
+        r"authentication\s+failed",
+        r"please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)",
+        _PERMISSION_TITLE,
+    ),
+    post_launch_poll_hook=_opencode_cold_start_poll_hook,
+)
 
 
 def _dismiss_update_modal(session: TmuxAgentSession) -> None:
@@ -1248,6 +1403,7 @@ register_driver(
         list_native_models=_list_native_models,
         read_native_model=_read_native_model,
         profile_mode="file_and_env",
+        cold_start_spec=_OPENCODE_COLD_START_SPEC,
         exception_handlers=[
             ExceptionHandler(
                 name="dismiss-update-modal",

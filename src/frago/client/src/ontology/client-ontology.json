@@ -1,8 +1,8 @@
 {
   "ontology_id": "frago-client-session-ledger",
-  "ontology_version": "2.5.0",
+  "ontology_version": "2.6.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
-  "projection_release_ref": "PM-RELEASE-20261223-DISPATCH-CARD-AND-STATE-1",
+  "projection_release_ref": "PM-SPEC-20261225-SESSION-AVATAR-CHANNEL-FOLD",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -415,6 +415,28 @@
         "Client projection MUST apply a strict field whitelist and NEVER accept, retain, or render env_list or raw credentials.",
         "Under the same server_boot_id, snapshots with dispatch_rev < current dispatchRev MUST be rejected; server_boot_id change resets cleanly.",
         "Cross-session isolation: dispatches whose caller_session_id differs from target_session_id NEVER enter SessionProjection(session_id)."
+      ]
+    },
+    {
+      "projection_id": "ChannelSessionRolloverProjection",
+      "authority_source": "src/frago/ontology/frago.json#ChannelConversationBindingState",
+      "release_ref": "PM-SPEC-20261225-SESSION-AVATAR-CHANNEL-FOLD",
+      "mode": "read_only_snapshot",
+      "projection_fields": [
+        "channel_conv_key",
+        "channel_generation",
+        "channel_rollover_kind",
+        "channel_rollover_reason"
+      ],
+      "allowed_rollover_kinds": [
+        "auto",
+        "manual_handoff",
+        "manual_new"
+      ],
+      "invariants": [
+        "Client MUST group external channel conversations by backend authoritative channel_conv_key (falling back to session_id only when legacy backends omit it) and order generations descending by channel_generation; client NEVER guesses channel membership from titles.",
+        "Client MUST NOT expose raw channel_rollover_reason engineering enum codes in user-facing UI strings; all rollover descriptions MUST map through localized plain-language dictionaries at display boundary.",
+        "Desktop and terminal manual handoff chains MUST render the latest baton at the top as the primary row and attach superseded predecessors below, eliminating inverted indentation."
       ]
     }
   ]

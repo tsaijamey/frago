@@ -57,9 +57,13 @@ LEDGER_LIMIT = 4000
 LEGACY_RELATION_KINDS: frozenset[str] = frozenset({"dispatch", "branch", "handoff", "clone"})
 DISPATCH_PARENT_HISTORY_LIMIT = 20
 
-_SCHEMA_VERSION = "2"
+DEFAULT_MAX_POOL_SIZE = 8
+DEFAULT_POOL_IDLE_TIMEOUT_S = 60.0
+
+_SCHEMA_VERSION = "3"
 _MIGRATION_META_KEY = "migrated_from_json_v1"
 _BACKFILL_V2_META_KEY = "backfilled_channel_conversations_v2"
+_RELATIONS_VERSION_META_KEY = "relations_version"
 
 _CHANNEL_BINDING_SPECS: tuple[tuple[str, str, str], ...] = (
     ("agy-sessions.json", "agy_conversation_id", "agy"),
@@ -187,6 +191,9 @@ CREATE INDEX IF NOT EXISTS idx_state_lifecycle ON session_state(lifecycle_state)
 CREATE INDEX IF NOT EXISTS idx_state_updated ON session_state(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_rel_parent ON session_relations(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_rel_kind ON session_relations(relation_kind);
+CREATE INDEX IF NOT EXISTS idx_rel_created_at ON session_relations(created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_rel_parent_created ON session_relations(parent_session_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_rel_kind_created ON session_relations(relation_kind, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_chan_conv_state ON channel_conversations(state);
 CREATE INDEX IF NOT EXISTS idx_chan_conv_active_sid ON channel_conversations(active_session_id);
 CREATE INDEX IF NOT EXISTS idx_chan_gen_session ON channel_conversation_generations(session_id);
@@ -604,6 +611,8 @@ def _row_to_record(row: sqlite3.Row) -> SessionOntologyRecord:
 
     rel_kind = row["relation_kind"]
     parent_id = row["parent_session_id"]
+    if rel_kind and row["note"] is not None:
+        extra.setdefault("note", str(row["note"]))
     if rel_kind == "branch":
         anchor_val = _deserialize_anchor(row["anchor_id"])
         if anchor_val is not None:
@@ -863,6 +872,17 @@ def _opt_nullable_str(val: Any) -> str | None:
     return text or None
 
 
+@dataclass
+class _PooledConn:
+    """Metadata for a connection managed by :class:`SessionOntologyStore`'s bounded pool."""
+
+    conn: sqlite3.Connection
+    db_ino: int | None
+    last_used: float
+    last_seen_dv: int
+    generation: int
+
+
 class SessionOntologyStore:
     """Thread-safe and multi-process-safe SQLite WAL single-database store for session ontology records."""
 
@@ -873,6 +893,8 @@ class SessionOntologyStore:
         legacy_ledger_path: Path | None = None,
         legacy_store_path: Path | None = None,
         bindings_root: Path | None = None,
+        max_pool_size: int = DEFAULT_MAX_POOL_SIZE,
+        pool_idle_timeout_s: float = DEFAULT_POOL_IDLE_TIMEOUT_S,
     ) -> None:
         db_path, resolved_legacy_store, resolved_legacy_ledger = resolve_session_db_paths(
             store_path,
@@ -885,13 +907,22 @@ class SessionOntologyStore:
         self.legacy_ledger_path = resolved_legacy_ledger
         self._bindings_root = Path(bindings_root) if bindings_root is not None else None
 
-        self._local = threading.local()
+        self._pool_max_size = max(1, int(max_pool_size))
+        self._pool_idle_timeout_s = max(0.05, float(pool_idle_timeout_s))
+        self._pool_semaphore = threading.BoundedSemaphore(self._pool_max_size)
+        self._pool_lock = threading.Lock()
+        self._idle_conns: list[_PooledConn] = []
+        self._active_conns: set[sqlite3.Connection] = set()
+        self._pool_generation = 0
+        self._compat_conn: sqlite3.Connection | None = None
+        self._compat_conn_ino: int | None = None
+
         self._init_lock = threading.Lock()
         self._initialized = False
         self._write_gen_lock = threading.Lock()
         self._local_write_gen = 0
-        self._all_conns_lock = threading.Lock()
-        self._all_conns: list[sqlite3.Connection] = []
+        self._external_write_gen = 0
+        self._last_disk_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
 
     @staticmethod
     def _file_sig(path: Path) -> tuple[int, int, int] | None:
@@ -905,15 +936,97 @@ class SessionOntologyStore:
         with self._write_gen_lock:
             self._local_write_gen += 1
 
-    def close(self) -> None:
-        """Close all thread-local SQLite connections opened by this store instance."""
-        with self._all_conns_lock:
-            conns = list(self._all_conns)
-            self._all_conns.clear()
-        for conn in conns:
+    @staticmethod
+    def _bump_relations_version_unlocked(conn: sqlite3.Connection) -> None:
+        """Atomically increment ``store_meta['relations_version']`` inside an active SQLite write tx.
+
+        Follows OntoClean ``+R`` / ``~R`` separation: bumped ONLY when rigid lineage
+        (``session_relations``, ``sessions.origin``, ``sessions.is_worker``,
+        ``sessions.clone_depth``, or ``sessions.employee_id``) changes. High-frequency
+        volatile ``session_state`` writes NEVER touch this counter.
+        """
+        conn.execute(
+            """
+            INSERT INTO store_meta(key, value) VALUES (?, '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            """,
+            (_RELATIONS_VERSION_META_KEY,),
+        )
+
+    @staticmethod
+    def _record_affects_relations_version(
+        existing: SessionOntologyRecord | None,
+        record: SessionOntologyRecord,
+    ) -> bool:
+        """Return True iff persisting *record* modifies rigid origin/worker/relation metadata."""
+        if existing is None:
+            return True
+        if (
+            existing.origin != record.origin
+            or existing.is_worker != record.is_worker
+            or existing.parent_session_id != record.parent_session_id
+            or existing.relation_kind != record.relation_kind
+            or existing.clone_depth != record.clone_depth
+            or existing.employee_id != record.employee_id
+        ):
+            return True
+        for key in ("anchor", "note", "closed_at", "closed_by", "parent_updated_at"):
+            if existing.extra.get(key) != record.extra.get(key):
+                return True
+        return False
+
+    def pool_stats(self) -> dict[str, int]:
+        """Return bounded SQLite connection pool occupancy metrics (diagnostic/test helper)."""
+        with self._pool_lock:
+            idle = len(self._idle_conns)
+            active = len(self._active_conns)
+            compat = 1 if self._compat_conn is not None else 0
+            return {
+                "max_size": self._pool_max_size,
+                "idle": idle,
+                "active": active,
+                "compat": compat,
+                "total": idle + active + compat,
+            }
+
+    def evict_idle_connections(self, max_idle_s: float | None = None) -> int:
+        """Close pooled connections that have been idle longer than *max_idle_s*."""
+        cutoff = self._pool_idle_timeout_s if max_idle_s is None else max(0.0, float(max_idle_s))
+        now = time.monotonic()
+        to_close: list[sqlite3.Connection] = []
+        with self._pool_lock:
+            kept: list[_PooledConn] = []
+            for entry in self._idle_conns:
+                if (now - entry.last_used) >= cutoff:
+                    to_close.append(entry.conn)
+                else:
+                    kept.append(entry)
+            self._idle_conns = kept
+        for conn in to_close:
             with contextlib.suppress(Exception):
                 conn.close()
-        self._local = threading.local()
+        return len(to_close)
+
+    def close(self) -> None:
+        """Close all pooled and compatibility SQLite connections opened by this store instance."""
+        to_close: list[sqlite3.Connection] = []
+        with self._pool_lock:
+            self._pool_generation += 1
+            while self._idle_conns:
+                to_close.append(self._idle_conns.pop().conn)
+            if self._compat_conn is not None:
+                to_close.append(self._compat_conn)
+                self._compat_conn = None
+                self._compat_conn_ino = None
+        with self._init_lock:
+            self._initialized = False
+        for conn in to_close:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
 
     def _open_connection(self) -> sqlite3.Connection:
         if (
@@ -962,28 +1075,177 @@ class SessionOntologyStore:
                 ) from exc
         raise FileGuardError(f"SQLite open busy timeout on {self.db_path}: {last_err}")
 
-    def _get_conn(self) -> sqlite3.Connection:
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None:
-            # Verify the underlying file wasn't unlinked/replaced under our feet
+    def _release_pooled_entry(self, entry: _PooledConn, *, broken: bool = False) -> None:
+        conn = entry.conn
+        if not broken:
             try:
-                cur_ino = self._file_sig(self.db_path)
-                cached_ino = getattr(self._local, "db_ino", None)
-                if cur_ino is not None and cached_ino is not None and cur_ino[2] != cached_ino:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                broken = True
+        if not broken:
+            cur_sig = self._file_sig(self.db_path)
+            cur_ino = cur_sig[2] if cur_sig is not None else None
+            if (
+                entry.db_ino is not None
+                and cur_ino is not None
+                and cur_ino != entry.db_ino
+            ):
+                broken = True
+            elif cur_ino is not None:
+                entry.db_ino = cur_ino
+
+        now = time.monotonic()
+        to_close: list[sqlite3.Connection] = []
+        with self._pool_lock:
+            self._active_conns.discard(conn)
+            if (
+                not broken
+                and entry.generation == self._pool_generation
+                and len(self._idle_conns) < self._pool_max_size
+            ):
+                entry.last_used = now
+                self._idle_conns.append(entry)
+            else:
+                to_close.append(conn)
+            while (
+                self._idle_conns
+                and (now - self._idle_conns[0].last_used) >= self._pool_idle_timeout_s
+            ):
+                to_close.append(self._idle_conns.pop(0).conn)
+
+        for stale_conn in to_close:
+            with contextlib.suppress(Exception):
+                stale_conn.close()
+
+    @contextlib.contextmanager
+    def _borrow_entry(self) -> Iterator[_PooledConn]:
+        """Borrow a pooled connection entry with hard upper bound, inode verification, and idle eviction."""
+        if not self._pool_semaphore.acquire(timeout=30.0):
+            raise FileGuardError(
+                f"Timed out waiting for SQLite connection pool slot on {self.db_path}"
+            )
+        entry: _PooledConn | None = None
+        broken = False
+        try:
+            now = time.monotonic()
+            cur_sig = self._file_sig(self.db_path)
+            cur_ino = cur_sig[2] if cur_sig is not None else None
+            to_close: list[sqlite3.Connection] = []
+            with self._pool_lock:
+                gen = self._pool_generation
+                while (
+                    self._idle_conns
+                    and (now - self._idle_conns[0].last_used) >= self._pool_idle_timeout_s
+                ):
+                    to_close.append(self._idle_conns.pop(0).conn)
+                while self._idle_conns:
+                    cand = self._idle_conns.pop()
+                    if cand.generation != gen or (
+                        cur_ino is not None
+                        and cand.db_ino is not None
+                        and cand.db_ino != cur_ino
+                    ):
+                        to_close.append(cand.conn)
+                        continue
+                    entry = cand
+                    self._active_conns.add(entry.conn)
+                    break
+            for stale_conn in to_close:
+                with contextlib.suppress(Exception):
+                    stale_conn.close()
+
+            if entry is None:
+                conn = self._open_connection()
+                try:
+                    sig = self._file_sig(self.db_path)
+                    db_ino = sig[2] if sig is not None else None
+                    dv_row = conn.execute("PRAGMA data_version").fetchone()
+                    init_dv = int(dv_row[0]) if dv_row is not None else 0
+                except BaseException:
                     with contextlib.suppress(Exception):
                         conn.close()
-                    conn = None
-            except Exception:
+                    raise
+                with self._pool_lock:
+                    entry = _PooledConn(
+                        conn=conn,
+                        db_ino=db_ino,
+                        last_used=time.monotonic(),
+                        last_seen_dv=init_dv,
+                        generation=self._pool_generation,
+                    )
+                    self._active_conns.add(conn)
+
+            if not self._initialized:
+                try:
+                    self._ensure_initialized(entry.conn)
+                    sig_after = self._file_sig(self.db_path)
+                    if sig_after is not None:
+                        entry.db_ino = sig_after[2]
+                except BaseException:
+                    broken = True
+                    raise
+
+            yield entry
+        finally:
+            if entry is not None:
+                self._release_pooled_entry(entry, broken=broken)
+            self._pool_semaphore.release()
+
+    @contextlib.contextmanager
+    def _borrow_conn(self) -> Iterator[sqlite3.Connection]:
+        """Borrow a SQLite connection from the bounded LIFO pool and return it cleanly on exit."""
+        with self._borrow_entry() as entry:
+            yield entry.conn
+
+    def _get_conn(self) -> sqlite3.Connection:
+        """Deprecated single-connection compatibility shim (for legacy tests).
+
+        All production code MUST use ``with self._borrow_conn() as conn:``.
+        Never allocates per-thread connections; maintains at most one tracked
+        compatibility connection that is closed on :meth:`close`.
+        """
+        cur_sig = self._file_sig(self.db_path)
+        cur_ino = cur_sig[2] if cur_sig is not None else None
+        stale: sqlite3.Connection | None = None
+        with self._pool_lock:
+            conn = self._compat_conn
+            if (
+                conn is not None
+                and cur_ino is not None
+                and self._compat_conn_ino is not None
+                and cur_ino != self._compat_conn_ino
+            ):
+                stale = conn
+                self._compat_conn = None
+                self._compat_conn_ino = None
                 conn = None
+        if stale is not None:
+            with contextlib.suppress(Exception):
+                stale.close()
         if conn is None:
-            conn = self._open_connection()
+            new_conn = self._open_connection()
             sig = self._file_sig(self.db_path)
-            self._local.conn = conn
-            self._local.db_ino = sig[2] if sig is not None else None
-            with self._all_conns_lock:
-                self._all_conns.append(conn)
+            new_ino = sig[2] if sig is not None else None
+            replaced: sqlite3.Connection | None = None
+            with self._pool_lock:
+                if self._compat_conn is None:
+                    self._compat_conn = new_conn
+                    self._compat_conn_ino = new_ino
+                    conn = new_conn
+                else:
+                    replaced = new_conn
+                    conn = self._compat_conn
+            if replaced is not None:
+                with contextlib.suppress(Exception):
+                    replaced.close()
         if not self._initialized:
             self._ensure_initialized(conn)
+            sig_after = self._file_sig(self.db_path)
+            if sig_after is not None:
+                with self._pool_lock:
+                    if self._compat_conn is conn:
+                        self._compat_conn_ino = sig_after[2]
         return conn
 
     @contextlib.contextmanager
@@ -1208,17 +1470,18 @@ class SessionOntologyStore:
         return inserted
 
     def _run_v2_migration_if_needed(self, conn: sqlite3.Connection) -> None:
-        """Idempotently upgrade schema_version to v2 and run one-shot lossless G1 backfill."""
+        """Idempotently upgrade schema_version to v3 (v2 G1 backfill + v3 relation indexes/meta)."""
         meta_rows = {
             str(r[0]): str(r[1])
             for r in conn.execute(
-                "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?)",
-                (_BACKFILL_V2_META_KEY,),
+                "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?, ?)",
+                (_BACKFILL_V2_META_KEY, _RELATIONS_VERSION_META_KEY),
             ).fetchall()
         }
         if (
             meta_rows.get("schema_version") == _SCHEMA_VERSION
             and _BACKFILL_V2_META_KEY in meta_rows
+            and _RELATIONS_VERSION_META_KEY in meta_rows
         ):
             return
 
@@ -1227,16 +1490,21 @@ class SessionOntologyStore:
             in_tx = {
                 str(r[0]): str(r[1])
                 for r in conn.execute(
-                    "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?)",
-                    (_BACKFILL_V2_META_KEY,),
+                    "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?, ?)",
+                    (_BACKFILL_V2_META_KEY, _RELATIONS_VERSION_META_KEY),
                 ).fetchall()
             }
             if (
                 in_tx.get("schema_version") == _SCHEMA_VERSION
                 and _BACKFILL_V2_META_KEY in in_tx
+                and _RELATIONS_VERSION_META_KEY in in_tx
             ):
                 return
             self._ensure_v2_columns(conn)
+            conn.execute(
+                "INSERT OR IGNORE INTO store_meta(key, value) VALUES (?, '0')",
+                (_RELATIONS_VERSION_META_KEY,),
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
                 ("schema_version", _SCHEMA_VERSION),
@@ -1260,6 +1528,10 @@ class SessionOntologyStore:
                     for stmt in ddl_statements:
                         conn.execute(stmt)
                     self._ensure_v2_columns(conn)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO store_meta(key, value) VALUES (?, '0')",
+                        (_RELATIONS_VERSION_META_KEY,),
+                    )
             except sqlite3.DatabaseError as exc:
                 raise ProtectedFileReadError(
                     f"Refusing destructive reset because SQLite session store {self.db_path} failed schema init: {exc}"
@@ -1297,6 +1569,7 @@ class SessionOntologyStore:
             if merged:
                 for rec in merged.values():
                     self._upsert_full_record_unlocked(conn, rec, overwrite=False)
+                self._bump_relations_version_unlocked(conn)
 
             conn.execute(
                 "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
@@ -1350,33 +1623,35 @@ class SessionOntologyStore:
         if sig is None:
             return 0
         meta_key = f"imported_legacy_ledger:{ledger_path}:{sig[0]}:{sig[1]}"
-        conn = self._get_conn()
-        if conn.execute("SELECT 1 FROM store_meta WHERE key = ?", (meta_key,)).fetchone():
-            return 0
-        raw_legacy = _read_legacy_json_readonly(ledger_path, expected_type=list)
-        if not isinstance(raw_legacy, list):
-            return 0
-        imported = 0
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn:
             if conn.execute("SELECT 1 FROM store_meta WHERE key = ?", (meta_key,)).fetchone():
                 return 0
-            for item in raw_legacy:
-                rec = _parse_legacy_ledger_item(item)
-                if rec is None:
-                    continue
-                existing = self._get_unlocked(conn, rec.session_id)
-                if existing is None:
-                    self._upsert_full_record_unlocked(conn, rec, overwrite=True)
-                    imported += 1
-                else:
-                    # Merge missing branch close/anchor if legacy carries it
-                    _keep_closed_branch(rec, existing)
-                    self._upsert_full_record_unlocked(conn, existing, overwrite=True)
-            conn.execute(
-                "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
-                (meta_key, str(int(time.time()))),
-            )
-        return imported
+            raw_legacy = _read_legacy_json_readonly(ledger_path, expected_type=list)
+            if not isinstance(raw_legacy, list):
+                return 0
+            imported = 0
+            with self._write_tx(conn):
+                if conn.execute("SELECT 1 FROM store_meta WHERE key = ?", (meta_key,)).fetchone():
+                    return 0
+                for item in raw_legacy:
+                    rec = _parse_legacy_ledger_item(item)
+                    if rec is None:
+                        continue
+                    existing = self._get_unlocked(conn, rec.session_id)
+                    if existing is None:
+                        self._upsert_full_record_unlocked(conn, rec, overwrite=True)
+                        imported += 1
+                    else:
+                        # Merge missing branch close/anchor if legacy carries it
+                        _keep_closed_branch(rec, existing)
+                        self._upsert_full_record_unlocked(conn, existing, overwrite=True)
+                if imported > 0 or raw_legacy:
+                    self._bump_relations_version_unlocked(conn)
+                conn.execute(
+                    "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
+                    (meta_key, str(int(time.time()))),
+                )
+            return imported
 
     def _upsert_full_record_unlocked(
         self,
@@ -1641,56 +1916,89 @@ class SessionOntologyStore:
     # ── Read APIs (lock-free concurrent SQLite WAL reads; zero disk writes on empty dir) ─
 
     def data_version(self) -> tuple[int | None, int, int]:
-        """Return `(db_ino, PRAGMA data_version, local_write_gen)` for cheap cache invalidation."""
+        """Return monotonic `(db_ino, external_write_gen, local_write_gen)` for cheap cache invalidation."""
         if not self._has_any_backing_file():
             with self._write_gen_lock:
+                ext_gen = self._external_write_gen
                 gen = self._local_write_gen
-            return (None, 0, gen)
-        conn = self._get_conn()
-        row = conn.execute("PRAGMA data_version").fetchone()
-        dv = int(row[0]) if row is not None else 0
-        sig = self._file_sig(self.db_path)
-        ino = sig[2] if sig is not None else None
-        with self._write_gen_lock:
-            gen = self._local_write_gen
-        return (ino, dv, gen)
+            return (None, ext_gen, gen)
+        with self._borrow_entry() as entry:
+            row = entry.conn.execute("PRAGMA data_version").fetchone()
+            dv = int(row[0]) if row is not None else 0
+            db_sig = self._file_sig(self.db_path)
+            wal_sig = self._file_sig(Path(f"{self.db_path}-wal"))
+            ino = db_sig[2] if db_sig is not None else None
+            disk_sig = (db_sig, wal_sig)
+            with self._write_gen_lock:
+                if dv != entry.last_seen_dv:
+                    entry.last_seen_dv = dv
+                    self._external_write_gen += 1
+                elif (
+                    self._last_disk_sig is not None
+                    and disk_sig != self._last_disk_sig
+                ):
+                    self._external_write_gen += 1
+                self._last_disk_sig = disk_sig
+                ext_gen = self._external_write_gen
+                gen = self._local_write_gen
+        return (ino, ext_gen, gen)
+
+    def relations_version(self) -> tuple[int | None, int]:
+        """Return `(db_ino, relations_version)` via O(1) PK lookup on `store_meta`.
+
+        Unlike ``data_version()``, this monotonic watermark is immune to high-frequency
+        ``~R`` ``session_state`` updates (e.g. ``increment_step``, lifecycle transitions)
+        and advances ONLY when ``session_relations`` or rigid session origin/worker
+        attributes change, across both local and external processes.
+        """
+        if not self._has_any_backing_file():
+            return (None, 0)
+        with self._borrow_conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM store_meta WHERE key = ?",
+                (_RELATIONS_VERSION_META_KEY,),
+            ).fetchone()
+            ver = int(row[0]) if row is not None else 0
+            sig = self._file_sig(self.db_path)
+            ino = sig[2] if sig is not None else None
+        return (ino, ver)
 
     def get(self, session_id: str) -> SessionOntologyRecord | None:
         """Fetch a session record by session_id."""
         clean_id = str(session_id or "").strip()
         if not clean_id or not self._has_any_backing_file():
             return None
-        conn = self._get_conn()
-        return self._get_unlocked(conn, clean_id)
+        with self._borrow_conn() as conn:
+            return self._get_unlocked(conn, clean_id)
 
     def list_all(self) -> list[SessionOntologyRecord]:
         """List all active session ontology records ordered by updated_at desc."""
         if not self._has_any_backing_file():
             return []
-        conn = self._get_conn()
-        rows = conn.execute(
-            _SELECT_FULL_RECORD_SQL + " ORDER BY st.updated_at DESC"
-        ).fetchall()
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                _SELECT_FULL_RECORD_SQL + " ORDER BY st.updated_at DESC"
+            ).fetchall()
         return [_row_to_record(r) for r in rows]
 
     def list_schedule_ids(self) -> frozenset[str]:
         """Return all non-worker `origin='schedule'` session IDs via SQL index (zero `list_all()` copy)."""
         if not self._has_any_backing_file():
             return frozenset()
-        conn = self._get_conn()
-        rows = conn.execute(
-            "SELECT session_id FROM sessions WHERE origin = 'schedule' AND is_worker = 0"
-        ).fetchall()
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                "SELECT session_id FROM sessions WHERE origin = 'schedule' AND is_worker = 0"
+            ).fetchall()
         return frozenset(str(r[0]) for r in rows if r[0])
 
     def list_running_session_ids(self) -> frozenset[str]:
         """Return all session IDs currently in `lifecycle_state='running'` via `idx_state_lifecycle` index."""
         if not self._has_any_backing_file():
             return frozenset()
-        conn = self._get_conn()
-        rows = conn.execute(
-            "SELECT session_id FROM session_state WHERE lifecycle_state = 'running'"
-        ).fetchall()
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                "SELECT session_id FROM session_state WHERE lifecycle_state = 'running'"
+            ).fetchall()
         return frozenset(str(r[0]) for r in rows if r[0])
 
     def get_relation(self, child_id: str) -> dict[str, Any] | None:
@@ -1698,11 +2006,11 @@ class SessionOntologyStore:
         clean_id = str(child_id or "").strip()
         if not clean_id or not self._has_any_backing_file():
             return None
-        conn = self._get_conn()
-        row = conn.execute(
-            _SELECT_RELATION_SQL + " WHERE r.child_session_id = ?",
-            (clean_id,),
-        ).fetchone()
+        with self._borrow_conn() as conn:
+            row = conn.execute(
+                _SELECT_RELATION_SQL + " WHERE r.child_session_id = ?",
+                (clean_id,),
+            ).fetchone()
         return _relation_row_to_dict(row) if row is not None else None
 
     def list_relations(
@@ -1715,7 +2023,6 @@ class SessionOntologyStore:
         """Query first-class session relations via SQL indexes without scanning unrelated sessions."""
         if not self._has_any_backing_file():
             return []
-        conn = self._get_conn()
         clauses: list[str] = []
         params: list[Any] = []
         if parent_id is not None:
@@ -1730,7 +2037,8 @@ class SessionOntologyStore:
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY r.created_at ASC, r.rowid ASC"
-        rows = conn.execute(sql, params).fetchall()
+        with self._borrow_conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
         return [_relation_row_to_dict(r) for r in rows]
 
     def list_children(
@@ -1751,10 +2059,10 @@ class SessionOntologyStore:
         """Return session counts grouped by `lifecycle_state` via SQL index aggregation."""
         if not self._has_any_backing_file():
             return {}
-        conn = self._get_conn()
-        rows = conn.execute(
-            "SELECT lifecycle_state, COUNT(*) FROM session_state GROUP BY lifecycle_state"
-        ).fetchall()
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                "SELECT lifecycle_state, COUNT(*) FROM session_state GROUP BY lifecycle_state"
+            ).fetchall()
         return {str(r[0]): int(r[1]) for r in rows}
 
     # ── Write APIs (atomic BEGIN IMMEDIATE single-row / batch transactions) ─
@@ -1763,8 +2071,7 @@ class SessionOntologyStore:
         """Upsert a session record atomically."""
         if not record.session_id:
             return False
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             existing = self._get_unlocked(conn, record.session_id)
             if existing is not None:
                 if record.turn_seq < existing.turn_seq:
@@ -1780,15 +2087,17 @@ class SessionOntologyStore:
                     record.context_window = existing.context_window
                     record.watermark_updated_at = existing.watermark_updated_at
             record.updated_at = int(time.time())
+            affects_rel = self._record_affects_relations_version(existing, record)
             self._upsert_full_record_unlocked(conn, record, overwrite=True)
+            if affects_rel:
+                self._bump_relations_version_unlocked(conn)
         return True
 
     def upsert_relation(self, record: SessionOntologyRecord) -> bool:
         """Insert a relation record or incrementally merge lineage fields without clobbering lifecycle_state."""
         if not record.session_id:
             return False
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             existing = self._get_unlocked(conn, record.session_id)
             if existing is None:
                 if record.parent_session_id and (
@@ -1800,6 +2109,7 @@ class SessionOntologyStore:
                     record.parent_session_id = None
                 record.updated_at = int(time.time())
                 self._upsert_full_record_unlocked(conn, record, overwrite=True)
+                self._bump_relations_version_unlocked(conn)
                 return True
 
             changed = False
@@ -1888,6 +2198,7 @@ class SessionOntologyStore:
                 return True
             existing.updated_at = max(int(existing.updated_at or 0), int(time.time()))
             self._upsert_full_record_unlocked(conn, existing, overwrite=True)
+            self._bump_relations_version_unlocked(conn)
             return True
 
     def start_turn(
@@ -1900,8 +2211,7 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
@@ -1929,8 +2239,7 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
@@ -1953,8 +2262,7 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
@@ -1982,8 +2290,7 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
@@ -2030,8 +2337,7 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
@@ -2073,8 +2379,7 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
@@ -2120,8 +2425,7 @@ class SessionOntologyStore:
             return None
         pruned_emp: str | None = None
         should_prune = False
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
@@ -2171,8 +2475,7 @@ class SessionOntologyStore:
             return 0
         terminal_to_prune: list[tuple[str, str | None]] = []
         changed = 0
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             now_ts = int(time.time())
             for item in updates:
                 raw_sid = item[0]
@@ -2231,8 +2534,7 @@ class SessionOntologyStore:
         if not parent_updates:
             return 0
         changed = 0
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             now_ts = int(time.time())
             for raw_child, raw_parent in parent_updates.items():
                 child_id = str(raw_child or "").strip()
@@ -2259,6 +2561,8 @@ class SessionOntologyStore:
                 rec.updated_at = max(int(rec.updated_at or 0), now_ts)
                 self._upsert_full_record_unlocked(conn, rec, overwrite=True)
                 changed += 1
+            if changed > 0:
+                self._bump_relations_version_unlocked(conn)
         return changed
 
     def increment_step(self, session_id: str) -> int:
@@ -2266,8 +2570,7 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return 0
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             row = conn.execute(
                 "SELECT step_count FROM session_state WHERE session_id = ?",
                 (clean_id,),
@@ -2293,8 +2596,7 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
@@ -2319,21 +2621,21 @@ class SessionOntologyStore:
                 "UPDATE session_state SET updated_at = ? WHERE session_id = ?",
                 (rec.updated_at, clean_id),
             )
+            self._bump_relations_version_unlocked(conn)
             return rec
 
     def schema_version(self) -> str:
         """Return the persisted SQLite schema version string."""
-        conn = self._get_conn()
-        row = conn.execute(
-            "SELECT value FROM store_meta WHERE key = 'schema_version'"
-        ).fetchone()
+        with self._borrow_conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM store_meta WHERE key = 'schema_version'"
+            ).fetchone()
         return str(row[0]) if row is not None else "0"
 
     def backfill_channel_conversations(self, *, bindings_root: Path | None = None) -> int:
         """Explicitly run idempotent G1 channel conversation backfill (strictly respects isolation guard)."""
-        conn = self._get_conn()
         root = Path(bindings_root) if bindings_root is not None else self._resolve_bindings_root_for_backfill()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             return self._backfill_channel_conversations_unlocked(conn, bindings_root=root)
 
     def get_channel_conversation(self, conv_key: str) -> dict[str, Any] | None:
@@ -2341,21 +2643,21 @@ class SessionOntologyStore:
         clean_key = str(conv_key or "").strip()
         if not clean_key or not self._has_any_backing_file():
             return None
-        conn = self._get_conn()
-        row = conn.execute(
-            "SELECT * FROM channel_conversations WHERE conv_key = ?",
-            (clean_key,),
-        ).fetchone()
+        with self._borrow_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM channel_conversations WHERE conv_key = ?",
+                (clean_key,),
+            ).fetchone()
         return dict(row) if row is not None else None
 
     def list_channel_conversations(self) -> list[dict[str, Any]]:
         """List all persisted `channel_conversations` rows ordered by `updated_at DESC`."""
         if not self._has_any_backing_file():
             return []
-        conn = self._get_conn()
-        rows = conn.execute(
-            "SELECT * FROM channel_conversations ORDER BY updated_at DESC, conv_key ASC"
-        ).fetchall()
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM channel_conversations ORDER BY updated_at DESC, conv_key ASC"
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def get_channel_conversation_generations(self, conv_key: str) -> list[dict[str, Any]]:
@@ -2363,16 +2665,47 @@ class SessionOntologyStore:
         clean_key = str(conv_key or "").strip()
         if not clean_key or not self._has_any_backing_file():
             return []
-        conn = self._get_conn()
-        rows = conn.execute(
-            """
-            SELECT * FROM channel_conversation_generations
-            WHERE conv_key = ?
-            ORDER BY generation ASC
-            """,
-            (clean_key,),
-        ).fetchall()
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM channel_conversation_generations
+                WHERE conv_key = ?
+                ORDER BY generation ASC
+                """,
+                (clean_key,),
+            ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_channel_generation_rows_by_session(self) -> dict[str, dict[str, Any]]:
+        """Batch-read all `channel_conversation_generations` rows keyed by `session_id` (zero N+1)."""
+        if not self._has_any_backing_file():
+            return {}
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    conv_key,
+                    generation,
+                    slot_key,
+                    session_id,
+                    agent_kernel,
+                    rollover_reason,
+                    carry_handoff_context,
+                    superseded_by,
+                    handoff_id,
+                    created_at,
+                    retired_at
+                FROM channel_conversation_generations
+                WHERE session_id IS NOT NULL AND session_id != ''
+                ORDER BY generation DESC, created_at DESC
+                """
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            sid = str(row["session_id"] or "").strip()
+            if sid and sid not in out:
+                out[sid] = dict(row)
+        return out
 
     def upsert_channel_conversation(self, record: Mapping[str, Any]) -> bool:
         """Atomically upsert a `channel_conversations` row (including 3 nullable `inflight_progress_*` slots)."""
@@ -2393,8 +2726,7 @@ class SessionOntologyStore:
         created_at = _parse_timestamp_int(record.get("created_at"), now_ts)
         updated_at = _parse_timestamp_int(record.get("updated_at"), now_ts)
 
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             conn.execute(
                 """
                 INSERT INTO channel_conversations(
@@ -2471,8 +2803,7 @@ class SessionOntologyStore:
             if isinstance(context_window, int) and not isinstance(context_window, bool) and context_window > 0
             else None
         )
-        conn = self._get_conn()
-        with self._write_tx(conn):
+        with self._borrow_conn() as conn, self._write_tx(conn):
             rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None

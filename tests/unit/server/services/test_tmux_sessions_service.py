@@ -5,6 +5,7 @@
 """
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -112,7 +113,8 @@ class TestClose:
             svc.close_sessions(["frago-agent-a", "frago-agent-b"])
 
         calls = [c.args[0] for c in sub.run.call_args_list]
-        assert calls == [
+        normalized = [[Path(c[0]).name, *c[1:]] for c in calls]
+        assert normalized == [
             ["tmux", "kill-session", "-t", "frago-agent-a"],
             ["tmux", "kill-session", "-t", "frago-agent-b"],
         ]

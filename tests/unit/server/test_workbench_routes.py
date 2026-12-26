@@ -101,12 +101,19 @@ class TestSessionList:
         assert [row["family"] for row in body] == ["opencode", "claude-code"]
 
     def test_disabled_claude_code_session_exposes_readonly_aliases(self, client, monkeypatch):
-        """历史 claude-code 会话须同时返回 read_only / read_only_reason_code 与兼容旧键 readonly / readonly_reason。"""
+        """默认启用态下 claude-code 会话非只读；总闸禁用后须同时返回 read_only / readonly 只读别名。"""
+        import frago.ontology.runtime as ont_runtime
+
         monkeypatch.setattr(
             record_reader,
             "list_sessions",
             lambda: [_card(OC_SID, "opencode", 3000), _card(CC_SID, "claude-code", 2000)],
         )
+        rows_active = {row["session_id"]: row for row in client.get("/api/workbench/sessions").json()}
+        assert rows_active[CC_SID]["read_only"] is False
+        assert rows_active[CC_SID]["readonly"] is False
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
         rows = {row["session_id"]: row for row in client.get("/api/workbench/sessions").json()}
 
         cc = rows[CC_SID]
@@ -159,6 +166,11 @@ class TestSessionList:
             "work_source",
             "work_source_label",
             "channel_label",
+            # 外部渠道对话归组与代际换代只读投影（PM-SPEC-20261225 事项 B；非渠道会话一律 None）。
+            "channel_conv_key",
+            "channel_generation",
+            "channel_rollover_kind",
+            "channel_rollover_reason",
             "schedule_id",
             "schedule_name",
             "parent_session_id",

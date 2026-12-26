@@ -30,13 +30,17 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from typing import Any
 
-from frago.agent_driver.tmux_cmd import build_tmux_argv
+from frago.agent_driver.tmux_cmd import (
+    build_tmux_argv,
+    capture_panes_batch,
+    is_readonly_tmux_args,
+    should_use_macos_posix_spawn,
+)
 from frago.init.config_manager import load_config
 from frago.ontology.contracts import ontological_action
 from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY
@@ -44,6 +48,7 @@ from frago.ontology.runtime import (
     build_probe_harness_lifecycle_contract,
     build_reclaim_harness_contract,
 )
+from frago.server.services.io_pool import get_shared_io_executor
 from frago.session.adapters.kernel_adapters import (
     HarnessIdleVerdict,
     get_kernel_session_adapter,
@@ -216,13 +221,16 @@ def _run_tmux(*args: str) -> str:
     """底层调用 tmux 命令，统一走 ``build_tmux_argv``（100% 尊重 ``FRAGO_TMUX_SOCKET``）。"""
     if _tmux_executor_override is not None:
         return _tmux_executor_override(*args)
+    argv = build_tmux_argv(*args)
+    use_posix = should_use_macos_posix_spawn(argv, readonly=is_readonly_tmux_args(args))
     try:
         proc = subprocess.run(
-            build_tmux_argv(*args),
+            argv,
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
+            close_fds=not use_posix,
         )
         return proc.stdout.strip()
     except (OSError, subprocess.SubprocessError) as err:
@@ -238,13 +246,16 @@ def _run_tmux_checked(*args: str) -> tuple[bool, str]:
         except (OSError, subprocess.SubprocessError) as err:
             logger.debug("tmux override command %s failed: %s", args, err)
             return False, ""
+    argv = build_tmux_argv(*args)
+    use_posix = should_use_macos_posix_spawn(argv, readonly=is_readonly_tmux_args(args))
     try:
         proc = subprocess.run(
-            build_tmux_argv(*args),
+            argv,
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
+            close_fds=not use_posix,
         )
         return proc.returncode == 0, proc.stdout.strip()
     except (OSError, subprocess.SubprocessError) as err:
@@ -541,21 +552,21 @@ class AgentHarnessLifecycleCoordinator:
                     ppid = int(p_parts[2].strip())
             pane_meta_by_name[pname] = (pcmd, ppid)
 
-        # 并发抓屏线程池（单会话直接抓屏，多会话并发上限 8）
+        # 批量抓屏（生产走分批 capture_panes_batch 消除并发 __fork；测试覆写复用常驻有界 I/O 池）
         cand_names = [c[0] for c in candidates]
         pane_ansi_by_name: dict[str, str] = {}
-        if len(cand_names) == 1:
+        if _tmux_executor_override is None:
+            raw_panes = capture_panes_batch(cand_names, timeout=5.0, native_client=False)
+            pane_ansi_by_name = {n: v.strip() for n, v in raw_panes.items()}
+        elif len(cand_names) == 1:
             n = cand_names[0]
             pane_ansi_by_name[n] = _run_tmux("capture-pane", "-p", "-e", "-t", n)
         else:
-            with ThreadPoolExecutor(max_workers=min(8, len(cand_names))) as pool:
-                captured = list(
-                    pool.map(
-                        lambda n: _run_tmux("capture-pane", "-p", "-e", "-t", n),
-                        cand_names,
-                    )
-                )
-            pane_ansi_by_name = dict(zip(cand_names, captured, strict=False))
+            pool = get_shared_io_executor()
+            futures = [pool.submit(_run_tmux, "capture-pane", "-p", "-e", "-t", n) for n in cand_names]
+            pane_ansi_by_name = {
+                n: f.result() for n, f in zip(cand_names, futures, strict=True)
+            }
 
         harnesses: list[TmuxHarnessMeta] = []
         for name, created_epoch, attached_count, sid_tag in candidates:

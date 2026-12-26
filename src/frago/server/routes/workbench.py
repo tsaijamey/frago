@@ -37,7 +37,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from frago.agent_driver.tmux_session import TmuxSendError
+from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError
 from frago.employee import (
     EmployeeOntologyService,
     default_employee_color,
@@ -1439,11 +1439,31 @@ async def _finalize_workbench_rows(
         return None
 
     def _build_rows() -> list[dict[str, Any]]:
+        from frago.ontology.projectors import project_channel_session_workbench_fields
         from frago.ontology.runtime import (
             classify_employee_work_source,
             format_employee_work_source_label,
             resolve_channel_display_label,
         )
+
+        # Single batch read of channel conversation & generation tables (zero N+1, read-only).
+        chan_gen_by_sid: dict[str, dict[str, Any]] = {}
+        chan_conv_by_active_sid: dict[str, dict[str, Any]] = {}
+        list_gens_fn = getattr(onto_svc, "list_channel_generation_rows_by_session", None)
+        if callable(list_gens_fn):
+            with contextlib.suppress(Exception):
+                raw_gens = list_gens_fn()
+                if isinstance(raw_gens, Mapping):
+                    chan_gen_by_sid = dict(raw_gens)
+        list_convs_fn = getattr(onto_svc, "list_channel_conversations", None)
+        if callable(list_convs_fn):
+            with contextlib.suppress(Exception):
+                for conv_item in list_convs_fn() or ():
+                    if not isinstance(conv_item, Mapping):
+                        continue
+                    asid = str(conv_item.get("active_session_id") or "").strip()
+                    if asid and asid not in chan_conv_by_active_sid:
+                        chan_conv_by_active_sid[asid] = dict(conv_item)
 
         shared_jobs = resolved_dispatch_jobs
         running_callers, callback_callers = _dispatch_states_by_caller(
@@ -1782,6 +1802,18 @@ async def _finalize_workbench_rows(
                 is_employee_dispatch=(emp_job is not None and not is_clone),
             )
             effective_row_title = custom_title if custom_title is not None else card.title
+            channel_proj = project_channel_session_workbench_fields(
+                is_channel_session=(work_source == "channel"),
+                gen_row=chan_gen_by_sid.get(card.session_id),
+                conv_row=chan_conv_by_active_sid.get(card.session_id),
+                session_extra=extra_dict,
+                relation_kind=rel_kind,
+                relation_note=(
+                    str(extra_dict.get("note"))
+                    if extra_dict.get("note") is not None
+                    else None
+                ),
+            )
             channel_label: str | None = (
                 resolve_channel_display_label(
                     conv_key=extra_dict.get("conv_key"),
@@ -1821,6 +1853,10 @@ async def _finalize_workbench_rows(
                 "work_source": work_source,
                 "work_source_label": work_source_label,
                 "channel_label": channel_label,
+                "channel_conv_key": channel_proj.channel_conv_key,
+                "channel_generation": channel_proj.channel_generation,
+                "channel_rollover_kind": channel_proj.channel_rollover_kind,
+                "channel_rollover_reason": channel_proj.channel_rollover_reason,
                 "schedule_id": schedule_id,
                 "schedule_name": schedule_name,
                 "clone_depth": effective_clone_depth,
@@ -2104,12 +2140,20 @@ async def _collect_workbench_session_rows_impl(
         get_default_session_service,
     )
 
-    # 一次问清哪些 tmux 会话与 CoreAgent 场次还活着，并作为真实存活映射传入 record_reader，
-    # 防止无 liveness 调用把刚 start_turn() 的新轮次反手覆写回 error 或被 90 秒窗口吞掉 error。
-    open_names, core_alive = await asyncio.gather(
-        asyncio.to_thread(tsvc.open_session_names),
-        asyncio.to_thread(coreagent_runner.live_states),
+    # 一次问清存活态、本体全表与轻量元数据，并把 onto_by_sid 透传给 record_reader.list_sessions，
+    # 彻底消除原先连续调用 2 遍全表 8,955 行 onto_svc.list_sessions() 的重复扫库。
+    onto_svc = get_default_session_service()
+    open_names, core_alive, onto_records, titles, local_ops_ids, employee_posts = (
+        await asyncio.gather(
+            asyncio.to_thread(tsvc.open_session_names),
+            asyncio.to_thread(coreagent_runner.live_states),
+            asyncio.to_thread(onto_svc.list_sessions),
+            asyncio.to_thread(workbench_titles.load),
+            asyncio.to_thread(workbench_groups.local_ops_session_ids),
+            asyncio.to_thread(list_posts),
+        )
     )
+    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
     now_s = time.time()
     live_tmux_ids = {
         n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
@@ -2130,15 +2174,9 @@ async def _collect_workbench_session_rows_impl(
         list_kwargs["liveness"] = liveness
     if "probes" in sig.parameters or has_var_kw:
         list_kwargs["probes"] = probes
+    if "onto_by_sid" in sig.parameters or has_var_kw:
+        list_kwargs["onto_by_sid"] = onto_by_sid
     cards = await asyncio.to_thread(record_reader.list_sessions, **list_kwargs)
-    onto_svc = get_default_session_service()
-    onto_records, titles, local_ops_ids, employee_posts = await asyncio.gather(
-        asyncio.to_thread(onto_svc.list_sessions),
-        asyncio.to_thread(workbench_titles.load),
-        asyncio.to_thread(workbench_groups.local_ops_session_ids),
-        asyncio.to_thread(list_posts),
-    )
-    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
     return await _finalize_workbench_rows(
         cards=cards,
         open_names=open_names,
@@ -3936,13 +3974,103 @@ class StructuredHTTPException(HTTPException):
         self.payload = payload
 
 
+_COLD_START_409_KINDS: frozenset[str] = frozenset(
+    {
+        "session_record_missing",
+        "startup_auth_or_trust_blocked",
+        "startup_process_exited",
+    }
+)
+_STARTUP_MISSING_RE = re.compile(
+    r"No\s+conversation\s+found\s+with\s+session\s+ID"
+    r"|No\s+saved\s+session\s+found\s+with\s+ID"
+    r"|Session\s+not\s+found",
+    re.IGNORECASE,
+)
+_STARTUP_AUTH_TRUST_RE = re.compile(
+    r"Choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
+    r"|Quick\s+safety\s+check|Do\s+you\s+trust|Yes,\s*I\s+trust\s+this\s+folder"
+    r"|Do\s+you\s+want\s+to\s+use\s+this\s+API\s+key|Bypass\s+Permissions\s+mode"
+    r"|invalid\s+api\s+key|not\s+logged\s+in|authentication\s+failed|unauthorized"
+    r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)|AuthWallError",
+    re.IGNORECASE,
+)
+_STARTUP_EXITED_RE = re.compile(
+    r"已消失|立即退出|exited|pane\s+is\s+dead|vanished",
+    re.IGNORECASE,
+)
+
+
+def _raise_structured_409(
+    *,
+    error_kind: str,
+    raw_detail: str,
+    block_reason: str | None = None,
+    cause: BaseException | None = None,
+) -> Any:
+    """统一构造受控 HTTP 409 + {detail, block_reason, error_kind}，保留 HTTPException 冒泡链路。"""
+    friendly = session_send.sanitize_user_facing_error(raw_detail)
+    exc = StructuredHTTPException(
+        status_code=409,
+        detail=friendly,
+        payload={
+            "detail": friendly,
+            "block_reason": block_reason,
+            "error_kind": error_kind,
+        },
+    )
+    if cause is not None:
+        raise exc from cause
+    raise exc
+
+
+def _raise_tmux_startup_http_error(
+    exc: TmuxStartupError,
+    *,
+    sid: str,
+    route_label: str,
+) -> Any:
+    """将冷启动期 TmuxStartupError 按末屏实证映射为三档受控 HTTP 409（block_reason=None）。"""
+    tail = str(getattr(exc, "tail", "") or "")
+    combined = f"{exc}\n{tail}"
+    logger.warning("workbench %s TmuxStartupError (sid=%s): %s", route_label, sid, exc)
+    if _STARTUP_MISSING_RE.search(combined):
+        _raise_structured_409(
+            error_kind="session_record_missing",
+            raw_detail="session_record_missing",
+            block_reason=None,
+            cause=exc,
+        )
+    if _STARTUP_AUTH_TRUST_RE.search(combined):
+        _raise_structured_409(
+            error_kind="startup_auth_or_trust_blocked",
+            raw_detail="startup_auth_or_trust_blocked",
+            block_reason=None,
+            cause=exc,
+        )
+    if _STARTUP_EXITED_RE.search(combined):
+        _raise_structured_409(
+            error_kind="startup_process_exited",
+            raw_detail="startup_process_exited",
+            block_reason=None,
+            cause=exc,
+        )
+    _raise_structured_409(
+        error_kind="startup_process_exited",
+        raw_detail="startup_process_exited",
+        block_reason=None,
+        cause=exc,
+    )
+
+
 def _raise_tmux_send_http_error(
     exc: TmuxSendError,
     *,
     sid: str,
     route_label: str,
 ) -> Any:
-    """按放行单 PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1 将驱动拒发映射为结构化 HTTP 异常。"""
+    """按放行单 PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1 与 PM-RELEASE-20261225-COLD-START-RESUME-2
+    将驱动拒发与三档冷启动失败映射为结构化 HTTP 409 异常（保留 HTTPException 冒泡）。"""
     err_kind = str(getattr(exc, "error_kind", "other") or "other").strip().lower()
     friendly = session_send.sanitize_user_facing_error(str(exc))
     logger.warning(
@@ -3980,6 +4108,18 @@ def _raise_tmux_send_http_error(
                 "detail": friendly,
                 "block_reason": None,
                 "error_kind": "submit_unconfirmed",
+            },
+        ) from exc
+    if err_kind in _COLD_START_409_KINDS:
+        # 优先按 error_kind 锚定清洗后人话，杜绝原始异常附带驱动名或 session UUID 泄漏
+        canonical_detail = session_send.sanitize_user_facing_error(err_kind)
+        raise StructuredHTTPException(
+            status_code=409,
+            detail=canonical_detail,
+            payload={
+                "detail": canonical_detail,
+                "block_reason": None,
+                "error_kind": err_kind,
             },
         ) from exc
     raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from exc
@@ -4189,8 +4329,15 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             status_code=404,
             detail=_safe_error_detail(e, fallback="未找到对应会话。"),
         ) from e
+    except session_send.SessionGone as e:
+        decision_send_guard.release_claim(decision_claim)
+        _raise_structured_409(
+            error_kind="session_record_missing",
+            raw_detail=str(e) or "session_record_missing",
+            block_reason=None,
+            cause=e,
+        )
     except (
-        session_send.SessionGone,
         # 这一家的会话接不上话。照实说，NEVER 让它落进下面那个 500——那在页面上只剩
         # 一句"没发出去"，人会以为是出了故障。
         session_send.SessionNotResumable,
@@ -4221,12 +4368,22 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             ),
         ) from e
     except TmuxSendError as e:
-        # 驱动层确认忙态、视图偏离或投喂未落地：按 PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1
+        # 驱动层确认忙态、视图偏离、投喂未落地及三档冷启动失败：
         # 以受控异常返回语义准确的 409 + 顶层结构化字段（保留异常冒泡以保护 decisions.py 直调）。
         decision_send_guard.release_claim(decision_claim)
         _raise_tmux_send_http_error(e, sid=sid, route_label="send")
+    except TmuxStartupError as e:
+        decision_send_guard.release_claim(decision_claim)
+        _raise_tmux_startup_http_error(e, sid=sid, route_label="send")
     except Exception as e:  # noqa: BLE001 — 驱动失败照实交代，NEVER 吞成"发出去了"
         decision_send_guard.release_claim(decision_claim)
+        if type(e).__name__ == "AuthWallError":
+            _raise_structured_409(
+                error_kind="startup_auth_or_trust_blocked",
+                raw_detail="startup_auth_or_trust_blocked",
+                block_reason=None,
+                cause=e,
+            )
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
         raise HTTPException(
             status_code=500,
@@ -4354,8 +4511,15 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
             status_code=404,
             detail=_safe_error_detail(e, fallback="未找到对应会话，请刷新后重试。"),
         ) from e
+    except session_send.SessionGone as e:
+        decision_send_guard.release_claim(decision_claim)
+        _raise_structured_409(
+            error_kind="session_record_missing",
+            raw_detail=str(e) or "session_record_missing",
+            block_reason=None,
+            cause=e,
+        )
     except (
-        session_send.SessionGone,
         session_send.SessionNotResumable,
         session_send.HarnessReclaimForbiddenError,
         coreagent_runner.CoreAgentBusy,
@@ -4384,8 +4548,18 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
     except TmuxSendError as e:
         decision_send_guard.release_claim(decision_claim)
         _raise_tmux_send_http_error(e, sid=sid, route_label="interrupt-send")
+    except TmuxStartupError as e:
+        decision_send_guard.release_claim(decision_claim)
+        _raise_tmux_startup_http_error(e, sid=sid, route_label="interrupt-send")
     except Exception as e:  # noqa: BLE001
         decision_send_guard.release_claim(decision_claim)
+        if type(e).__name__ == "AuthWallError":
+            _raise_structured_409(
+                error_kind="startup_auth_or_trust_blocked",
+                raw_detail="startup_auth_or_trust_blocked",
+                block_reason=None,
+                cause=e,
+            )
         logger.warning("workbench interrupt-send failed (sid=%s): %s", sid, e, exc_info=True)
         raise HTTPException(
             status_code=500,
@@ -5694,7 +5868,11 @@ def _ensure_watching(session_id: str) -> None:
 
 
 def _keep_watching_only(session_ids: set[str]) -> None:
-    """只留这几场的监听，其余撤掉，并顺带巡检存在待发队列的后台会话。撤不掉不打断取清单。"""
+    """只留这几场的监听，其余撤掉，并确保活跃待发队列会话保持监听。
+
+    注：不再在此重复派生一次性 ``workbench-queue-patrol`` 线程——常驻的
+    :class:`WorkbenchQueuePatrolService` 已在服务端每 2 秒统一巡检活跃队列。
+    """
     try:
         from frago.server.services.workbench_stream_bridge import (
             WorkbenchStreamBridge,
@@ -5709,7 +5887,6 @@ def _keep_watching_only(session_ids: set[str]) -> None:
             ]
         for sid in queued_alive:
             bridge.ensure_watching(sid)
-        workbench_queue.patrol_active_queues_async()
     except Exception:
         import logging
 

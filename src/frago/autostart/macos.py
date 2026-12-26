@@ -41,6 +41,8 @@ class MacOSAutostartManager(AutostartManager):
                 return str(path)
         return "frago"  # Hope it's in PATH at login
 
+    DEFAULT_NOFILE_SOFT_LIMIT = 16384
+
     def _generate_plist(self) -> dict:
         """Generate the LaunchAgent plist configuration."""
         frago_path = self._get_frago_path()
@@ -53,6 +55,9 @@ class MacOSAutostartManager(AutostartManager):
             "KeepAlive": False,  # Only start at boot, don't restart on crash
             "StandardOutPath": str(log_path),
             "StandardErrorPath": str(log_path),
+            "SoftResourceLimits": {
+                "NumberOfFiles": self.DEFAULT_NOFILE_SOFT_LIMIT,
+            },
             "EnvironmentVariables": {
                 "PATH": self._collect_environment_path(),
             },
@@ -83,7 +88,7 @@ class MacOSAutostartManager(AutostartManager):
 
             if result.returncode != 0 and "already loaded" not in result.stderr.lower():
                 # Non-fatal: file is created, will work on next login
-                return True, f"Autostart enabled (will start on next login)"
+                return True, "Autostart enabled (will start on next login)"
 
             return True, f"Autostart enabled ({self.platform_name})"
 

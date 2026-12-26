@@ -19,6 +19,8 @@ import { useSessionLedgerStore, type LedgerQueuedItem } from '@/stores/sessionLe
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 let intentSeq = 0;
+/** 用户在乐观排队项尚在途时点击「撤销/编辑」的本地取消集合，避免回包后再留幽灵项。 */
+const cancelledOptimisticQueueIds = new Set<string>();
 
 function nextClientIntentId(prefix: string): string {
   intentSeq += 1;
@@ -47,6 +49,15 @@ export function classifyHttpErrorCode(
     }
     if (errorKind === 'submit_unconfirmed') {
       return 'submit_unconfirmed';
+    }
+    if (errorKind === 'session_record_missing') {
+      return 'session_record_missing';
+    }
+    if (errorKind === 'startup_auth_or_trust_blocked') {
+      return 'startup_auth_or_trust_blocked';
+    }
+    if (errorKind === 'startup_process_exited') {
+      return 'startup_process_exited';
     }
     return 'session_conflict';
   }
@@ -651,6 +662,50 @@ export async function enqueueSessionMessageCommand(params: {
       server_boot_id?: string;
     };
     const latest = useSessionLedgerStore.getState();
+    const existingAfterResp = latest.sessionsById[sessionId]?.optimistic.find(
+      (it) => it.clientIntentId === clientIntentId
+    );
+    const wasCancelledLocally =
+      cancelledOptimisticQueueIds.has(clientIntentId) ||
+      (existingAfterResp ? getIntentLifecycleState(existingAfterResp) === 'superseded_or_aborted' : false);
+    if (wasCancelledLocally) {
+      cancelledOptimisticQueueIds.delete(clientIntentId);
+      if (data.item?.id) {
+        void fetch(
+          `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(data.item.id)}`,
+          { method: 'DELETE' }
+        )
+          .then(async (delRes) => {
+            if (!delRes.ok) return;
+            const delData = (await delRes.json()) as {
+              items?: LedgerQueuedItem[];
+              queue_rev?: number;
+              abort_epoch?: number;
+              queue_suspended?: boolean;
+              block_reason?: string | null;
+              effective_blocked_by_card?: boolean;
+              head_is_card_answer?: boolean;
+              server_boot_id?: string;
+            };
+            useSessionLedgerStore.getState().applyQueueSnapshot(sessionId, {
+              items: delData.items ?? [],
+              queueRev: typeof delData.queue_rev === 'number' ? delData.queue_rev : undefined,
+              abortEpoch: typeof delData.abort_epoch === 'number' ? delData.abort_epoch : undefined,
+              queueSuspended: delData.queue_suspended,
+              blockReason: delData.block_reason,
+              effectiveBlockedByCard: delData.effective_blocked_by_card,
+              headIsCardAnswer: delData.head_is_card_answer,
+              serverBootId: delData.server_boot_id ?? null,
+              allowUnversioned: typeof delData.queue_rev !== 'number',
+            });
+            getSessionSyncEngine().broadcastEvent({ type: 'queue_updated', sessionId });
+          })
+          .catch(() => {
+            /* ignore catch-up delete network failure */
+          });
+      }
+      return null;
+    }
     latest.transitionOptimisticIntent(sessionId, clientIntentId, 'settled', {
       acceptedQueueItemId: data.item?.id,
     });
@@ -668,6 +723,13 @@ export async function enqueueSessionMessageCommand(params: {
     getSessionSyncEngine().broadcastEvent({ type: 'queue_updated', sessionId });
     return data.item ?? null;
   } catch (err) {
+    if (cancelledOptimisticQueueIds.has(clientIntentId) || isAbortError(err)) {
+      cancelledOptimisticQueueIds.delete(clientIntentId);
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent(sessionId, clientIntentId, 'superseded_or_aborted');
+      return null;
+    }
     const latest = useSessionLedgerStore.getState();
     const existing = latest.sessionsById[sessionId]?.optimistic.find(
       (it) => it.clientIntentId === clientIntentId
@@ -687,7 +749,23 @@ export async function removeSessionQueueItemCommand(
   sessionId: string,
   itemId: string
 ): Promise<boolean> {
-  if (!sessionId || !itemId || itemId.startsWith('optimistic-')) return false;
+  if (!sessionId || !itemId) return false;
+  if (itemId.startsWith('optimistic-')) {
+    cancelledOptimisticQueueIds.add(itemId);
+    useSessionLedgerStore
+      .getState()
+      .transitionOptimisticIntent(sessionId, itemId, 'superseded_or_aborted');
+    const inflight = inFlightRegistry.get(itemId);
+    if (inflight) {
+      try {
+        inflight.controller.abort();
+      } catch {
+        /* ignore abort errors */
+      }
+      inFlightRegistry.release(itemId);
+    }
+    return true;
+  }
   const now = Date.now();
   const clientIntentId = nextClientIntentId('optimistic-del');
   const store = useSessionLedgerStore.getState();

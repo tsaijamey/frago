@@ -56,20 +56,48 @@ def _make_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 
 class TestDeClaudeSingleSourceKillswitch:
+    def test_default_state_restores_all_five_active_kernels(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """波次 1 恢复 Claude Code 后，默认 DISABLED_AGENT_KERNELS 为空且五家全部处于活跃状态。"""
+        assert DISABLED_AGENT_KERNELS == frozenset()
+        assert is_kernel_disabled("claude") is False
+        assert is_kernel_disabled("claude-code") is False
+        assert "claude" in active_agent_kernels()
+        assert "claude" in list_agent_kernels()
+        assert AgentType.CLAUDE in ACTIVE_AGENT_TYPES
+        assert AgentType.CLAUDE not in DISABLED_AGENT_TYPES
+        assert "claude" in known_agent_cores()
+        assert "claude" in registered_drivers()
+        assert load_driver("claude").agent_type == "claude"
+        assert "claude" in profile_targets.HARNESS_TARGETS
+        assert "claude" in profile_targets.AGENT_TARGETS
+
+        client = _make_client(tmp_path, monkeypatch)
+        res_agents = client.get("/api/workbench/agent-clients")
+        assert res_agents.status_code == 200
+        body_agents = res_agents.json()
+        assert body_agents["disabled_harnesses"] == []
+        assert any(
+            (a.get("agent_type") or a.get("id") or a.get("agent")) == "claude"
+            for a in body_agents["agents"]
+        )
+
     def test_zero_claude_across_registries_targets_and_apis(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert "claude" in DISABLED_AGENT_KERNELS
+        import frago.ontology.runtime as ont_runtime
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
+        assert "claude" in ont_runtime.DISABLED_AGENT_KERNELS
         assert is_kernel_disabled("claude") is True
         assert is_kernel_disabled("claude-code") is True
         assert is_kernel_disabled("agy") is False
 
-        # 本体与枚举层
+        # 本体与枚举层（动态总闸全链路生效）
         assert "claude" not in active_agent_kernels()
         assert "claude" not in list_agent_kernels()
         assert "claude" in list_agent_kernels(include_disabled=True)
-        assert AgentType.CLAUDE not in ACTIVE_AGENT_TYPES
-        assert AgentType.CLAUDE in DISABLED_AGENT_TYPES
         assert "claude" not in known_agent_cores()
         assert "claude" in known_deserializable_agent_cores()
 
@@ -77,8 +105,8 @@ class TestDeClaudeSingleSourceKillswitch:
         assert "claude" not in registered_drivers()
         with pytest.raises(KeyError, match="disabled"):
             load_driver("claude")
-        assert "claude" not in profile_targets.HARNESS_TARGETS
-        assert "claude" not in profile_targets.AGENT_TARGETS
+        assert "claude" not in profile_targets.active_harness_targets()
+        assert "claude" not in profile_targets.active_agent_targets()
         assert "claude" not in profile_targets.DEFAULT_TARGETS
         with pytest.raises(ValueError):
             profile_targets.resolve_targets(["claude"])
@@ -119,6 +147,10 @@ class TestDeClaudeSingleSourceKillswitch:
     def test_probes_and_cli_discovery_short_circuit_without_subprocesses(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import frago.ontology.runtime as ont_runtime
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
+
         def _boom(*_args: Any, **_kwargs: Any) -> Any:
             raise AssertionError("subprocess must NOT be called for disabled claude kernel")
 
@@ -135,8 +167,17 @@ class TestDeClaudeSingleSourceKillswitch:
         # probe_all_harnesses explicitly requesting claude returns empty without invoking subprocess
         assert subscription_probe.probe_all_harnesses(harnesses=["claude"]) == []
 
-    def test_register_driver_refuses_disabled_kernel(self) -> None:
+    def test_register_driver_refuses_disabled_kernel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import frago.ontology.runtime as ont_runtime
+        from frago.agent_driver import driver as drv_mod
         from frago.agent_driver.driver import AgentDriver, PaneMatcher
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
+        # 严禁污染进程全局 _REGISTRY["claude"]
+        isolated_registry = {k: v for k, v in drv_mod._REGISTRY.items() if k != "claude"}
+        monkeypatch.setattr(drv_mod, "_REGISTRY", isolated_registry)
 
         dummy = PaneMatcher(name="x", pattern="x")
         drv = AgentDriver(
@@ -150,10 +191,16 @@ class TestDeClaudeSingleSourceKillswitch:
             extract=lambda *_a, **_k: "",
         )
         register_driver(drv)
+        assert "claude" not in drv_mod._REGISTRY
         assert "claude" not in registered_drivers()
 
 
 class TestLegacyConfigAndEmployeeGracefulFallback:
+    @pytest.fixture(autouse=True)
+    def _disable_claude_for_fallback_tests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import frago.ontology.runtime as ont_runtime
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
     def test_legacy_config_with_claude_loads_without_corruption_and_falls_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -402,8 +449,11 @@ class TestHistoricalClaudeSessionsReadOnlyIsolation:
     def test_resolve_target_blocks_resume_and_sync_service_skips_claude(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import frago.ontology.runtime as ont_runtime
         from frago.server.services import session_send
         from frago.session import record_reader
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
 
         monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -428,6 +478,9 @@ class TestRankingSnapshotNetFilterAndAgy3PPreservation:
     def test_legacy_snapshot_filters_claude_but_preserves_agy_3p_quota_group(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import frago.ontology.runtime as ont_runtime
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
         monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
@@ -525,13 +578,16 @@ class TestRankingSnapshotNetFilterAndAgy3PPreservation:
         assert "claude" not in api_item["compatible_harnesses"]
         assert api_item["primary_harness"] != "claude"
 
-        # build_routing_overview 完整保留 agy 的 "Claude and GPT models" 配额分组
+        # build_routing_overview 完整保留 agy 的 "Claude and GPT models" 配额分组，
+        # 且 agy 汇总口径严格只取 Gemini Models 周余量（77%，绝不与 Claude/GPT 60% 取最小值）
         overview = build_routing_overview(legacy_snap, main_harness="agy")
         agy_q = next(q for q in overview["harness_quotas"] if q["agent_type"] == "agy")
         group_names = [g["group_name"] for g in agy_q["quota_groups"]]
         assert "Claude and GPT models" in group_names
         assert "Gemini Models" in group_names
-        assert agy_q["effective_remaining_pct"] == 60
+        assert agy_q["weekly_remaining_pct"] == 77
+        assert agy_q["effective_remaining_pct"] == 77
+        assert agy_q["short_window_remaining_pct"] is None
         # 推荐槽位自动重算为活跃候选，绝不泄露已禁用 claude
         assert overview["recommendations"]["best_efficiency"] != "claude:official:claude-sonnet-4-6"
 

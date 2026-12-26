@@ -18,12 +18,13 @@ from collections.abc import Sequence
 from typing import Any
 
 from frago.server.services import workbench_queue
+from frago.server.services.timer_wheel import TimerHandle, get_default_timer_scheduler
 from frago.session import async_dispatch, record_reader
 
 logger = logging.getLogger(__name__)
 
 _DEBOUNCE_TIMERS_LOCK = threading.Lock()
-_DEBOUNCE_TIMERS: dict[str, threading.Timer] = {}
+_DEBOUNCE_TIMERS: dict[str, TimerHandle] = {}
 
 
 def _record_field(rec: Any, key: str) -> Any:
@@ -531,9 +532,11 @@ def schedule_debounced_callback_drain(
         return 0
     wait_ms = max(20, int(delay_ms) + 20)
 
+    handle_box: list[TimerHandle | None] = [None]
+
     def _fire() -> None:
         with _DEBOUNCE_TIMERS_LOCK:
-            if _DEBOUNCE_TIMERS.get(sid) is timer:
+            if _DEBOUNCE_TIMERS.get(sid) is handle_box[0]:
                 _DEBOUNCE_TIMERS.pop(sid, None)
         try:
             outcome = try_deliver_callback_inbox(sid, debounce_ms=debounce_ms)
@@ -547,14 +550,13 @@ def schedule_debounced_callback_drain(
         except Exception:  # noqa: BLE001
             logger.warning("防抖合并投递异常（session=%s）", sid, exc_info=True)
 
-    timer = threading.Timer(wait_ms / 1000.0, _fire)
-    timer.daemon = True
     with _DEBOUNCE_TIMERS_LOCK:
         old = _DEBOUNCE_TIMERS.pop(sid, None)
+        timer = get_default_timer_scheduler().schedule(wait_ms / 1000.0, _fire)
+        handle_box[0] = timer
         _DEBOUNCE_TIMERS[sid] = timer
     if old is not None:
         old.cancel()
-    timer.start()
     return wait_ms
 
 

@@ -147,8 +147,9 @@ GOVERNANCE_PROFILE_MINIMAL_GUARDRAIL: str = GovernanceProfile.MINIMAL_GUARDRAIL.
 GOVERNANCE_PROFILE_WORKBENCH_ORCHESTRATED: str = GovernanceProfile.WORKBENCH_ORCHESTRATED.value
 
 #: 代码层临时禁用的 AgentKernel 闭集（单一权威总闸）。
-#: 未来需要恢复支持时，仅需将此集合置空 frozenset() 并同步 frago.json 的 disabled_values 即可全链路无损复原。
-DISABLED_AGENT_KERNELS: frozenset[str] = frozenset({"claude"})
+#: 已按 PM-RELEASE-20261225-COLD-START-RESUME-2 清空恢复 Claude Code 全链路启用；
+#: 保留动态读取机制（is_kernel_disabled / active_agent_kernels）供单测注入验证与紧急回滚。
+DISABLED_AGENT_KERNELS: frozenset[str] = frozenset()
 
 #: 全量历史声明过的内核闭集（保留供历史记录反序列化与溯源）。
 SESSION_VALID_KERNELS: tuple[str, ...] = (

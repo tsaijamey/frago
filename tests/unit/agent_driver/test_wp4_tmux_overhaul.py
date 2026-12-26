@@ -286,10 +286,12 @@ def test_pane_lock_atomic_lockfile_fallback_without_fcntl_or_msvcrt(
 
 
 def test_tmux_cmd_builder_and_timeout_env(monkeypatch) -> None:
-    """build_tmux_argv 尊重 FRAGO_TMUX_SOCKET；_default_runner 带硬超时且可配置。"""
+    """build_tmux_argv 解析缓存绝对路径并尊重 FRAGO_TMUX_SOCKET；_default_runner 带硬超时且可配置。"""
     monkeypatch.setenv("FRAGO_TMUX_SOCKET", "my-iso-sock")
-    assert tmux_cmd.build_tmux_argv("list-sessions") == ["tmux", "-L", "my-iso-sock", "list-sessions"]
-    assert tmux_cmd.build_tmux_argv("-V") == ["tmux", "-V"]
+    exe = tmux_cmd.resolve_tmux_executable()
+    assert Path(exe).name == "tmux"
+    assert tmux_cmd.build_tmux_argv("list-sessions") == [exe, "-L", "my-iso-sock", "list-sessions"]
+    assert tmux_cmd.build_tmux_argv("-V") == [exe, "-V"]
 
     monkeypatch.setenv("FRAGO_TMUX_TIMEOUT_S", "4.5")
     captured: dict[str, object] = {}

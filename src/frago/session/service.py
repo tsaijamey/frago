@@ -1382,8 +1382,14 @@ class SessionOntologyService:
     def get_channel_conversation(self, conv_key: str) -> dict[str, Any] | None:
         return self._store.get_channel_conversation(conv_key)
 
+    def list_channel_conversations(self) -> list[dict[str, Any]]:
+        return self._store.list_channel_conversations()
+
     def get_channel_conversation_generations(self, conv_key: str) -> list[dict[str, Any]]:
         return self._store.get_channel_conversation_generations(conv_key)
+
+    def list_channel_generation_rows_by_session(self) -> dict[str, dict[str, Any]]:
+        return self._store.list_channel_generation_rows_by_session()
 
     def _ensure_channel_conv_row_unlocked(
         self,
@@ -1467,8 +1473,7 @@ class SessionOntologyService:
         """Idempotently ensure a G1 row exists for ``conv_key``."""
         clean_conv = str(conv_key or "").strip()
         now_ts = int(time.time())
-        conn = self._store._get_conn()
-        with self._store._write_tx(conn):
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
             return self._ensure_channel_conv_row_unlocked(
                 conn,
                 conv_key=clean_conv,
@@ -1497,8 +1502,7 @@ class SessionOntologyService:
         """Phase A: persist ``rollover_pending`` without spawning the next generation."""
         clean_conv = str(conv_key or "").strip()
         now_ts = int(time.time())
-        conn = self._store._get_conn()
-        with self._store._write_tx(conn):
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
             cur = self._ensure_channel_conv_row_unlocked(
                 conn,
                 conv_key=clean_conv,
@@ -1568,8 +1572,7 @@ class SessionOntologyService:
         clean_conv = str(conv_key or "").strip()
         now_ts = int(time.time())
         ts = now_ts if activity_ts is None else int(activity_ts)
-        conn = self._store._get_conn()
-        with self._store._write_tx(conn):
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
             cur = self._ensure_channel_conv_row_unlocked(
                 conn,
                 conv_key=clean_conv,
@@ -1635,8 +1638,7 @@ class SessionOntologyService:
             if artifact_dict is not None
             else None
         )
-        conn = self._store._get_conn()
-        with self._store._write_tx(conn):
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
             self._ensure_channel_conv_row_unlocked(
                 conn,
                 conv_key=clean_conv,
@@ -1801,6 +1803,7 @@ class SessionOntologyService:
             """,
             (to_session_id, from_session_id, note, now_ts, now_ts),
         )
+        SessionOntologyStore._bump_relations_version_unlocked(conn)
 
     @ontological_action(_ROLLOVER_CHANNEL_SESSION_CONTRACT)
     def rollover_channel_session(
@@ -1859,8 +1862,7 @@ class SessionOntologyService:
         rel_note = f"{'auto_rollover' if is_auto else 'manual'}:{clean_reason}"
         superseded_marker = clean_to if clean_to else f"slot:{clean_slot}"
 
-        conn = self._store._get_conn()
-        with self._store._write_tx(conn):
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
             cur = self._ensure_channel_conv_row_unlocked(
                 conn,
                 conv_key=clean_conv,
@@ -2051,8 +2053,7 @@ class SessionOntologyService:
         if not clean_conv or not clean_slot or not clean_sid:
             return False
         now_ts = int(time.time())
-        conn = self._store._get_conn()
-        with self._store._write_tx(conn):
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
             gen_row = conn.execute(
                 """
                 SELECT generation, session_id, rollover_reason
@@ -2131,8 +2132,7 @@ class SessionOntologyService:
         if not clean_conv or not clean_marker:
             return False
         now_ts = int(time.time())
-        conn = self._store._get_conn()
-        with self._store._write_tx(conn):
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
             row = conn.execute(
                 "SELECT conv_key FROM channel_conversations WHERE conv_key = ?",
                 (clean_conv,),
@@ -2185,7 +2185,6 @@ class SessionOntologyService:
                 "superseded": False,
             }
 
-        conn = self._store._get_conn()
         cur = orig_sid
         visited: set[str] = set()
         conv_key: str | None = (str(caller_conv_key or "").strip() or None)
@@ -2194,111 +2193,112 @@ class SessionOntologyService:
         pending_claim = False
         superseded = False
 
-        for _ in range(32):
-            if not cur or cur in visited:
-                break
-            visited.add(cur)
+        with self._store._borrow_conn() as conn:
+            for _ in range(32):
+                if not cur or cur in visited:
+                    break
+                visited.add(cur)
 
-            if cur.startswith("slot:"):
-                raw_slot = cur[5:].strip()
-                slot_key = raw_slot
-                superseded = True
-                slot_row = conn.execute(
+                if cur.startswith("slot:"):
+                    raw_slot = cur[5:].strip()
+                    slot_key = raw_slot
+                    superseded = True
+                    slot_row = conn.execute(
+                        """
+                        SELECT conv_key, generation, session_id, superseded_by
+                        FROM channel_conversation_generations
+                        WHERE slot_key = ?
+                        ORDER BY generation DESC LIMIT 1
+                        """,
+                        (raw_slot,),
+                    ).fetchone()
+                    if slot_row is not None:
+                        conv_key = str(slot_row["conv_key"] or conv_key or "").strip() or conv_key
+                        active_gen = int(slot_row["generation"])
+                        claimed_sid = str(slot_row["session_id"] or "").strip()
+                        nxt = str(slot_row["superseded_by"] or "").strip()
+                        if claimed_sid and claimed_sid not in visited:
+                            cur = claimed_sid
+                            continue
+                        if nxt and nxt not in visited:
+                            cur = nxt
+                            continue
+                    if conv_key:
+                        crow = conn.execute(
+                            "SELECT active_session_id, active_generation, slot_key FROM channel_conversations WHERE conv_key = ?",
+                            (conv_key,),
+                        ).fetchone()
+                        if crow is not None:
+                            active_gen = int(crow["active_generation"] or 1)
+                            slot_key = str(crow["slot_key"] or slot_key or "").strip() or slot_key
+                            active_sid = str(crow["active_session_id"] or "").strip()
+                            if active_sid and active_sid not in visited:
+                                cur = active_sid
+                                continue
+                    pending_claim = True
+                    break
+
+                gen_row = conn.execute(
                     """
-                    SELECT conv_key, generation, session_id, superseded_by
+                    SELECT conv_key, generation, slot_key, superseded_by
                     FROM channel_conversation_generations
-                    WHERE slot_key = ?
+                    WHERE session_id = ?
                     ORDER BY generation DESC LIMIT 1
                     """,
-                    (raw_slot,),
+                    (cur,),
                 ).fetchone()
-                if slot_row is not None:
-                    conv_key = str(slot_row["conv_key"] or conv_key or "").strip() or conv_key
-                    active_gen = int(slot_row["generation"])
-                    claimed_sid = str(slot_row["session_id"] or "").strip()
-                    nxt = str(slot_row["superseded_by"] or "").strip()
-                    if claimed_sid and claimed_sid not in visited:
-                        cur = claimed_sid
-                        continue
-                    if nxt and nxt not in visited:
-                        cur = nxt
-                        continue
+                if gen_row is not None:
+                    conv_key = str(gen_row["conv_key"] or conv_key or "").strip() or conv_key
+                    slot_key = str(gen_row["slot_key"] or slot_key or "").strip() or slot_key
+                    active_gen = int(gen_row["generation"])
+                    nxt = str(gen_row["superseded_by"] or "").strip()
+                    if nxt:
+                        superseded = True
+                        if nxt not in visited:
+                            cur = nxt
+                            continue
+                        break
+
+                s_row = conn.execute(
+                    "SELECT extra_json FROM sessions WHERE session_id = ?",
+                    (cur,),
+                ).fetchone()
+                if s_row is not None and s_row["extra_json"]:
+                    extra: Any = None
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError):
+                        extra = json.loads(s_row["extra_json"])
+                    if isinstance(extra, dict):
+                        if not conv_key and extra.get("conv_key"):
+                            conv_key = str(extra["conv_key"]).strip() or None
+                        nxt_extra = str(extra.get("superseded_by") or "").strip()
+                        if nxt_extra:
+                            superseded = True
+                            if nxt_extra not in visited:
+                                cur = nxt_extra
+                                continue
+                            break
+
+                # Final fallback: if caller_conv_key is known and points to a newer claimed generation, follow it.
                 if conv_key:
                     crow = conn.execute(
                         "SELECT active_session_id, active_generation, slot_key FROM channel_conversations WHERE conv_key = ?",
                         (conv_key,),
                     ).fetchone()
                     if crow is not None:
-                        active_gen = int(crow["active_generation"] or 1)
-                        slot_key = str(crow["slot_key"] or slot_key or "").strip() or slot_key
-                        active_sid = str(crow["active_session_id"] or "").strip()
-                        if active_sid and active_sid not in visited:
-                            cur = active_sid
-                            continue
-                pending_claim = True
+                        c_gen = int(crow["active_generation"] or 1)
+                        c_sid = str(crow["active_session_id"] or "").strip()
+                        c_slot = str(crow["slot_key"] or "").strip()
+                        if active_gen is not None and c_gen > active_gen:
+                            superseded = True
+                            active_gen = c_gen
+                            slot_key = c_slot or slot_key
+                            if c_sid and c_sid not in visited:
+                                cur = c_sid
+                                continue
+                            if not c_sid:
+                                pending_claim = True
+                                break
                 break
-
-            gen_row = conn.execute(
-                """
-                SELECT conv_key, generation, slot_key, superseded_by
-                FROM channel_conversation_generations
-                WHERE session_id = ?
-                ORDER BY generation DESC LIMIT 1
-                """,
-                (cur,),
-            ).fetchone()
-            if gen_row is not None:
-                conv_key = str(gen_row["conv_key"] or conv_key or "").strip() or conv_key
-                slot_key = str(gen_row["slot_key"] or slot_key or "").strip() or slot_key
-                active_gen = int(gen_row["generation"])
-                nxt = str(gen_row["superseded_by"] or "").strip()
-                if nxt:
-                    superseded = True
-                    if nxt not in visited:
-                        cur = nxt
-                        continue
-                    break
-
-            s_row = conn.execute(
-                "SELECT extra_json FROM sessions WHERE session_id = ?",
-                (cur,),
-            ).fetchone()
-            if s_row is not None and s_row["extra_json"]:
-                extra: Any = None
-                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError):
-                    extra = json.loads(s_row["extra_json"])
-                if isinstance(extra, dict):
-                    if not conv_key and extra.get("conv_key"):
-                        conv_key = str(extra["conv_key"]).strip() or None
-                    nxt_extra = str(extra.get("superseded_by") or "").strip()
-                    if nxt_extra:
-                        superseded = True
-                        if nxt_extra not in visited:
-                            cur = nxt_extra
-                            continue
-                        break
-
-            # Final fallback: if caller_conv_key is known and points to a newer claimed generation, follow it.
-            if conv_key:
-                crow = conn.execute(
-                    "SELECT active_session_id, active_generation, slot_key FROM channel_conversations WHERE conv_key = ?",
-                    (conv_key,),
-                ).fetchone()
-                if crow is not None:
-                    c_gen = int(crow["active_generation"] or 1)
-                    c_sid = str(crow["active_session_id"] or "").strip()
-                    c_slot = str(crow["slot_key"] or "").strip()
-                    if active_gen is not None and c_gen > active_gen:
-                        superseded = True
-                        active_gen = c_gen
-                        slot_key = c_slot or slot_key
-                        if c_sid and c_sid not in visited:
-                            cur = c_sid
-                            continue
-                        if not c_sid:
-                            pending_claim = True
-                            break
-            break
 
         effective_sid = orig_sid if pending_claim else (cur if not cur.startswith("slot:") else orig_sid)
         redirected_from = (
@@ -2390,8 +2390,7 @@ class SessionOntologyService:
             or ((rec.extra.get("conv_key") if rec is not None else "") or "")
         ).strip()
         if eff_conv:
-            conn = self._store._get_conn()
-            with self._store._write_tx(conn):
+            with self._store._borrow_conn() as conn, self._store._write_tx(conn):
                 if slot_key:
                     conn.execute(
                         """

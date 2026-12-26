@@ -191,6 +191,7 @@ _LEGACY_MESSAGE_TABLE = "message"
 _LEGACY_PART_TABLE = "part"
 _V2_SESSION_TABLE = "session_v2"
 _V2_MESSAGE_TABLE = "session_message"
+_V2_PART_TABLE = "session_part"
 
 # 会话分流结果。``None`` 表示两张表里都没有这场会话。
 KIND_V2 = "v2"
@@ -321,6 +322,47 @@ def _v2_user_text_part(mtype: str, data: dict[str, Any]) -> list[dict[str, Any]]
     return [part]
 
 
+def _v2_session_parts_by_message(
+    conn: sqlite3.Connection,
+    message_ids: list[str],
+    *,
+    names: frozenset[str] | None = None,
+) -> dict[str, list[tuple[int, int, int, dict[str, Any]]]]:
+    """读取 opencode 2.6+ 独立 ``session_part`` 表片段，按 ``message_id`` 分组并按 ``ordinal`` 升序排列。
+
+    每条返回 ``(ordinal, time_created, time_updated, parsed_data_dict)``。
+    若数据库无 ``session_part`` 表（2.0–2.5）或 ``message_ids`` 为空，直接返回空字典。
+    """
+    if not message_ids:
+        return {}
+    table_names = names if names is not None else (_table_names(conn) or frozenset())
+    if _V2_PART_TABLE not in table_names:
+        return {}
+    out: dict[str, list[tuple[int, int, int, dict[str, Any]]]] = {}
+    for start in range(0, len(message_ids), 500):
+        chunk = message_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        try:
+            rows = conn.execute(
+                f"SELECT message_id, ordinal, time_created, time_updated, data "  # noqa: S608
+                f"FROM {_V2_PART_TABLE} WHERE message_id IN ({placeholders}) "
+                "ORDER BY ordinal ASC, time_created ASC",
+                tuple(chunk),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            logger.debug("opencode session_part read failed: %s", exc)
+            return out
+        for mid, ordinal, created, updated, raw in rows:
+            part = _loads(raw)
+            if not part:
+                continue
+            ord_int = ordinal if isinstance(ordinal, int) else 0
+            created_int = created if isinstance(created, int) else 0
+            updated_int = updated if isinstance(updated, int) else created_int
+            out.setdefault(str(mid), []).append((ord_int, created_int, updated_int, part))
+    return out
+
+
 def _v2_part_items(
     conn: sqlite3.Connection,
     session_id: str,
@@ -328,61 +370,107 @@ def _v2_part_items(
     order: str = "seq",
     since_updated: int | None = None,
 ) -> tuple[list[dict[str, Any]], PartCursor | None]:
-    """把 v2 的嵌在消息里的片段摊成与 1.18 同形状的条目。
-
-    ``order``：``"seq"`` 按会话次序（实时流要的），``"created"`` 按消息创建时刻
-    （归档时间轴要的）。
-
-    合成的片段 id 是 ``<消息 id>:<序号>``，序号补零到四位——归档侧按 ``(time_created,
-    id)`` 排序，不补零会让第 10 段排到第 9 段前面。
-
-    第二个返回值是**消息行**层面的最末位置（游标锚在消息上，不锚在片段上）：即使
-    某条消息的片段数组是空的、一条条目都没产出，游标也照常推进，下一拍不会把同一批
-    再扫一遍。
-    """
+    """把 v2 的消息内嵌片段（2.0–2.5）或独立 ``session_part`` 片段（2.6+）摊成与 1.18 同形状的条目。"""
+    names = _table_names(conn) or frozenset()
+    has_v2_part = _V2_PART_TABLE in names
     sort = (
         "time_created ASC, seq ASC, id ASC"
         if order == "created"
         else "time_updated ASC, seq ASC, id ASC"
     )
-    sql = (
-        "SELECT id, type, time_created, time_updated, data FROM session_message "
-        "WHERE session_id = ? "
-    )
-    params: list[Any] = [session_id]
-    if since_updated is not None:
-        sql += "AND time_updated >= ? "
-        params.append(since_updated)
-    sql += f"ORDER BY {sort}"
+    if since_updated is not None and has_v2_part:
+        sql = (
+            "SELECT id, type, time_created, time_updated, data FROM session_message "
+            "WHERE session_id = ? AND ("
+            "time_updated >= ? OR id IN ("
+            f"SELECT DISTINCT message_id FROM {_V2_PART_TABLE} "  # noqa: S608
+            "WHERE session_id = ? AND time_updated >= ?"
+            ")) "
+            f"ORDER BY {sort}"
+        )
+        params: list[Any] = [session_id, since_updated, session_id, since_updated]
+    else:
+        sql = (
+            "SELECT id, type, time_created, time_updated, data FROM session_message "
+            "WHERE session_id = ? "
+        )
+        params = [session_id]
+        if since_updated is not None:
+            sql += "AND time_updated >= ? "
+            params.append(since_updated)
+        sql += f"ORDER BY {sort}"
+
+    msg_rows = conn.execute(sql, tuple(params)).fetchall()
+    parts_by_msg: dict[str, list[tuple[int, int, int, dict[str, Any]]]] = {}
+    if has_v2_part and msg_rows:
+        mids = [str(row[0]) for row in msg_rows]
+        parts_by_msg = _v2_session_parts_by_message(conn, mids, names=names)
 
     items: list[dict[str, Any]] = []
     trailing: PartCursor | None = None
-    for mid, mtype, created, updated, raw in conn.execute(sql, tuple(params)).fetchall():
+
+    def _advance_trailing(ts: int, pid: str) -> None:
+        nonlocal trailing
+        if trailing is None or ts > trailing.time_updated or (
+            ts == trailing.time_updated and pid > trailing.part_id
+        ):
+            trailing = PartCursor(time_updated=ts, part_id=pid)
+
+    for mid, mtype, created, updated, raw in msg_rows:
+        mid_str = str(mid)
         data = _loads(raw)
         created_int = created if isinstance(created, int) else 0
         updated_int = updated if isinstance(updated, int) else created_int
-        trailing = PartCursor(time_updated=updated_int, part_id=str(mid))
+        _advance_trailing(updated_int, mid_str)
         role = "user" if mtype == "user" else "assistant"
         content = _v2_content(data)
-        if not content:
-            # 2.0 的**用户消息不装片段**，正文直接挂在消息的 ``text`` 上（助手消息才用
-            # ``content`` 数组）。不把它补成一条 text 片段，用户说过的话在归档与搜索
-            # 里一个字都不剩——会话详情页会只剩助手那半边。
-            content = _v2_user_text_part(mtype, data)
-        for index, part in enumerate(content):
-            part_stamp = part.get("time")
-            if isinstance(part_stamp, dict) and isinstance(part_stamp.get("created"), int):
-                created_int_part = part_stamp["created"]
-            else:
-                created_int_part = created_int
+        if content:
+            for index, part in enumerate(content):
+                part_stamp = part.get("time")
+                if isinstance(part_stamp, dict) and isinstance(part_stamp.get("created"), int):
+                    created_int_part = part_stamp["created"]
+                else:
+                    created_int_part = created_int
+                items.append(
+                    {
+                        "part": _v2_normalize_part(part, str(mtype or "")),
+                        "role": role,
+                        "message_id": mid_str,
+                        "time_created": created_int_part,
+                        "time_updated": updated_int,
+                        "part_id": f"{mid_str}:{index:04d}",
+                    }
+                )
+            continue
+
+        # 2.6+ 助手片段拆出到独立 session_part 表，session_message.data.content 为空数组
+        ext_parts = parts_by_msg.get(mid_str)
+        if ext_parts:
+            for ord_int, part_created, part_updated, part in ext_parts:
+                pid_str = f"{mid_str}:{ord_int:04d}"
+                _advance_trailing(part_updated, pid_str)
+                items.append(
+                    {
+                        "part": _v2_normalize_part(part, str(mtype or "")),
+                        "role": role,
+                        "message_id": mid_str,
+                        "time_created": part_created or created_int,
+                        "time_updated": part_updated or updated_int,
+                        "part_id": pid_str,
+                    }
+                )
+            continue
+
+        # 2.0+ 的用户消息正文挂在 session_message.data.text 上
+        for index, part in enumerate(_v2_user_text_part(mtype, data)):
             items.append(
                 {
                     "part": _v2_normalize_part(part, str(mtype or "")),
                     "role": role,
-                    "message_id": str(mid),
-                    "time_created": created_int_part,
+                    "message_id": mid_str,
+                    "time_created": created_int,
                     "time_updated": updated_int,
-                    "part_id": f"{mid}:{index:04d}",
+                    "part_id": f"{mid_str}:{index:04d}",
                 }
             )
     return items, trailing
@@ -722,6 +810,7 @@ def session_fingerprint(opencode_session_id: str) -> tuple[str, int, int, str, i
             return None
         session_updated = sess_row[0] if isinstance(sess_row[0], int) else 0
         if kind == KIND_V2:
+            names = _table_names(conn) or frozenset()
             cur_row = conn.execute(
                 "SELECT time_updated, id FROM session_message WHERE session_id = ? "
                 "ORDER BY time_updated DESC, id DESC LIMIT 1",
@@ -731,6 +820,24 @@ def session_fingerprint(opencode_session_id: str) -> tuple[str, int, int, str, i
                 "SELECT COUNT(*) FROM session_message WHERE session_id = ?",
                 (opencode_session_id,),
             ).fetchone()
+            if _V2_PART_TABLE in names:
+                sp_cur = conn.execute(
+                    f"SELECT time_updated, message_id || ':' || ordinal FROM {_V2_PART_TABLE} "  # noqa: S608
+                    "WHERE session_id = ? ORDER BY time_updated DESC, message_id DESC, ordinal DESC LIMIT 1",
+                    (opencode_session_id,),
+                ).fetchone()
+                sp_cnt = conn.execute(
+                    f"SELECT COUNT(*) FROM {_V2_PART_TABLE} WHERE session_id = ?",  # noqa: S608
+                    (opencode_session_id,),
+                ).fetchone()
+                if sp_cur and (
+                    not cur_row
+                    or (isinstance(sp_cur[0], int) and sp_cur[0] > (cur_row[0] or 0))
+                ):
+                    cur_row = sp_cur
+                if sp_cnt and isinstance(sp_cnt[0], int):
+                    base_cnt = cnt_row[0] if cnt_row and isinstance(cnt_row[0], int) else 0
+                    cnt_row = (base_cnt + sp_cnt[0],)
         else:
             cur_row = conn.execute(
                 "SELECT time_updated, id FROM part WHERE session_id = ? "
@@ -752,16 +859,66 @@ def session_fingerprint(opencode_session_id: str) -> tuple[str, int, int, str, i
     return (kind, session_updated, cursor_updated, cursor_id, row_count)
 
 
+def user_message_count(opencode_session_id: str) -> int | None:
+    """只读统计该 opencode 会话中的非 synthetic 真人用户消息条数（两套表通吃）。
+
+    供冷启动确认窗与四条件唯一单键 ``Enter`` 状态机核验 ``user_delta``；
+    库不可读或会话不存在时返回 None，NEVER 抛异常。
+    """
+    conn = _connect()
+    if conn is None:
+        return None
+    try:
+        kind = _session_kind(conn, opencode_session_id)
+        if kind == KIND_V2:
+            rows = conn.execute(
+                "SELECT type, data FROM session_message WHERE session_id = ? AND type = 'user'",
+                (opencode_session_id,),
+            ).fetchall()
+            return sum(
+                1 for mtype, raw in rows if not _v2_is_synthetic(str(mtype or ""), _loads(raw))
+            )
+        if kind == KIND_LEGACY:
+            rows = conn.execute(
+                "SELECT data FROM message WHERE session_id = ?",
+                (opencode_session_id,),
+            ).fetchall()
+            return sum(1 for (raw,) in rows if _loads(raw).get("role") == "user")
+        return None
+    except sqlite3.Error as exc:
+        logger.debug("opencode user_message_count failed: %s", exc)
+        return None
+    finally:
+        conn.close()
+
+
 # ── 本轮完成判定 ────────────────────────────────────────────────────
-def _v2_turn_text(turn: list[tuple[str, dict[str, Any]]]) -> str:
-    """聚合这批 v2 助手消息里嵌的 text 片段，按消息次序拼接。
+def _v2_turn_text(
+    conn: sqlite3.Connection,
+    turn: list[tuple[str, dict[str, Any]]],
+    *,
+    names: frozenset[str] | None = None,
+) -> str:
+    """聚合这批 v2 助手消息的 text 片段，兼容 2.0–2.5 内嵌 ``data.content`` 与 2.6+ 独立 ``session_part`` 表。
 
     规则与 1.18 那条路一致：``reasoning``（思考）与工具片段一律丢弃；
     ``synthetic`` 是 opencode 自己注入的编辑器上下文，也不是答案。
     """
+    missing_inline_mids = [mid for mid, data in turn if not _v2_content(data)]
+    parts_by_msg = (
+        _v2_session_parts_by_message(conn, missing_inline_mids, names=names)
+        if missing_inline_mids
+        else {}
+    )
     chunks: list[str] = []
-    for _mid, data in turn:
-        for part in _v2_content(data):
+    for mid, data in turn:
+        inline_parts = _v2_content(data)
+        source_parts = (
+            inline_parts
+            if inline_parts
+            else [part for _ord, _tc, _tu, part in parts_by_msg.get(mid, ())]
+        )
+        for part in source_parts:
             if part.get("type") != _TEXT_PART_TYPE:
                 continue
             if part.get("synthetic"):
@@ -773,13 +930,14 @@ def _v2_turn_text(turn: list[tuple[str, dict[str, Any]]]) -> str:
 
 
 def _v2_latest_turn(conn: sqlite3.Connection, session_id: str) -> OpencodeTurn | None:
-    """2.0 会话的本轮判定。
+    """2.0+ 会话的本轮判定（兼容 2.6.3 独立 ``session_part`` 表）。
 
     轮次边界从 ``parentID`` 改由**次序**推出：最后一条真人打的 ``user`` 消息是锚点，
     它之后（下一个 ``user`` 之前）的 ``assistant`` 消息属于本轮。``synthetic`` 的
     user 消息是 opencode 自己注入的编辑器上下文，不当锚点——它一旦落在真人提问之后，
     拿它当锚点会让本轮一条助手消息都圈不到，本轮就永远判不出答完。
     """
+    names = _table_names(conn) or frozenset()
     rows = _v2_rows(conn, session_id)
     anchor: int | None = None
     for index, (_mid, mtype, data) in enumerate(rows):
@@ -816,7 +974,7 @@ def _v2_latest_turn(conn: sqlite3.Connection, session_id: str) -> OpencodeTurn |
         parent_id=parent_id,
         final_message_id=final_message_id,
         done=final_message_id is not None,
-        text="" if turn_error else _v2_turn_text(turn),
+        text="" if turn_error else _v2_turn_text(conn, turn, names=names),
         completed_at=completed_at,
         error=turn_error,
     )
@@ -963,11 +1121,22 @@ def latest_cursor(opencode_session_id: str) -> PartCursor | None:
     try:
         kind = _session_kind(conn, opencode_session_id)
         if kind == KIND_V2:
+            names = _table_names(conn) or frozenset()
             row = conn.execute(
                 "SELECT time_updated, id FROM session_message WHERE session_id = ? "
                 "ORDER BY time_updated DESC, id DESC LIMIT 1",
                 (opencode_session_id,),
             ).fetchone()
+            if _V2_PART_TABLE in names:
+                sp_row = conn.execute(
+                    f"SELECT time_updated, message_id || ':' || ordinal FROM {_V2_PART_TABLE} "  # noqa: S608
+                    "WHERE session_id = ? ORDER BY time_updated DESC, message_id DESC, ordinal DESC LIMIT 1",
+                    (opencode_session_id,),
+                ).fetchone()
+                if sp_row and (
+                    not row or (isinstance(sp_row[0], int) and sp_row[0] > (row[0] or 0))
+                ):
+                    row = sp_row
         else:
             row = conn.execute(
                 "SELECT time_updated, id FROM part WHERE session_id = ? "
@@ -1360,7 +1529,7 @@ def sessions_containing(terms: list[str]) -> set[str] | None:
     names = _table_names(conn) or frozenset()
     hits: set[str] = set()
     try:
-        for table in (_LEGACY_PART_TABLE, _V2_MESSAGE_TABLE):
+        for table in (_LEGACY_PART_TABLE, _V2_MESSAGE_TABLE, _V2_PART_TABLE):
             if table not in names:
                 continue
             rows = conn.execute(

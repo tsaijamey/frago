@@ -164,8 +164,9 @@ class TestActivationTargets:
         response = get_activation_targets()
 
         by_type = {t.agent_type: t for t in response.targets}
-        assert set(by_type) == {"opencode", "codex", "agy", "coreagent"}
-        assert "claude" not in by_type
+        assert set(by_type) == {"claude", "opencode", "codex", "agy", "coreagent"}
+        assert by_type["claude"].supported is True
+        assert by_type["claude"].protocol == "anthropic"
         # codex 接得了，但只吃 profile 的 Responses 通道——页面据此逐条 profile 判能不能勾。
         assert by_type["codex"].supported is True
         assert by_type["codex"].protocol == "responses"
@@ -524,7 +525,7 @@ class TestConnectionsAndBindings:
                 "opencode", BindHarnessRequest(role="main", profile_id="p_v")
             )
 
-            assert res1.status == "error"
+            assert res1.status == "ok"
             assert res2.status == "ok"
             assert res3.status == "ok"
             assert res_core_main.status == "ok"
@@ -539,7 +540,8 @@ class TestConnectionsAndBindings:
 
             conns = get_connections()
             by_h = {h.agent_type: h for h in conns.harnesses}
-            assert set(by_h) == {"coreagent", "codex", "opencode", "agy"}
+            assert set(by_h) == {"coreagent", "claude", "codex", "opencode", "agy"}
+            assert by_h["claude"].main_profile_id == "p_ds"
             assert by_h["coreagent"].main_profile_id == "p_ds"
             assert by_h["coreagent"].worker_profile_id == "p_or"
             assert by_h["opencode"].main_profile_id == "p_or"
@@ -570,7 +572,8 @@ class TestConnectionsAndBindings:
             status = check_vscode()
             assert status.vscode_installed is True
             assert status.configs["codex"]["exists"] is True
-            assert "claude" not in status.configs
+            assert "claude" in status.configs
+            assert status.configs["claude"]["exists"] is False
 
             opened = open_in_vscode(OpenInVSCodeRequest(agent_type="codex"))
             assert opened.status == "ok"

@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from frago.agent_driver.tmux_session import TmuxSendError
+from frago.agent_driver.tmux_session import COLD_START_SEND_ERROR_KINDS, TmuxSendError
 from frago.compat import strip_windows_drive_leading_slash
 from frago.session import agy_store, codex_store, opencode_store, record_reader
 from frago.session import claude_sessions as claude_svc
@@ -323,12 +323,20 @@ def send(
             core_kwargs["surface"] = "webui" if origin == "web" else origin
         return coreagent_runner.send(session_id, prompt, **core_kwargs)
     _mark_ontology_turn_started(session_id, target.family, origin=origin)
-    return get_runner().send(
+    from frago.server.services.ui_session_runner import _accepts_kw
+
+    runner = get_runner()
+    runner_kwargs: dict[str, object] = {
+        "agent_type": target.agent_type,
+        "cwd": target.cwd,
+        "timeout_s": timeout_s,
+    }
+    if not target.is_new and _accepts_kw(runner.send, "require_existing_session"):
+        runner_kwargs["require_existing_session"] = True
+    return runner.send(
         session_id,
         prompt,
-        agent_type=target.agent_type,
-        cwd=target.cwd,
-        timeout_s=timeout_s,
+        **runner_kwargs,
     )
 
 
@@ -462,6 +470,10 @@ def send_when_idle(
                 }
                 if _accepts_kw(runner.submit_when_idle, "confirm_s"):
                     submit_kwargs["confirm_s"] = confirm_s
+                if not target.is_new and _accepts_kw(
+                    runner.submit_when_idle, "require_existing_session"
+                ):
+                    submit_kwargs["require_existing_session"] = True
                 outcome = runner.submit_when_idle(
                     session_id,
                     prompt,
@@ -476,6 +488,8 @@ def send_when_idle(
                     err_kind,
                     exc,
                 )
+                if err_kind in COLD_START_SEND_ERROR_KINDS:
+                    raise
                 if propagate_hard_error and err_kind in ("view_drifted", "submit_unconfirmed"):
                     raise
                 return "not_now"
@@ -491,6 +505,35 @@ def send_when_idle(
 
 
 _USER_ERROR_CANONICAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"session_record_missing|SessionGone|原会话记录已不存在"
+            r"|找不到会话.*(?:记录|转录)|库里没有会话"
+            r"|No\s+conversation\s+found\s+with\s+session\s+ID"
+            r"|No\s+saved\s+session\s+found\s+with\s+ID",
+            re.IGNORECASE,
+        ),
+        "原会话记录已不存在或无法读取，已保留输入内容，请新建任务继续",
+    ),
+    (
+        re.compile(
+            r"startup_auth_or_trust_blocked|AuthWallError"
+            r"|需要先完成登录授权或确认目录信任|完成登录或鉴权确认|目录信任"
+            r"|Choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
+            r"|Quick\s+safety\s+check|Do\s+you\s+trust\s+the\s+contents"
+            r"|Do\s+you\s+want\s+to\s+use\s+this\s+API\s+key|Bypass\s+Permissions\s+mode"
+            r"|invalid\s+api\s+key|not\s+logged\s+in|authentication\s+failed",
+            re.IGNORECASE,
+        ),
+        "代理需要先完成登录授权或确认目录信任，已保留输入内容，完成授权后再试",
+    ),
+    (
+        re.compile(
+            r"startup_process_exited|代理进程启动后立即退出|启动期早退",
+            re.IGNORECASE,
+        ),
+        "代理进程启动后立即退出，已保留输入内容；请重试或查看服务日志后再试",
+    ),
     (
         re.compile(r"Guard\s*2\s+violation|borrowed\s+terminal\s+MUST\s+NOT", re.IGNORECASE),
         "当前终端由外部窗口托管，不支持自动强行重启；请等待当前轮结束或在原终端手动停下后再发送。",
@@ -537,6 +580,16 @@ _USER_ERROR_CANONICAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _USER_ERROR_WORD_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"[（(]\s*session\s*=\s*[^)）]+[)）]", re.IGNORECASE), ""),
+    (re.compile(r"\bsession\s*=\s*[A-Za-z0-9_.:-]+\b", re.IGNORECASE), ""),
+    (
+        re.compile(
+            r"\b(?:session_record_missing|startup_auth_or_trust_blocked|startup_process_exited"
+            r"|submit_unconfirmed|view_drifted|TmuxSendError|TmuxStartupError|AuthWallError)\b",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
     (re.compile(r"\bGuard\s*2\b", re.IGNORECASE), "安全保护规则"),
     (re.compile(r"\btmux\s+kill-session\b", re.IGNORECASE), "强制关闭外部终端"),
     (re.compile(r"\btmux\b", re.IGNORECASE), "终端窗口"),

@@ -159,13 +159,14 @@ class TestAgentCoreEndpoint:
         monkeypatch.setattr(agent_core, "core_installed", lambda _t: False)
         avail_from_init = settings_routes._agent_core_availability()
         assert set(avail_from_init.keys()) == {
+            "claude",
             "opencode",
             "codex",
             "coreagent",
             "agy",
         }
         assert all(v is False for v in avail_from_init.values())
-        assert "claude" not in avail_from_init
+        assert "claude" in avail_from_init
         assert "cursor" not in avail_from_init
         assert "cline" not in avail_from_init
 
@@ -174,6 +175,7 @@ class TestAgentCoreEndpoint:
         monkeypatch.setattr(settings_routes, "core_installed", lambda _t: False)
         avail_from_settings = settings_routes._agent_core_availability()
         assert set(avail_from_settings.keys()) == {
+            "claude",
             "opencode",
             "codex",
             "coreagent",
@@ -200,6 +202,7 @@ class TestAgentCoreEndpoint:
         body = resp.json()
         assert body["agent_core"] == target_core
         assert set(body["available"].keys()) == {
+            "claude",
             "opencode",
             "codex",
             "coreagent",

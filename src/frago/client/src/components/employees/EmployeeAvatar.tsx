@@ -63,6 +63,83 @@ function resolveUploadUrl(rawUrl: string): string {
   return `${API_BASE_URL}${rawUrl}`;
 }
 
+export interface DefaultSessionAvatarProps {
+  size?: AvatarSize;
+  statusBadge?: AvatarStatusBadge | null;
+  statusLabel?: string;
+  /** 可选：与左栏状态信号点对齐的无障碍属性（替代重复圆点）。 */
+  statusSignal?: 'pending' | 'running' | 'done';
+  statusTestId?: string;
+  title?: string;
+  className?: string;
+  testId?: string;
+}
+
+/**
+ * DefaultSessionAvatar — 无数字员工会话的 24px 中性默认圆章（事项 A · PM-SPEC-20261225-SESSION-AVATAR-CHANNEL-FOLD）。
+ *
+ * - 采用 12×12 单线极简对话符号（不用人物脸谱，不用五色内核图标），复用双主题 `--av-bg` / `--av-ring`；
+ * - 复用同源 8.5px `.emp-av-st` 状态角标与动态镂空环；
+ * - 渲染为静态 `<span>`：点击事件直接冒泡选中该会话行，绝不触发单员工筛选。
+ */
+export function DefaultSessionAvatar({
+  size = 24,
+  statusBadge = null,
+  statusLabel,
+  statusSignal,
+  statusTestId,
+  title,
+  className = '',
+  testId,
+}: DefaultSessionAvatarProps) {
+  const rootCls = `emp-av emp-av-${size} is-default-sess ${className}`.trim();
+  const rootSizeStyle = {
+    width: size,
+    height: size,
+    minWidth: size,
+    minHeight: size,
+    maxWidth: size,
+    maxHeight: size,
+  };
+
+  return (
+    <span
+      className={rootCls}
+      style={rootSizeStyle}
+      title={title}
+      data-testid={testId}
+      data-default-session-avatar="true"
+      aria-hidden={statusSignal ? undefined : 'true'}
+    >
+      <svg
+        className="sess-av-glyph"
+        viewBox="0 0 12 12"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M3.2 2h5.6A1.5 1.5 0 0 1 10.3 3.5v3.3a1.5 1.5 0 0 1-1.5 1.5H5.2L2.8 10.1V8.3H3.2A1.5 1.5 0 0 1 1.7 6.8V3.5A1.5 1.5 0 0 1 3.2 2Z" />
+        <path d="M4.2 5.15h3.6" strokeWidth="1.25" />
+      </svg>
+      {statusBadge ? (
+        <span
+          className={`emp-av-st st-${statusBadge}`}
+          data-testid={statusTestId ?? (testId ? `${testId}-status` : undefined)}
+          data-status-badge={statusBadge}
+          data-signal={statusSignal}
+          role={statusSignal ? 'img' : undefined}
+          aria-label={statusSignal ? statusLabel : undefined}
+          title={statusLabel}
+          aria-hidden={statusSignal ? undefined : 'true'}
+        />
+      ) : null}
+    </span>
+  );
+}
+
 export default function EmployeeAvatar({
   employeeId,
   avatar = null,

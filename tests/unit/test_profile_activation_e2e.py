@@ -107,14 +107,10 @@ def test_activating_on_both_writes_both_configs(home, saved) -> None:
 
 
 def test_activating_on_claude_alone_leaves_opencode_untouched(home, saved) -> None:
-    """只激活到单个活跃目标（codex）时不触碰未勾选的 opencode；已禁用的 claude 直接拒绝。"""
-    with pytest.raises(ValueError, match="临时禁用"):
-        activate_profile(saved, ["claude"])
-    assert not home.claude_settings.exists()
+    """只激活到 claude 时仅写 ~/.claude/settings.json，不触碰未勾选的 opencode。"""
+    activate_profile(saved, ["claude"])
 
-    activate_profile(saved, ["codex"])
-
-    assert home.codex_config.exists()
+    assert home.claude_settings.exists()
     assert not home.opencode_config.exists()
 
 

@@ -36,6 +36,11 @@ const mockLaunchState = {
   launches: [] as SessionLaunch[],
   begin: vi.fn(),
   dismiss: vi.fn(),
+  enqueueFollowUp: vi.fn(),
+  removeFollowUp: vi.fn(),
+  moveFollowUp: vi.fn(),
+  replaceFollowUps: vi.fn(),
+  retry: vi.fn().mockResolvedValue(null),
 };
 const mockEmployeesState = {
   employees: [] as EmployeePost[],
@@ -620,7 +625,7 @@ describe('PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1 · 核心交付验证', 
     expect(screen.getByTestId('v2-l3-retry-btn')).toBeTruthy();
   });
 
-  it('L3 预热空窗五处同频：顶栏准备中 + 首句兜底标题（零已完成、零裸 UUID）+ 流内预热卡 + 输入区同步', () => {
+  it('L3 启动空窗与常规运转态一致：顶栏克制显示运转中 + 首句兜底标题（零已完成、零裸 UUID、零预热步骤卡）+ 统一 RecordStream 承接', () => {
     const rawUuid = 'ddd893d6-4c73-4ded-94bb-55ea53fb274e';
     const warmingLaunch = mkLaunch({
       handle: 'webui-warm',
@@ -643,13 +648,20 @@ describe('PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1 · 核心交付验证', 
       />
     );
 
-    expect(screen.getByTestId('v2-l3-warming-badge')).toBeTruthy();
+    // 顶栏显示克制的「运转中」，不暴露「准备中」工程词与跳秒计时器
+    expect(screen.getByTestId('v2-l3-running-badge')).toBeTruthy();
+    expect(screen.queryByTestId('v2-l3-warming-badge')).toBeNull();
     expect(screen.queryByTestId('v2-l3-completed-badge')).toBeNull();
     const titleEl = screen.getByTestId('v2-l3-session-title');
     expect(titleEl.textContent).toContain('核查官网首页配方的最新安装命令');
     expect(titleEl.textContent).not.toContain(rawUuid);
 
-    expect(screen.getByTestId('v2-l3-warm-card')).toBeTruthy();
+    // 统一走 RecordStream 承接，物理移除旧预热步骤卡
+    expect(screen.queryByTestId('v2-l3-warm-card')).toBeNull();
+    expect(screen.getByTestId('mock-record-stream')).toBeTruthy();
+    expect(mockRecordStreamProps).toHaveBeenCalledWith(
+      expect.objectContaining({ pendingLaunch: warmingLaunch })
+    );
     const composer = screen.getByTestId('mock-composer');
     expect(composer.getAttribute('data-launch-pending')).toBe('true');
     expect(composer.getAttribute('data-running')).toBe('true');

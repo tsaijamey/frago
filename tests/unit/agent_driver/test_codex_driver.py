@@ -12,6 +12,7 @@
 """
 
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -465,7 +466,7 @@ def test_submit_raises_and_skips_completion_polling_when_baseline_never_grows(mo
 
     def fake_tmux(argv: list[str]) -> str:
         sent.append(argv)
-        if argv[:2] == ["tmux", "capture-pane"]:
+        if Path(argv[0]).name == "tmux" and argv[1:2] == ["capture-pane"]:
             return BANNER_PANE + "\n› 干活\n"
         return ""
 

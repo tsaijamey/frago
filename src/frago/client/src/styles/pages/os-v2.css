@@ -1637,7 +1637,7 @@ html[data-ui-version='v2'][data-theme='light'][data-v2-bg='minimal'],
 }
 
 .osv2-shell .v2-l3-resume-toast {
-  margin-bottom: 6px;
+  margin: 0 20px 6px;
   padding: 6px 11px;
   border-radius: 9px;
   background: var(--v2-brand-green-soft);
@@ -1654,72 +1654,32 @@ html[data-ui-version='v2'][data-theme='light'][data-v2-bg='minimal'],
   border-top-color: var(--v2-brand-green-border);
 }
 
-/* 5. L3 Warming Stream Card & Clock */
-.osv2-shell .v2-l3-warm-clock {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 600;
+/* 5. L3 Queue Bar & Launch Failed Bar (OS 2.0 dual-theme polish) */
+.osv2-shell .nt-queue-bar {
+  background: var(--v2-tile-bg-active);
+  border-color: var(--v2-tile-border);
+  box-shadow: 0 4px 16px -8px rgba(0, 0, 0, 0.24);
+}
+
+[data-theme='light'] .osv2-shell .nt-queue-bar {
+  box-shadow: 0 4px 16px -8px rgba(15, 23, 42, 0.1);
+}
+
+.osv2-shell .nt-queue-bar .nt-queue-head {
+  background: var(--v2-slot-bg);
+  border-bottom-color: var(--v2-border-subtle);
+}
+
+.osv2-shell .nt-queue-bar .nt-queue-item {
+  background: var(--v2-slot-bg);
+  border-color: var(--v2-slot-border);
+}
+
+.osv2-shell .nt-queue-bar .nt-queue-cnt,
+.osv2-shell .nt-queue-bar .nt-queue-idx {
+  background: var(--v2-brand-green-soft);
   color: var(--v2-brand-green);
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.osv2-shell .v2-warm-stream {
-  padding: 18px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  overflow-y: auto;
-  flex: 1 1 auto;
-}
-
-.osv2-shell .v2-warm-user-msg {
-  padding: 12px 15px;
-  border-radius: 13px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.osv2-shell .v2-warm-user-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.osv2-shell .v2-warm-user-text {
-  font-size: 14.5px;
-  line-height: 1.65;
-  color: var(--text-primary);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.osv2-shell .v2-warm-card {
-  position: relative;
-  overflow: hidden;
-  padding: 14px 16px;
-  border-radius: 14px;
-  background: rgba(14, 32, 27, 0.72);
-  border: 1px solid rgba(22, 196, 90, 0.38);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-[data-theme='light'] .osv2-shell .v2-warm-card {
-  background: rgba(238, 252, 243, 0.90);
-  border-color: rgba(11, 143, 56, 0.30);
-}
-
-.osv2-shell .v2-warm-desc {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-secondary);
+  border-color: var(--v2-brand-green-border);
 }
 
 /* 6. L3 Sibling Row Danger Linkage */
@@ -2837,7 +2797,7 @@ html[data-ui-version='v2'][data-theme='light'][data-v2-bg='minimal'],
 
 .v2-l3-composer-wrap {
   flex-shrink: 0;
-  padding: 6px 14px 12px;
+  padding: 6px 0 12px;
   border-top: 1px solid var(--border-subtle);
   background: var(--surface-dense);
 }
@@ -3559,4 +3519,56 @@ html[data-ui-version='v2'][data-theme='light'][data-v2-bg='minimal'],
   border-color: var(--v2-amber-border);
   background: var(--v2-amber-soft);
   color: var(--v2-amber);
+}
+
+/* ==========================================================================
+ * 2026-12-25 WebUI 2.0 划选浮动按钮四件套 + 暂存轨/文档伴读抽屉协同与实底约束
+ * ========================================================================== */
+
+/* 打开内联文档伴读抽屉时，桌面端右侧伴随栏自动让位，将 L3 释放为双栏阅读空间 */
+.v2-l3-layout.has-cite-drawer {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.v2-l3-layout.has-cite-drawer > .v2-l3-aside {
+  display: none;
+}
+
+/* 恢复 OS 2.0 内联文档伴读抽屉 100% 不透明阅读纸面（暗/浅双主题零透底） */
+[data-theme='dark'] .osv2-shell .cite-drawer,
+.osv2-shell .cite-drawer {
+  --bg-base: #111825;
+  --bg-primary: #0d131f;
+  --bg-secondary: #111825;
+  --bg-card: #151e2e;
+  --bg-elevated: #172235;
+  --code-bg: #090e17;
+  background: #111825;
+}
+
+[data-theme='light'] .osv2-shell .cite-drawer {
+  --bg-base: #ffffff;
+  --bg-primary: #f8fafc;
+  --bg-secondary: #ffffff;
+  --bg-card: #ffffff;
+  --bg-elevated: #ffffff;
+  --code-bg: #f1f5f9;
+  background: #ffffff;
+}
+
+/* 恢复 OS 2.0 流内 4A 暂存标签轨 100% 实底胶囊表面，避免在透明玻璃卡片内透出底层正文 */
+[data-theme='dark'] .osv2-shell .mm-labels-layer,
+.osv2-shell .mm-labels-layer {
+  --bg-card: var(--v2-pop-bg);
+  --bg-elevated: var(--v2-pop-bg);
+}
+
+[data-theme='light'] .osv2-shell .mm-labels-layer {
+  --bg-card: var(--v2-pop-bg);
+  --bg-elevated: var(--v2-pop-bg);
+}
+
+/* 4 秒删除撤销轻条在 OS 2.0 中避让底部悬浮 Dock */
+.stack-toast.is-osv2 {
+  bottom: calc(var(--v2-dock-height, 68px) + 28px);
 }

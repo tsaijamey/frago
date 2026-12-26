@@ -21,7 +21,6 @@ import {
   ChevronRight,
   Clock,
   Filter,
-  Loader2,
   Plus,
   Search,
   X,
@@ -45,11 +44,17 @@ import type { ForYouState } from '@/hooks/useForYou';
 import type { PendingLaunch } from '@/hooks/useAgentClients';
 import type { SessionLaunch } from '@/hooks/useSessionLaunch';
 import type { DecisionInboxHookState } from '@/hooks/useDecisionInbox';
-import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
+import EmployeeAvatar, { DefaultSessionAvatar } from '@/components/employees/EmployeeAvatar';
 import { resolveEmployeeColor } from '@/components/employees/employeeMeta';
 import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
-import { isSessionRunningProjection } from '@/ontology/runtime';
+import {
+  buildDesktopHandoffLayout,
+  groupChannelConversations,
+  isChannelSessionProjection,
+  isSessionRunningProjection,
+  type ChannelConversationGroup,
+} from '@/ontology/runtime';
 import {
   activityTs,
   expandSessionGroupIds,
@@ -79,13 +84,63 @@ function isPureWorker(session: WorkbenchSession): boolean {
 export type RailFilter = 'all' | 'decision' | 'foryou';
 
 const PAGE_SIZE = 50;
+const CHANNEL_SECTION_PREF_KEY = 'frago.workbench.channelSectionOpen';
 
-type RailRow = {
-  kind: 'session';
-  session: WorkbenchSession;
-  isBranch?: boolean;
-  inPinned?: boolean;
-};
+function readChannelSectionPref(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(CHANNEL_SECTION_PREF_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeChannelSectionPref(open: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CHANNEL_SECTION_PREF_KEY, open ? '1' : '0');
+    }
+  } catch {
+    // 浏览器隐私模式或禁用存储时静默降级纯内存态
+  }
+}
+
+type RailRow =
+  | {
+      kind: 'session';
+      session: WorkbenchSession;
+      isBranch?: boolean;
+      inPinned?: boolean;
+      isChannelMain?: boolean;
+      liftedChannel?: boolean;
+      channelPrevCount?: number;
+      channelGenOpen?: boolean;
+      channelConvKey?: string;
+    }
+  | {
+      kind: 'handoff-prev';
+      session: WorkbenchSession;
+      inPinned?: boolean;
+    }
+  | {
+      kind: 'channel-header';
+      open: boolean;
+      convCount: number;
+      segCount: number;
+      decisionCount: number;
+      runningCount: number;
+    }
+  | {
+      kind: 'channel-subhead';
+      convCount: number;
+    }
+  | {
+      kind: 'channel-prev';
+      session: WorkbenchSession;
+      convKey: string;
+      genNumber: number | null;
+      hasSelectedInDrawer: boolean;
+      isLastInDrawer: boolean;
+    };
 
 export type RailSection = 'pinned' | 'rest';
 export type RailSections = Record<RailSection, WorkbenchSession[]>;
@@ -202,6 +257,17 @@ export default function SessionRail({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [empFilter, setEmpFilter] = useState<string | null>(null);
   const [railFilter, setRailFilter] = useState<RailFilter>(filter === 'for-you' ? 'foryou' : 'all');
+  /** 事项 B：「消息通道」底部折叠区手动偏好（默认收起，持久化至本地视图偏好；因选中态临时展开时不覆写）。 */
+  const [manualChannelOpen, setManualChannelOpen] = useState<boolean>(() => readChannelSectionPref());
+  const [dismissedChannelAutoForId, setDismissedChannelAutoForId] = useState<string | null>(null);
+  /** 事项 B：各外部对话「前序换代」抽屉手动展开表（按 channel_conv_key 索引，默认收起）。 */
+  const [manualGenOpen, setManualGenOpen] = useState<Record<string, boolean>>({});
+  const [dismissedGenAutoForId, setDismissedGenAutoForId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDismissedChannelAutoForId(null);
+    setDismissedGenAutoForId(null);
+  }, [selectedId]);
   const prevPropFilter = useRef(filter);
   const pendingParentFilterRef = useRef<WorkbenchSessionsState['filter'] | null>(null);
   useEffect(() => {
@@ -375,6 +441,18 @@ export default function SessionRail({
           cur = parent.parent_session_id;
         }
       }
+      // 若选中项为外部渠道会话，连带补齐同 channel_conv_key 的同对话兄弟代，确保前序抽屉与最新代主行完整
+      if (isChannelSessionProjection(sel) && sel.channel_conv_key) {
+        for (const s of sessions) {
+          if (
+            isChannelSessionProjection(s) &&
+            s.channel_conv_key === sel.channel_conv_key &&
+            !byId.has(s.session_id)
+          ) {
+            byId.set(s.session_id, s);
+          }
+        }
+      }
     }
 
     const isHiddenNoise = (s: WorkbenchSession): boolean => {
@@ -403,20 +481,36 @@ export default function SessionRail({
     return result;
   }, [sessions, pinnedRows, baseSessions, pickedGroupIds, pickedDirectIds, selectedId, pins]);
 
-  /** 三态分流实时计数（全部 / 等待拍板 / 待你处理），与可展示清单一致。 */
+  /** 三态分流实时计数（全部计桌面主干 + 置顶渠道项；等待拍板 / 待你处理全量覆盖桌面与消息通道）。 */
   const railCounts = useMemo<Record<RailFilter, number>>(() => {
+    const pinSet = new Set(pins.pinned);
+    let trunkAll = 0;
     let decision = 0;
     let foryou = 0;
+    const channelItems: WorkbenchSession[] = [];
     for (const s of visiblePool) {
+      if (isChannelSessionProjection(s)) {
+        channelItems.push(s);
+        if (pinSet.has(s.session_id)) trunkAll += 1;
+        continue;
+      }
+      trunkAll += 1;
       if (isDecisionSession(s)) decision += 1;
       else if (isForYouItem(s)) foryou += 1;
     }
+    const channelConvs = groupChannelConversations(channelItems);
+    for (const conv of channelConvs) {
+      const matchedDecision = conv.all.some((x) => isDecisionSession(x));
+      const matchedForYou = !matchedDecision && conv.all.some((x) => isForYouItem(x));
+      if (matchedDecision) decision += 1;
+      else if (matchedForYou) foryou += 1;
+    }
     return {
-      all: visiblePool.length,
+      all: trunkAll,
       decision,
       foryou,
     };
-  }, [visiblePool, isDecisionSession, isForYouItem]);
+  }, [visiblePool, pins.pinned, isDecisionSession, isForYouItem]);
 
   const empMeta = useMemo(() => {
     if (!empFilter) return null;
@@ -465,28 +559,85 @@ export default function SessionRail({
     return result;
   }, [empFilter, pinnedRows, baseSessions, pickedGroupIds, sessions, selectedId, isDecisionSession]);
 
-  const filteredPool = useMemo(() => {
-    const source = employeeFilteredBase ?? visiblePool;
-    return source.filter((s) => {
+  const activeSourcePool = employeeFilteredBase ?? visiblePool;
+
+  /**
+   * 事项 B：拆分桌面/终端主干会话与外部消息通道对话组。
+   * - 置顶的渠道会话优先提至顶部置顶区，并从底部「消息通道」折叠区中扣减；
+   * - 非「全部」筛选态（等待拍板 / 待你处理）下，命中的渠道对话直展不锁在折叠头后；
+   * - 桌面/终端手动交接采用正向排布：最新接棒代顶格加粗在上，已交棒前代缩进挂在下方。
+   */
+  const {
+    pinnedTop,
+    restTop,
+    branchChildrenOf,
+    handoffPrevsOf,
+    pinnedChannelConvById,
+    unpinnedChannelConvs,
+    liftedFilteredConvs,
+    channelHeaderStats,
+  } = useMemo(() => {
+    const pinRank = new Map(pins.pinned.map((id, i) => [id, i]));
+    const matchesRail = (s: WorkbenchSession): boolean => {
       if (railFilter === 'decision') return isDecisionSession(s);
       if (railFilter === 'foryou') return isForYouItem(s);
       return true;
-    });
-  }, [employeeFilteredBase, visiblePool, railFilter, isDecisionSession, isForYouItem]);
+    };
 
-  /** 主视图：置顶按置顶序排最前，主干保持固定倒序，分支/交接轻缩进；按 Employee 筛选视图：按最近活跃时间统一平铺，不做嵌套缩进树。 */
-  const { pinnedTop, restTop, branchChildrenOf, handoffChildrenOf } = useMemo(() => {
-    const byId = new Map(filteredPool.map((s) => [s.session_id, s]));
-    const branches = new Map<string, WorkbenchSession[]>();
-    const handoffs = new Map<string, WorkbenchSession[]>();
+    const allChannelInPool = activeSourcePool.filter((s) => isChannelSessionProjection(s));
+    const allChannelConvs = groupChannelConversations(allChannelInPool);
+
+    const pinnedChannelConvMap = new Map<string, ChannelConversationGroup<WorkbenchSession>>();
+    const unpinnedConvs: ChannelConversationGroup<WorkbenchSession>[] = [];
+    const liftedConvs: ChannelConversationGroup<WorkbenchSession>[] = [];
     const pinnedList: WorkbenchSession[] = [];
-    const restList: WorkbenchSession[] = [];
-    const placedRest = new Set<string>();
 
-    const pinRank = new Map(pins.pinned.map((id, i) => [id, i]));
+    for (const conv of allChannelConvs) {
+      const latestPinned = pinRank.has(conv.latest.session_id);
+      if (railFilter !== 'all') {
+        const matched = conv.all.some((x) => matchesRail(x));
+        if (matched) {
+          liftedConvs.push(conv);
+        }
+        continue;
+      }
+
+      if (latestPinned) {
+        pinnedChannelConvMap.set(conv.latest.session_id, conv);
+        pinnedList.push(conv.latest);
+        // 若同对话里另有较早代被单独置顶，也一并保留在置顶区避免丢失
+        for (const p of conv.prevs) {
+          if (pinRank.has(p.session_id)) {
+            pinnedList.push(p);
+          }
+        }
+      } else {
+        const pinnedPrevs = conv.prevs.filter((p) => pinRank.has(p.session_id));
+        for (const p of pinnedPrevs) {
+          pinnedList.push(p);
+        }
+        const remainingPrevs = conv.prevs.filter((p) => !pinRank.has(p.session_id));
+        const remainingAll = [conv.latest, ...remainingPrevs];
+        unpinnedConvs.push({
+          ...conv,
+          prevs: remainingPrevs,
+          all: remainingAll,
+        });
+      }
+    }
+
+    const desktopPool = activeSourcePool.filter(
+      (s) => !isChannelSessionProjection(s) && matchesRail(s)
+    );
+    const desktopById = new Map(desktopPool.map((s) => [s.session_id, s]));
+    const branches = new Map<string, WorkbenchSession[]>();
+    const restList: WorkbenchSession[] = [];
+
+    const { supersededBelowOf, supersededIds } = buildDesktopHandoffLayout(desktopPool, pinRank);
 
     if (empFilter) {
-      for (const s of filteredPool) {
+      for (const s of desktopPool) {
+        if (supersededIds.has(s.session_id)) continue;
         if (pinRank.has(s.session_id)) {
           pinnedList.push(s);
         } else {
@@ -499,84 +650,57 @@ export default function SessionRail({
         if (actDiff !== 0) return actDiff;
         return b.created_at - a.created_at;
       });
-      return {
-        pinnedTop: pinnedList,
-        restTop: restList,
-        branchChildrenOf: branches,
-        handoffChildrenOf: handoffs,
-      };
-    }
-
-    const resolveHandoffRoot = (session: WorkbenchSession): WorkbenchSession => {
-      let cur = session;
-      const seen = new Set<string>([cur.session_id]);
-      while (
-        cur.relation?.kind === 'handoff' &&
-        cur.parent_session_id &&
-        byId.has(cur.parent_session_id) &&
-        !seen.has(cur.parent_session_id)
-      ) {
-        const parent = byId.get(cur.parent_session_id)!;
-        seen.add(parent.session_id);
-        cur = parent;
-      }
-      return cur;
-    };
-
-    const placeRestRoot = (root: WorkbenchSession) => {
-      if (placedRest.has(root.session_id) || pinRank.has(root.session_id)) return;
-      if (
-        (root.relation?.kind === 'branch' || root.relation?.kind === 'handoff') &&
-        root.parent_session_id &&
-        byId.has(root.parent_session_id)
-      ) {
-        return;
-      }
-      placedRest.add(root.session_id);
-      restList.push(root);
-    };
-
-    for (const s of filteredPool) {
-      const isDerived = s.relation?.kind === 'branch' || s.relation?.kind === 'handoff';
-      if (isDerived && s.parent_session_id && byId.has(s.parent_session_id) && !pinRank.has(s.session_id)) {
-        const targetMap = s.relation?.kind === 'handoff' ? handoffs : branches;
-        const bucket = targetMap.get(s.parent_session_id);
-        if (bucket) bucket.push(s);
-        else targetMap.set(s.parent_session_id, [s]);
-        if (s.relation?.kind === 'handoff') {
-          placeRestRoot(resolveHandoffRoot(s));
+    } else {
+      for (const s of desktopPool) {
+        if (supersededIds.has(s.session_id)) continue;
+        if (
+          s.relation?.kind === 'branch' &&
+          s.parent_session_id &&
+          desktopById.has(s.parent_session_id) &&
+          !pinRank.has(s.session_id)
+        ) {
+          const bucket = branches.get(s.parent_session_id);
+          if (bucket) bucket.push(s);
+          else branches.set(s.parent_session_id, [s]);
+          continue;
         }
-        continue;
+        if (pinRank.has(s.session_id)) {
+          pinnedList.push(s);
+        } else {
+          restList.push(s);
+        }
       }
-      if (pinRank.has(s.session_id)) {
-        pinnedList.push(s);
-      } else {
-        placeRestRoot(s);
-      }
+      pinnedList.sort((a, b) => pinRank.get(a.session_id)! - pinRank.get(b.session_id)!);
     }
 
-    pinnedList.sort((a, b) => pinRank.get(a.session_id)! - pinRank.get(b.session_id)!);
-
-    const handoffNumber = (s: WorkbenchSession): number => {
-      const m = /#(\d+)\s*$/.exec(s.title);
-      return m ? Number(m[1]) : 0;
-    };
-    for (const bucket of handoffs.values()) {
-      bucket.sort((a, b) => {
-        const numDiff = handoffNumber(b) - handoffNumber(a);
-        if (numDiff !== 0) return numDiff;
-        if (b.created_at !== a.created_at) return b.created_at - a.created_at;
-        return activityTs(b) - activityTs(a);
-      });
+    let chanDecision = 0;
+    let chanRunning = 0;
+    let chanSegs = 0;
+    for (const conv of unpinnedConvs) {
+      chanSegs += conv.all.length;
+      if (conv.all.some((x) => isDecisionSession(x))) {
+        chanDecision += 1;
+      } else if (conv.all.some((x) => lifeOf(x).key === 'running')) {
+        chanRunning += 1;
+      }
     }
 
     return {
       pinnedTop: pinnedList,
       restTop: restList,
       branchChildrenOf: branches,
-      handoffChildrenOf: handoffs,
+      handoffPrevsOf: supersededBelowOf,
+      pinnedChannelConvById: pinnedChannelConvMap,
+      unpinnedChannelConvs: unpinnedConvs,
+      liftedFilteredConvs: liftedConvs,
+      channelHeaderStats: {
+        convCount: unpinnedConvs.length,
+        segCount: chanSegs,
+        decisionCount: chanDecision,
+        runningCount: chanRunning,
+      },
     };
-  }, [filteredPool, pins.pinned, empFilter]);
+  }, [activeSourcePool, pins.pinned, empFilter, railFilter, isDecisionSession, isForYouItem, lifeOf]);
 
   const natural = useMemo<RailSections>(
     () => ({ pinned: pinnedTop, rest: restTop }),
@@ -614,38 +738,229 @@ export default function SessionRail({
   const loaded = pagedRest.length;
   const hasMore = loaded < loadable;
 
+  const hasSelectedInUnpinnedChannel = useMemo(
+    () =>
+      Boolean(
+        selectedId &&
+          unpinnedChannelConvs.some((conv) => conv.all.some((s) => s.session_id === selectedId))
+      ),
+    [selectedId, unpinnedChannelConvs]
+  );
+
+  const effectiveChannelOpen =
+    manualChannelOpen ||
+    (hasSelectedInUnpinnedChannel && dismissedChannelAutoForId !== selectedId);
+
+  const handleToggleChannelSection = useCallback(() => {
+    if (effectiveChannelOpen) {
+      setManualChannelOpen(false);
+      writeChannelSectionPref(false);
+      if (hasSelectedInUnpinnedChannel && selectedId) {
+        setDismissedChannelAutoForId(selectedId);
+      }
+    } else {
+      setManualChannelOpen(true);
+      writeChannelSectionPref(true);
+      setDismissedChannelAutoForId(null);
+    }
+  }, [effectiveChannelOpen, hasSelectedInUnpinnedChannel, selectedId]);
+
+  const handleToggleChannelGen = useCallback(
+    (convKey: string, hasSelectedPrev: boolean) => {
+      const isCurrentlyOpen = Boolean(
+        manualGenOpen[convKey] || (hasSelectedPrev && dismissedGenAutoForId !== selectedId)
+      );
+      if (isCurrentlyOpen) {
+        setManualGenOpen((prev) => ({ ...prev, [convKey]: false }));
+        if (hasSelectedPrev && selectedId) {
+          setDismissedGenAutoForId(selectedId);
+        }
+      } else {
+        setManualGenOpen((prev) => ({ ...prev, [convKey]: true }));
+        setDismissedGenAutoForId(null);
+      }
+    },
+    [manualGenOpen, dismissedGenAutoForId, selectedId]
+  );
+
   const rows = useMemo<RailRow[]>(() => {
     const out: RailRow[] = [];
     const seen = new Set<string>();
-    const appendTree = (
+
+    const appendChannelConv = (
+      conv: ChannelConversationGroup<WorkbenchSession>,
+      opts: { inPinned: boolean; liftedChannel: boolean }
+    ) => {
+      if (seen.has(conv.latest.session_id)) return;
+      seen.add(conv.latest.session_id);
+      const visiblePrevs = conv.prevs.filter((p) => !seen.has(p.session_id));
+      const hasSelPrev = Boolean(
+        selectedId && visiblePrevs.some((p) => p.session_id === selectedId)
+      );
+      const matchedPrevInFilter =
+        railFilter !== 'all' &&
+        visiblePrevs.some((p) =>
+          railFilter === 'decision' ? isDecisionSession(p) : isForYouItem(p)
+        );
+      const genOpen = Boolean(
+        manualGenOpen[conv.convKey] ||
+          matchedPrevInFilter ||
+          (hasSelPrev && dismissedGenAutoForId !== selectedId)
+      );
+
+      out.push({
+        kind: 'session',
+        session: conv.latest,
+        inPinned: opts.inPinned,
+        isChannelMain: true,
+        liftedChannel: opts.liftedChannel,
+        channelPrevCount: visiblePrevs.length,
+        channelGenOpen: genOpen,
+        channelConvKey: conv.convKey,
+      });
+
+      if (genOpen && visiblePrevs.length > 0) {
+        visiblePrevs.forEach((prevSession, idx) => {
+          seen.add(prevSession.session_id);
+          const fallbackGen =
+            conv.totalGenerations > visiblePrevs.length
+              ? conv.totalGenerations - 1 - idx
+              : visiblePrevs.length - idx;
+          out.push({
+            kind: 'channel-prev',
+            session: prevSession,
+            convKey: conv.convKey,
+            genNumber: prevSession.channel_generation ?? fallbackGen,
+            hasSelectedInDrawer: hasSelPrev,
+            isLastInDrawer: idx === visiblePrevs.length - 1,
+          });
+        });
+      }
+    };
+
+    const appendDesktopTree = (
       session: WorkbenchSession,
       inPinned: boolean,
       isBranch: boolean
     ) => {
       if (seen.has(session.session_id)) return;
-      seen.add(session.session_id);
-      for (const h of handoffChildrenOf.get(session.session_id) ?? []) {
-        appendTree(h, inPinned, true);
+      if (inPinned && isChannelSessionProjection(session)) {
+        const pinnedConv = pinnedChannelConvById.get(session.session_id);
+        if (pinnedConv) {
+          appendChannelConv(pinnedConv, { inPinned: true, liftedChannel: true });
+          return;
+        }
+        seen.add(session.session_id);
+        out.push({
+          kind: 'session',
+          session,
+          inPinned: true,
+          isChannelMain: true,
+          liftedChannel: true,
+        });
+        return;
       }
+
+      seen.add(session.session_id);
       out.push({ kind: 'session', session, isBranch, inPinned });
+
+      // 桌面手动交接：已交棒前代按由新到旧挂在最新接棒主卡正下方
+      for (const prevHandoff of handoffPrevsOf.get(session.session_id) ?? []) {
+        if (seen.has(prevHandoff.session_id)) continue;
+        seen.add(prevHandoff.session_id);
+        out.push({ kind: 'handoff-prev', session: prevHandoff, inPinned });
+        for (const b of branchChildrenOf.get(prevHandoff.session_id) ?? []) {
+          appendDesktopTree(b, inPinned, true);
+        }
+      }
+
       for (const b of branchChildrenOf.get(session.session_id) ?? []) {
-        appendTree(b, inPinned, true);
+        appendDesktopTree(b, inPinned, true);
       }
     };
 
     for (const s of pinnedPlaced) {
-      appendTree(s, true, false);
+      appendDesktopTree(s, true, false);
     }
     for (const s of pagedRest) {
-      appendTree(s, false, false);
+      appendDesktopTree(s, false, false);
     }
+
+    // 非「全部」筛选态（等待拍板 / 待你处理）：命中渠道对话直接展开，不锁在折叠头后
+    if (railFilter !== 'all') {
+      for (const conv of liftedFilteredConvs) {
+        appendChannelConv(conv, { inPinned: false, liftedChannel: true });
+      }
+      return out;
+    }
+
+    // 单员工筛选态：下方以轻量常展「消息通道」分隔头承接该员工的外部对话
+    if (empFilter) {
+      if (unpinnedChannelConvs.length > 0) {
+        out.push({ kind: 'channel-subhead', convCount: unpinnedChannelConvs.length });
+        for (const conv of unpinnedChannelConvs) {
+          appendChannelConv(conv, { inPinned: false, liftedChannel: false });
+        }
+      }
+      return out;
+    }
+
+    // 主视图默认「全部」态：底部独立「消息通道」折叠区（独立于 50 条分页）
+    if (unpinnedChannelConvs.length > 0) {
+      out.push({
+        kind: 'channel-header',
+        open: effectiveChannelOpen,
+        convCount: channelHeaderStats.convCount,
+        segCount: channelHeaderStats.segCount,
+        decisionCount: channelHeaderStats.decisionCount,
+        runningCount: channelHeaderStats.runningCount,
+      });
+      if (effectiveChannelOpen) {
+        for (const conv of unpinnedChannelConvs) {
+          appendChannelConv(conv, { inPinned: false, liftedChannel: false });
+        }
+      }
+    }
+
     return out;
-  }, [pinnedPlaced, pagedRest, branchChildrenOf, handoffChildrenOf]);
+  }, [
+    pinnedPlaced,
+    pagedRest,
+    branchChildrenOf,
+    handoffPrevsOf,
+    pinnedChannelConvById,
+    unpinnedChannelConvs,
+    liftedFilteredConvs,
+    channelHeaderStats,
+    effectiveChannelOpen,
+    manualGenOpen,
+    dismissedGenAutoForId,
+    selectedId,
+    railFilter,
+    empFilter,
+    isDecisionSession,
+    isForYouItem,
+  ]);
+
+  const sessionRowCount = useMemo(
+    () =>
+      rows.filter(
+        (r) => r.kind === 'session' || r.kind === 'handoff-prev' || r.kind === 'channel-prev'
+      ).length,
+    [rows]
+  );
 
   const virtuoso = useRef<VirtuosoHandle>(null);
   const [range, setRange] = useState<{ startIndex: number; endIndex: number } | null>(null);
   const selectedIndex = useMemo(
-    () => (selectedId ? rows.findIndex((r) => r.session.session_id === selectedId) : -1),
+    () =>
+      selectedId
+        ? rows.findIndex(
+            (r) =>
+              (r.kind === 'session' || r.kind === 'handoff-prev' || r.kind === 'channel-prev') &&
+              r.session.session_id === selectedId
+          )
+        : -1,
     [rows, selectedId]
   );
   const offscreen: 'above' | 'below' | null =
@@ -978,7 +1293,7 @@ export default function SessionRail({
           <span className="emp-filter-name trunc" title={empMeta.title}>
             {empMeta.title}
           </span>
-          <span className="emp-filter-cnt num">{rows.length}</span>
+          <span className="emp-filter-cnt num">{sessionRowCount}</span>
           <button
             type="button"
             className="emp-filter-clear"
@@ -1034,7 +1349,12 @@ export default function SessionRail({
                     className="emp-av-rail"
                   />
                 ) : (
-                  <span className="emp-av-spacer" aria-hidden="true" />
+                  <DefaultSessionAvatar
+                    size={24}
+                    statusBadge={launch.phase === 'failed' ? 'error' : 'running'}
+                    className="emp-av-rail"
+                    testId="launch-default-avatar"
+                  />
                 )}
                 <div className="si-body">
                   <div className="si-r1 flex min-w-0 items-center gap-1.5">
@@ -1061,11 +1381,6 @@ export default function SessionRail({
                         <span className="inline-flex min-w-0 items-center gap-1 font-medium text-accent-error">
                           <AlertTriangle size={11} className="shrink-0" />
                           <span className="truncate">{t('workbench.launch.failedTitle')}</span>
-                        </span>
-                      ) : launch.phase === 'claiming' ? (
-                        <span className="inline-flex min-w-0 items-center gap-1 text-text-muted">
-                          <Loader2 size={10} className="shrink-0 animate-spin" />
-                          <span className="truncate">{t('workbench.forYou.sending')}</span>
                         </span>
                       ) : (
                         <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-accent-primary">
@@ -1185,10 +1500,146 @@ export default function SessionRail({
             endReached={() => {
               if (hasMore) setShown((s) => s + PAGE_SIZE);
             }}
-            computeItemKey={(index, row) => (!row ? `row-${index}` : row.session.session_id)}
+            computeItemKey={(index, row) => {
+              if (!row) return `row-${index}`;
+              if (row.kind === 'channel-header') return 'rail-channel-header';
+              if (row.kind === 'channel-subhead') return 'rail-channel-subhead';
+              return row.session.session_id;
+            }}
             itemContent={(_index, row) => {
               if (!row) return null;
+              if (row.kind === 'channel-header') {
+                return (
+                  <div className="rail-ch-sec-head" data-testid="rail-channel-group">
+                    <button
+                      type="button"
+                      data-testid="rail-channel-toggle"
+                      aria-expanded={row.open}
+                      title={t('workbench.rail.channelSectionHint', {
+                        convs: row.convCount,
+                        segs: row.segCount,
+                      })}
+                      onClick={handleToggleChannelSection}
+                      className={`rail-ch-hd ${row.open ? 'is-open' : ''}`}
+                    >
+                      {row.open ? (
+                        <ChevronDown size={13} strokeWidth={1.8} className="shrink-0" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight size={13} strokeWidth={1.8} className="shrink-0" aria-hidden="true" />
+                      )}
+                      <span className="lbl">{t('workbench.rail.channelSectionTitle')}</span>
+                      {row.decisionCount > 0 ? (
+                        <span className="rch-alert is-wait" data-testid="rail-ch-alert">
+                          <i className="rch-dot" aria-hidden="true" />
+                          <span>
+                            {t('workbench.rail.channelAlertDecision', { n: row.decisionCount })}
+                          </span>
+                        </span>
+                      ) : row.runningCount > 0 ? (
+                        <span className="rch-alert is-run" data-testid="rail-ch-alert">
+                          <i className="rch-dot" aria-hidden="true" />
+                          <span>
+                            {t('workbench.rail.channelAlertRunning', { n: row.runningCount })}
+                          </span>
+                        </span>
+                      ) : null}
+                      <span className="cnt" data-testid="rail-channel-cnt">
+                        {row.convCount}
+                      </span>
+                    </button>
+                  </div>
+                );
+              }
+              if (row.kind === 'channel-subhead') {
+                return (
+                  <div className="rail-ch-subhd" data-testid="emp-filter-channel-group">
+                    <span>{t('workbench.rail.channelSectionTitle')}</span>
+                    <span className="cnt" data-testid="emp-filter-channel-cnt">
+                      {row.convCount}
+                    </span>
+                  </div>
+                );
+              }
+              if (row.kind === 'channel-prev') {
+                const session = row.session;
+                return (
+                  <div
+                    className={`ch-gen-drawer-row ${row.isLastInDrawer ? 'is-last' : ''}`}
+                    data-testid={`ch-gen-drawer-row-${session.session_id}`}
+                  >
+                    <div
+                      className={`ch-gen-drawer-slot ${row.hasSelectedInDrawer ? 'has-sel' : ''}`}
+                    >
+                      <SessionItem
+                        live={false}
+                        session={session}
+                        selected={session.session_id === selectedId}
+                        copied={copiedId === session.session_id}
+                        pinned={pins.isPinned(session.session_id)}
+                        inPinnedGroup={false}
+                        isChannelGenChild
+                        channelGenNumber={row.genNumber}
+                        employeeFilterActive={Boolean(empFilter)}
+                        forYou={forYou.infoOf(session.session_id)}
+                        sending={sendingId === session.session_id}
+                        agentOnIt={busyId === session.session_id && sendingId !== session.session_id}
+                        busyTurn={busyId === session.session_id}
+                        inTmux={inTmuxOf(session)}
+                        card={decisionCardOf?.(session.session_id) ?? null}
+                        onSelect={handleSelect}
+                        onCopy={handleCopy}
+                        onTogglePin={handleTogglePin}
+                        pickedToday={pickedGroupIds.has(session.session_id)}
+                        onRemoveToday={today ? handleRemoveToday : undefined}
+                        onStopped={handleStopped}
+                        onDeleted={handleDeleted}
+                      />
+                    </div>
+                  </div>
+                );
+              }
+              if (row.kind === 'handoff-prev') {
+                const session = row.session;
+                return (
+                  <div className="px-1 pb-0.5">
+                    <SessionItem
+                      live={false}
+                      session={session}
+                      selected={session.session_id === selectedId}
+                      copied={copiedId === session.session_id}
+                      pinned={pins.isPinned(session.session_id)}
+                      inPinnedGroup={false}
+                      isHandoffPrev
+                      employeeFilterActive={Boolean(empFilter)}
+                      forYou={forYou.infoOf(session.session_id)}
+                      sending={sendingId === session.session_id}
+                      agentOnIt={busyId === session.session_id && sendingId !== session.session_id}
+                      busyTurn={busyId === session.session_id}
+                      inTmux={inTmuxOf(session)}
+                      card={decisionCardOf?.(session.session_id) ?? null}
+                      onSelect={handleSelect}
+                      onCopy={handleCopy}
+                      onTogglePin={handleTogglePin}
+                      pickedToday={pickedGroupIds.has(session.session_id)}
+                      onRemoveToday={today ? handleRemoveToday : undefined}
+                      onStopped={handleStopped}
+                      onDeleted={handleDeleted}
+                    />
+                  </div>
+                );
+              }
               const session = row.session;
+              const convKey = row.channelConvKey;
+              const hasSelPrevForRow = Boolean(
+                convKey &&
+                  selectedId &&
+                  rows.some(
+                    (r) =>
+                      r.kind === 'channel-prev' &&
+                      r.convKey === convKey &&
+                      r.session.session_id === selectedId
+                  )
+              );
               return (
                 <div className="px-1 pb-0.5">
                   <SessionItem
@@ -1199,6 +1650,15 @@ export default function SessionRail({
                     pinned={pins.isPinned(session.session_id)}
                     inPinnedGroup={false}
                     isBranch={row.isBranch}
+                    isChannelMain={row.isChannelMain}
+                    liftedChannel={row.liftedChannel}
+                    channelPrevCount={row.channelPrevCount}
+                    channelGenOpen={row.channelGenOpen}
+                    onToggleChannelGen={
+                      convKey
+                        ? () => handleToggleChannelGen(convKey, hasSelPrevForRow)
+                        : undefined
+                    }
                     employeeFilterActive={Boolean(empFilter)}
                     runningCloneCount={
                       empFilter ? 0 : (runningCloneCountByParent.get(session.session_id) ?? 0)

@@ -17,8 +17,12 @@ import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import type { CallbackInboxSummary } from '@/types/api';
-import type { EmployeeWorkSource, SessionOrigin } from '@/ontology/runtime';
-export { SESSION_ORIGINS, type SessionOrigin } from '@/ontology/runtime';
+import type {
+  ChannelRolloverKind,
+  EmployeeWorkSource,
+  SessionOrigin,
+} from '@/ontology/runtime';
+export { SESSION_ORIGINS, type SessionOrigin, type ChannelRolloverKind } from '@/ontology/runtime';
 import type { EmployeeAvatarResolved } from '@/utils/employeeAvatar';
 import { pageCache } from './pageCache';
 import { useAutoRefresh } from './useAutoRefresh';
@@ -214,6 +218,14 @@ export interface WorkbenchSession {
   dispatch_rev?: number;
   /** 该会话当前真正在执行中的活跃派遣数（仅 pending / running，不含已完工待回传回执 delivering）。 */
   running_dispatch_count?: number;
+  /** 外部消息通道稳定归组对话标识（非渠道会话为 null，PM-SPEC-20261225-SESSION-AVATAR-CHANNEL-FOLD）。 */
+  channel_conv_key?: string | null;
+  /** 外部消息通道换代整数代次 1..N（非渠道会话为 null）。 */
+  channel_generation?: number | null;
+  /** 切入本代的渠道换代方式（auto | manual_handoff | manual_new，G1 或非渠道为 null）。 */
+  channel_rollover_kind?: ChannelRolloverKind | null;
+  /** 切入本代的换代原因受控枚举码（仅用于前端本地化悬停说明映射，严禁裸露在界面）。 */
+  channel_rollover_reason?: string | null;
 }
 
 /**

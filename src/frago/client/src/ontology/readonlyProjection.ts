@@ -1732,3 +1732,228 @@ export function isSessionRunningProjection(
   }
   return ontoState === 'running' || ontoState === 'queued';
 }
+
+/* ==========================================================================
+   ChannelSessionRolloverProjection（PM-SPEC-20261225-SESSION-AVATAR-CHANNEL-FOLD）
+   ========================================================================== */
+
+export const CHANNEL_ROLLOVER_KINDS = ['auto', 'manual_handoff', 'manual_new'] as const;
+export type ChannelRolloverKind = (typeof CHANNEL_ROLLOVER_KINDS)[number];
+
+const CHANNEL_ROLLOVER_KIND_SET: ReadonlySet<string> = new Set(CHANNEL_ROLLOVER_KINDS);
+const VALID_ROLLOVER_REASON_RE = /^[a-z0-9][a-z0-9_:-]{0,63}$/i;
+
+export function normalizeChannelRolloverKind(raw: unknown): ChannelRolloverKind | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return CHANNEL_ROLLOVER_KIND_SET.has(trimmed) ? (trimmed as ChannelRolloverKind) : null;
+}
+
+export function normalizeChannelRolloverReason(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || !VALID_ROLLOVER_REASON_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+export interface ChannelSessionProjectionLike {
+  session_id: string;
+  origin?: string | null;
+  work_source?: string | null;
+  title?: string | null;
+  created_at: number;
+  last_active_at: number;
+  last_reply_at: number | null;
+  parent_session_id: string | null;
+  relation?: { kind?: string | null; closed?: boolean } | null;
+  channel_conv_key?: string | null;
+  channel_generation?: number | null;
+  channel_rollover_kind?: string | null;
+  channel_rollover_reason?: string | null;
+}
+
+export function isChannelSessionProjection(
+  session: Pick<ChannelSessionProjectionLike, 'origin' | 'work_source'> | null | undefined
+): boolean {
+  if (!session) return false;
+  return session.origin === 'channel' || session.work_source === 'channel';
+}
+
+export interface ChannelConversationGroup<T extends ChannelSessionProjectionLike> {
+  convKey: string;
+  latest: T;
+  prevs: T[];
+  all: T[];
+  totalGenerations: number;
+}
+
+function sessionActivityOrderTs(s: ChannelSessionProjectionLike): number {
+  return s.last_reply_at ?? s.last_active_at ?? s.created_at ?? 0;
+}
+
+function parseHandoffTitleNumber(title: string | null | undefined): number {
+  if (!title) return 0;
+  const m = /#(\d+)\s*$/.exec(title);
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * 外部消息通道会话按对话归组纯函数（零 UI 文案、零标题猜测）：
+ * - 严格按后端权威 `channel_conv_key` 聚合；仅当旧后端缺省该字段时，沿通道内 `parent_session_id` 退回到根编号；
+ * - 组内按 `channel_generation` 降序（缺省回退 `created_at` / 活跃时间降序），`latest = all[0]`，`prevs = all.slice(1)`；
+ * - 组间按各对话最新活跃代的活跃/创建时间降序排列。
+ */
+export function groupChannelConversations<T extends ChannelSessionProjectionLike>(
+  sessions: readonly T[]
+): ChannelConversationGroup<T>[] {
+  const channelItems = sessions.filter((s) => isChannelSessionProjection(s));
+  if (channelItems.length === 0) return [];
+
+  const byId = new Map<string, T>();
+  for (const s of channelItems) {
+    if (!byId.has(s.session_id)) byId.set(s.session_id, s);
+  }
+
+  const resolveLegacyRootKey = (s: T): string => {
+    let cur: T = s;
+    const seen = new Set<string>([cur.session_id]);
+    while (cur.parent_session_id && byId.has(cur.parent_session_id) && !seen.has(cur.parent_session_id)) {
+      seen.add(cur.parent_session_id);
+      cur = byId.get(cur.parent_session_id)!;
+      if (typeof cur.channel_conv_key === 'string' && cur.channel_conv_key.trim()) {
+        return cur.channel_conv_key.trim();
+      }
+    }
+    return cur.session_id;
+  };
+
+  const groups = new Map<string, T[]>();
+  for (const s of channelItems) {
+    const rawKey = typeof s.channel_conv_key === 'string' ? s.channel_conv_key.trim() : '';
+    const key = rawKey || resolveLegacyRootKey(s);
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(s);
+    else groups.set(key, [s]);
+  }
+
+  const result: ChannelConversationGroup<T>[] = [];
+  for (const [convKey, items] of groups.entries()) {
+    const sorted = [...items].sort((a, b) => {
+      const genA =
+        typeof a.channel_generation === 'number' && Number.isInteger(a.channel_generation) && a.channel_generation > 0
+          ? a.channel_generation
+          : 0;
+      const genB =
+        typeof b.channel_generation === 'number' && Number.isInteger(b.channel_generation) && b.channel_generation > 0
+          ? b.channel_generation
+          : 0;
+      if (genB !== genA) return genB - genA;
+      if (b.created_at !== a.created_at) return b.created_at - a.created_at;
+      const actDiff = sessionActivityOrderTs(b) - sessionActivityOrderTs(a);
+      if (actDiff !== 0) return actDiff;
+      return b.session_id.localeCompare(a.session_id);
+    });
+    const latest = sorted[0];
+    const maxGen = sorted.reduce((acc, item) => {
+      const g =
+        typeof item.channel_generation === 'number' &&
+        Number.isInteger(item.channel_generation) &&
+        item.channel_generation > 0
+          ? item.channel_generation
+          : 0;
+      return g > acc ? g : acc;
+    }, 0);
+    result.push({
+      convKey,
+      latest,
+      prevs: sorted.slice(1),
+      all: sorted,
+      totalGenerations: Math.max(sorted.length, maxGen),
+    });
+  }
+
+  result.sort((a, b) => {
+    const actDiff = sessionActivityOrderTs(b.latest) - sessionActivityOrderTs(a.latest);
+    if (actDiff !== 0) return actDiff;
+    if (b.latest.created_at !== a.latest.created_at) return b.latest.created_at - a.latest.created_at;
+    return b.convKey.localeCompare(a.convKey);
+  });
+
+  return result;
+}
+
+export interface DesktopHandoffChainLayout<T extends ChannelSessionProjectionLike> {
+  /** 每个最新接棒主卡编号对应的「已交棒」前代列表（按由新到旧排列，挂在主卡正下方）。 */
+  supersededBelowOf: Map<string, T[]>;
+  /** 已被归入最新接棒主卡下方的已交棒前代编号集合（不再独立占主干顶层行）。 */
+  supersededIds: Set<string>;
+}
+
+/**
+ * 桌面/终端普通手动交接链正向排布纯函数（彻底消除倒挂缩进）：
+ * - 仅处理非外部渠道会话（跨 origin 从渠道手动交接出来的桌面会话独立留作桌面主卡，不拖出渠道链）；
+ * - 以最新接棒代（如 `#3`）作为顶格主卡，其承接的已交棒前代（`#2 → #1`）按由新到旧挂在主卡下方；
+ * - 若某前代已被人类显式置顶（`pinRank.has(id)`），尊重置顶独立留在置顶区，不被拖下。
+ */
+export function buildDesktopHandoffLayout<T extends ChannelSessionProjectionLike>(
+  desktopSessions: readonly T[],
+  pinRank: ReadonlyMap<string, number>
+): DesktopHandoffChainLayout<T> {
+  const byId = new Map<string, T>();
+  for (const s of desktopSessions) {
+    if (!isChannelSessionProjection(s) && !byId.has(s.session_id)) {
+      byId.set(s.session_id, s);
+    }
+  }
+
+  // 找出所有被非渠道同链后代承接的父节点，便于定位每条链的最新接棒末端（head）。
+  const handoffChildrenByParent = new Map<string, T[]>();
+  for (const s of byId.values()) {
+    if (s.relation?.kind !== 'handoff') continue;
+    const p = s.parent_session_id;
+    if (!p || p === s.session_id || !byId.has(p)) continue;
+    const list = handoffChildrenByParent.get(p);
+    if (list) list.push(s);
+    else handoffChildrenByParent.set(p, [s]);
+  }
+
+  // 所有可能是某条手交链最新接棒代的候选：自身是 handoff 且没有更晚的未置顶 handoff 子代（或按最新顺序优先认领）。
+  const candidates = [...byId.values()]
+    .filter((s) => s.relation?.kind === 'handoff' && s.parent_session_id && byId.has(s.parent_session_id))
+    .sort((a, b) => {
+      const aHasChild = (handoffChildrenByParent.get(a.session_id)?.length ?? 0) > 0 ? 1 : 0;
+      const bHasChild = (handoffChildrenByParent.get(b.session_id)?.length ?? 0) > 0 ? 1 : 0;
+      if (aHasChild !== bHasChild) return aHasChild - bHasChild;
+      const numDiff = parseHandoffTitleNumber(b.title) - parseHandoffTitleNumber(a.title);
+      if (numDiff !== 0) return numDiff;
+      if (b.created_at !== a.created_at) return b.created_at - a.created_at;
+      return sessionActivityOrderTs(b) - sessionActivityOrderTs(a);
+    });
+
+  const supersededBelowOf = new Map<string, T[]>();
+  const supersededIds = new Set<string>();
+
+  for (const head of candidates) {
+    if (supersededIds.has(head.session_id)) continue;
+    const chainPrevs: T[] = [];
+    let cur: T = head;
+    const seen = new Set<string>([head.session_id]);
+    while (cur.relation?.kind === 'handoff' && cur.parent_session_id) {
+      const pid = cur.parent_session_id;
+      if (seen.has(pid) || supersededIds.has(pid)) break;
+      const parent = byId.get(pid);
+      if (!parent) break;
+      // 若前代被人类显式置顶而当前 head 未置顶，不把置顶会话硬拉下主干
+      if (pinRank.has(pid) && !pinRank.has(head.session_id)) break;
+      seen.add(pid);
+      supersededIds.add(pid);
+      chainPrevs.push(parent);
+      cur = parent;
+    }
+    if (chainPrevs.length > 0) {
+      supersededBelowOf.set(head.session_id, chainPrevs);
+    }
+  }
+
+  return { supersededBelowOf, supersededIds };
+}

@@ -36,6 +36,7 @@ from frago.ontology.projectors import (
     QUOTA_EXHAUSTED_THRESHOLD_PCT,
     derive_harness_quota_status,
     derive_model_routing_mode,
+    select_agy_authoritative_quota_group,
 )
 from frago.ontology.runtime import (
     DISABLED_AGENT_KERNELS,
@@ -288,14 +289,14 @@ def _primary_harness_for_profile(compatible: Sequence[str]) -> str:
 
 
 def _match_agy_quota_info(
-    model_id: str,
+    model_id: str,  # noqa: ARG001 - agy authoritative quota is always Gemini Models weekly
     quota_groups: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Match an `agy` model against `quota_groups` using dual-window ``min(weekly, short_window)``.
+    """Return authoritative `agy` quota info strictly from ``Gemini Models`` weekly remaining pct.
 
-    NOTE: Matching ``"claude"`` / ``"gpt"`` / ``"3p"`` here identifies Antigravity's
-    hosted 3P quota bucket ``"Claude and GPT models"`` (NOT the Claude Code CLI) and
-    MUST be preserved under WP-0.
+    Hard rule: ``agy`` quota MUST read ``Gemini Models`` ``weekly_remaining_pct`` only.
+    Never take ``min(...)`` across the 4 buckets (``Gemini Models`` vs ``Claude and GPT models``,
+    or ``weekly_remaining_pct`` vs ``short_window_remaining_pct``).
     """
     empty: dict[str, Any] = {
         "group_name": None,
@@ -307,54 +308,27 @@ def _match_agy_quota_info(
     if not quota_groups:
         return empty
 
-    def _extract(grp: Mapping[str, Any]) -> dict[str, Any]:
-        wp = grp.get("weekly_remaining_pct")
-        sp = grp.get("short_window_remaining_pct")
-        wp_i = int(wp) if wp is not None else None
-        sp_i = int(sp) if sp is not None else None
-        vals = [v for v in (wp_i, sp_i) if v is not None]
-        eff = min(vals) if vals else None
-        reset_at = (
-            grp.get("short_window_reset_at")
-            if (sp_i is not None and (wp_i is None or sp_i <= wp_i))
-            else None
-        ) or grp.get("reset_at") or grp.get("weekly_reset_at")
-        return {
-            "group_name": grp.get("group_name"),
-            "weekly_remaining_pct": wp_i,
-            "short_window_remaining_pct": sp_i,
-            "effective_remaining_pct": eff,
-            "reset_at": str(reset_at) if reset_at else None,
-        }
+    gemini_grp = select_agy_authoritative_quota_group(quota_groups)
+    if not isinstance(gemini_grp, Mapping):
+        return empty
 
-    low = (model_id or "").lower()
-    want_gemini = "gemini" in low
-    want_3p = any(tok in low for tok in ("claude", "gpt", "openai", "o3", "o4"))
-    for grp in quota_groups:
-        if not isinstance(grp, Mapping):
-            continue
-        gname = str(grp.get("group_name") or "").lower()
-        info = _extract(grp)
-        if info["effective_remaining_pct"] is None:
-            continue
-        if want_gemini and "gemini" in gname:
-            return info
-        if want_3p and ("claude" in gname or "gpt" in gname or "3p" in gname):
-            return info
-    for grp in quota_groups:
-        if not isinstance(grp, Mapping):
-            continue
-        info = _extract(grp)
-        if info["effective_remaining_pct"] is not None:
-            return info
-    return empty
+    wp = gemini_grp.get("weekly_remaining_pct")
+    wp_i = int(wp) if wp is not None else None
+    reset_at = gemini_grp.get("weekly_reset_at") or gemini_grp.get("reset_at")
+    return {
+        "group_name": gemini_grp.get("group_name"),
+        "weekly_remaining_pct": wp_i,
+        "short_window_remaining_pct": None,
+        "effective_remaining_pct": wp_i,
+        "reset_at": str(reset_at) if reset_at else None,
+    }
 
 
 def _match_agy_quota_pct(
     model_id: str,
     quota_groups: Sequence[Mapping[str, Any]],
 ) -> int | None:
-    """Return dual-window effective remaining percentage ``min(weekly, short_window)`` for `agy`."""
+    """Return authoritative `agy` remaining percentage (``Gemini Models`` weekly only)."""
     return _match_agy_quota_info(model_id, quota_groups).get("effective_remaining_pct")
 
 
@@ -1362,37 +1336,73 @@ def build_routing_overview(
             g_status, g_eff = derive_harness_quota_status(
                 subscription_status=sub_status,
                 weekly_remaining_pct=wp_i,
-                short_window_remaining_pct=sp_i,
+                short_window_remaining_pct=None if agent_type == "agy" else sp_i,
                 active_signals=g_signals,
+                agent_type=agent_type,
             )
-            g_reset = (
-                grp.get("short_window_reset_at")
-                if (sp_i is not None and (wp_i is None or sp_i <= wp_i))
-                else None
-            ) or grp.get("reset_at") or grp.get("weekly_reset_at")
+            if agent_type == "agy":
+                g_reset = grp.get("weekly_reset_at") or grp.get("reset_at")
+            else:
+                g_reset = (
+                    grp.get("short_window_reset_at")
+                    if (sp_i is not None and (wp_i is None or sp_i <= wp_i))
+                    else None
+                ) or grp.get("reset_at") or grp.get("weekly_reset_at")
             g_reset_str = str(g_reset) if g_reset else None
             if g_reset_str and earliest_reset is None:
                 earliest_reset = g_reset_str
-            norm_groups.append(
-                {
-                    "group_name": gname,
-                    "weekly_remaining_pct": wp_i,
-                    "short_window_remaining_pct": sp_i,
-                    "effective_remaining_pct": g_eff,
-                    "quota_status": g_status,
-                    "reset_at": g_reset_str,
-                }
-            )
+            norm_grp: dict[str, Any] = {
+                "group_name": gname,
+                "weekly_remaining_pct": wp_i,
+                "short_window_remaining_pct": sp_i,
+                "effective_remaining_pct": g_eff,
+                "quota_status": g_status,
+                "reset_at": g_reset_str,
+            }
+            if grp.get("weekly_reset_at"):
+                norm_grp["weekly_reset_at"] = str(grp["weekly_reset_at"])
+            if grp.get("short_window_reset_at"):
+                norm_grp["short_window_reset_at"] = str(grp["short_window_reset_at"])
+            norm_groups.append(norm_grp)
 
-        min_weekly = min(weekly_vals) if weekly_vals else None
-        min_short = min(short_vals) if short_vals else None
+        if agent_type == "agy":
+            # agy 唯一权威口径：严格只取 Gemini Models 分组的 weekly_remaining_pct，
+            # short_window_remaining_pct 置 None，reset_at 取 Gemini Models weekly_reset_at，
+            # 严禁跨分组或与 5h 短窗取最小值。
+            gemini_raw = select_agy_authoritative_quota_group(raw_groups)
+            summary_weekly = (
+                int(gemini_raw["weekly_remaining_pct"])
+                if isinstance(gemini_raw, Mapping)
+                and gemini_raw.get("weekly_remaining_pct") is not None
+                else None
+            )
+            summary_short = None
+            raw_reset = (
+                (gemini_raw.get("weekly_reset_at") or gemini_raw.get("reset_at"))
+                if isinstance(gemini_raw, Mapping)
+                else None
+            )
+            summary_reset = str(raw_reset) if raw_reset else None
+            effective_signals = [
+                s
+                for s in h_signals
+                if str(s.get("model_group") or "default").strip().lower()
+                not in ("claude", "gpt", "3p")
+            ]
+        else:
+            summary_weekly = min(weekly_vals) if weekly_vals else None
+            summary_short = min(short_vals) if short_vals else None
+            summary_reset = earliest_reset
+            effective_signals = h_signals
+
         q_status, eff_pct = derive_harness_quota_status(
             subscription_status=sub_status,
-            weekly_remaining_pct=min_weekly,
-            short_window_remaining_pct=min_short,
-            active_signals=h_signals,
+            weekly_remaining_pct=summary_weekly,
+            short_window_remaining_pct=summary_short,
+            active_signals=effective_signals,
+            agent_type=agent_type,
         )
-        if h_signals:
+        if effective_signals:
             q_source = "runtime_signal" if not norm_groups else "official_usage+runtime_signal"
         elif norm_groups and eff_pct is not None:
             q_source = "official_usage"
@@ -1408,11 +1418,11 @@ def build_routing_overview(
                 "subscription_status": sub_status,
                 "quota_status": q_status,
                 "effective_remaining_pct": eff_pct,
-                "weekly_remaining_pct": min_weekly,
-                "short_window_remaining_pct": min_short,
-                "reset_at": earliest_reset,
+                "weekly_remaining_pct": summary_weekly,
+                "short_window_remaining_pct": summary_short,
+                "reset_at": summary_reset,
                 "quota_source": q_source,
-                "active_signal_count": len(h_signals),
+                "active_signal_count": len(effective_signals),
                 "quota_groups": norm_groups,
             }
         )
@@ -1505,9 +1515,11 @@ def build_routing_overview(
             else:
                 recs["concrete_execution"] = recs["best_efficiency"]
 
+    from frago.ontology import runtime as _ont_runtime
+
     return {
         "main_harness": eff_main,
-        "disabled_harnesses": sorted(DISABLED_AGENT_KERNELS),
+        "disabled_harnesses": sorted(_ont_runtime.DISABLED_AGENT_KERNELS),
         "routing_mode": routing_mode,
         "routing_reason_code": routing_reason_code,
         "routing_reason": routing_reason,

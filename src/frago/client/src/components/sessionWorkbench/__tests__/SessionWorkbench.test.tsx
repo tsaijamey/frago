@@ -2173,24 +2173,36 @@ describe('SessionRail 左栏', () => {
         employee_id: null,
       }),
     ];
+    const onSelect = vi.fn();
     const { container } = render(
       <TestRail
         state={railState({ sessions: rows, visible: rows, todaySessions: rows })}
         selectedId={null}
-        onSelect={NOOP}
+        onSelect={onSelect}
       />
     );
     const items = screen.getAllByTestId('session-item');
     expect(items[0].getAttribute('data-employee')).toBe('stock');
     expect(items[1].getAttribute('data-employee')).toBeNull();
 
-    // 撤除旧 .si-emp-bar，改用 .emp-av-rail 头像 + 非员工 .emp-av-spacer
+    // 撤除旧 .si-emp-bar 与 .emp-av-spacer，员工会话用 .emp-av-rail 肖像，非员工会话用 24px 中性默认对话圆章 + 8.5px 状态角标
     expect(screen.queryByTestId('session-employee')).toBeNull();
     expect(container.querySelector('.si-emp-bar')).toBeNull();
     const av = screen.getByTestId('emp-dot-stock');
     expect(av.className).toContain('emp-av-rail');
-    expect(items[1].querySelector('.emp-av-spacer')).toBeTruthy();
+    const defaultAv = items[1].querySelector('[data-default-session-avatar="true"]')!;
+    expect(defaultAv).toBeTruthy();
+    expect(defaultAv.tagName).toBe('SPAN');
+    expect(defaultAv.className).toContain('is-default-sess');
+    expect(defaultAv.querySelector('.sess-av-glyph')).toBeTruthy();
+    expect(defaultAv.querySelector('[data-status-badge="completed"]')).toBeTruthy();
+    expect(items[1].querySelector('.emp-av-spacer')).toBeNull();
     expect(screen.getByTestId('emp-name-stock').textContent).toBe('Stock 投研与策略专员');
+
+    // 点击无员工中性圆章直接冒泡选中对应会话，严禁触发单员工过滤
+    fireEvent.click(defaultAv);
+    expect(onSelect).toHaveBeenCalledWith(rows[1].session_id);
+    expect(screen.queryByTestId('emp-filter-pill')).toBeNull();
 
     // 点击员工名字触发单员工过滤并展示 .emp-filter-bar（含「已筛选」标识与独立「清除」按钮），再点清除恢复全部
     fireEvent.click(screen.getByTestId('emp-name-stock'));
@@ -2541,7 +2553,7 @@ describe('SessionRail 左栏', () => {
     expect(card.querySelector('.si-r1')?.className).toContain('flex');
     expect(card.querySelector('.si-r2')?.className).toContain('text-[11px]');
     expect(card.textContent).toContain('起一场新的');
-    expect(card.textContent).toContain('发送中');
+    expect(card.textContent).toContain('Agent 在干活');
     expect(card.querySelector('p')).toBeNull();
   });
 
@@ -2565,7 +2577,7 @@ describe('SessionRail 左栏', () => {
     const card = screen.getByTestId('rail-launch');
     expect(card.getAttribute('data-employee')).toBe('frago-developer');
     expect(card.textContent).toContain('frago Developer');
-    expect(card.textContent).toContain('发送中');
+    expect(card.textContent).toContain('Agent 在干活');
     expect(card.querySelector('.si-r1 span')?.getAttribute('title')).toBe(launch.text);
   });
 
@@ -2611,21 +2623,44 @@ describe('SessionRail 左栏', () => {
     expect(screen.getByText('让它在哪个项目里干活？')).toBeTruthy();
   });
 
-  it('活跃底座卡可复制恢复命令，历史 claude-code 隐藏续接命令', async () => {
+  it('活跃 claude-code 与 opencode 卡均可复制恢复命令，只读态隐藏续接命令', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-    render(<TestRail state={railState()} selectedId={null} onSelect={NOOP} />);
-    // 历史 claude-code 会话在菜单中隐藏「复制续接命令」
+    const { rerender } = render(<TestRail state={railState()} selectedId={null} onSelect={NOOP} />);
+    // 活跃 claude-code 会话可正常复制续接命令
     const [ccMenu, ocMenu] = screen.getAllByTestId('session-menu-button');
     fireEvent.click(ccMenu);
-    expect(screen.queryByTestId('copy-resume')).toBeNull();
-    fireEvent.click(ccMenu);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('copy-resume'));
+    });
+    expect(writeText).toHaveBeenCalledWith(`claude --resume ${SID}`);
     // 活跃 opencode 会话可正常复制续接命令
     fireEvent.click(ocMenu);
     await act(async () => {
       fireEvent.click(screen.getByTestId('copy-resume'));
     });
     expect(writeText).toHaveBeenCalledWith('opencode -s ses_058288655ffeYMxYC1AZKCcv56');
+
+    // 只读态 claude-code 隐藏续接命令
+    const roSessions = [
+      session({ session_id: SID, read_only: true }),
+      session({
+        session_id: 'ses_058288655ffeYMxYC1AZKCcv56',
+        family: 'opencode',
+        title: '另一家',
+        status: 'idle',
+      }),
+    ];
+    rerender(
+      <TestRail
+        state={railState({ sessions: roSessions, visible: roSessions, todaySessions: roSessions })}
+        selectedId={null}
+        onSelect={NOOP}
+      />
+    );
+    const [roCcMenu] = screen.getAllByTestId('session-menu-button');
+    fireEvent.click(roCcMenu);
+    expect(screen.queryByTestId('copy-resume')).toBeNull();
   });
 
   it('点复制不会顺带把这场会话选中', async () => {

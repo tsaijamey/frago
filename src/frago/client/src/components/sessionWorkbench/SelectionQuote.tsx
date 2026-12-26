@@ -52,6 +52,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState, type DragEvent, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Eye, GitBranch, Layers, Quote, X } from 'lucide-react';
 import * as api from '@/api';
@@ -644,12 +645,12 @@ export default function SelectionQuote({
   const idPrefix = noting === 'branch' ? 'selection-branch' : 'selection-stack';
   const pickedOneLine = picked.replace(/\s+/g, ' ').trim();
 
-  return (
+  const floatingNode = (
     <div
       ref={menu}
       data-testid="selection-quote"
       style={{ left: floatingLeft, top: floatingTop }}
-      className="fixed z-30 -translate-x-1/2 -translate-y-full"
+      className="fixed z-[55] -translate-x-1/2 -translate-y-full"
     >
       {noting !== null ? (
         <form
@@ -829,4 +830,8 @@ export default function SelectionQuote({
       )}
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(floatingNode, document.body)
+    : floatingNode;
 }

@@ -925,8 +925,16 @@ _MEM_INDEX_LOCK = threading.RLock()
 _MEM_INDEX_CACHE: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
 
 #: 内存态 SessionSummary 对象缓存的最大容量（有界 LRU）与单条 TTL（秒）。
-MAX_SUMMARY_OBJ_CACHE = 2048
+#: 覆盖 Claude + CoreAgent 全量存量会话，杜绝 2,048 上限在 4,000+ 会话下每轮 100% 抖动淘汰。
+MAX_SUMMARY_OBJ_CACHE = 8192
 SUMMARY_OBJ_CACHE_TTL_SECONDS = 3600.0
+
+#: agy 冷历史会话（距最后修改超 24h 且非活跃）的进程内 stat 节流缓存：
+#: (cache_key, cid) -> (last_stat_mono, t_size, t_mtime_ns)，每 5 分钟复检兜底。
+_AGY_COLD_AGE_S = 86400.0
+_AGY_COLD_STAT_RECHECK_S = 300.0
+_AGY_COLD_STAT_LOCK = threading.Lock()
+_AGY_COLD_STAT_MEMO: dict[tuple[str, str], tuple[float, int, int]] = {}
 _SUMMARY_OBJ_CACHE_LOCK = threading.Lock()
 #: 内存态 SessionSummary 对象缓存：jsonl 路径 → (size, mtime_ns, SessionSummary, last_access_mono)。
 _SUMMARY_OBJ_CACHE: OrderedDict[str, tuple[int, int, SessionSummary, float]] = OrderedDict()
@@ -1100,14 +1108,20 @@ def _save_cache(cache_file: Path, entries: dict[str, dict[str, Any]]) -> None:
 def clear_cache(cache_file: Path | None = None) -> None:
     """删掉索引并清空内存态缓存。下一次列会话会全量重算。"""
     if cache_file is not None:
+        cache_key = str(cache_file)
         with _MEM_INDEX_LOCK:
-            _MEM_INDEX_CACHE.pop(str(cache_file), None)
+            _MEM_INDEX_CACHE.pop(cache_key, None)
+        with _AGY_COLD_STAT_LOCK:
+            for k in [k for k in _AGY_COLD_STAT_MEMO if k[0] == cache_key]:
+                _AGY_COLD_STAT_MEMO.pop(k, None)
         targets = [cache_file]
     else:
         with _MEM_INDEX_LOCK:
             _MEM_INDEX_CACHE.clear()
         with _SUMMARY_OBJ_CACHE_LOCK:
             _SUMMARY_OBJ_CACHE.clear()
+        with _AGY_COLD_STAT_LOCK:
+            _AGY_COLD_STAT_MEMO.clear()
         targets = [
             CACHE_FILE,
             OPENCODE_CACHE_FILE,
@@ -1400,6 +1414,7 @@ class AgyIndexEntry:
     tail: TailSignals
     created_at: int | None
     title: str | None = None
+    transcript_mtime: float | None = None
 
 
 def agy_tail_signals(
@@ -1407,36 +1422,102 @@ def agy_tail_signals(
     cache_file: Path | None = None,
     *,
     translate_fn: Callable[[str], Sequence[UnifiedRecord]] | None = None,
+    active_ids: Collection[str] | None = None,
 ) -> dict[str, AgyIndexEntry]:
     """agy 那一侧每场会话的状态、摘要与创建时刻，读过的会话走内存态 + 磁盘双层缓存。
 
     失效判据由摘要库时刻（``last_modified`` / ``last_user_input``）与转录文件
     （``st_size`` + ``st_mtime_ns``）共同组成：任意一处推进都会触发该场重算。
+    对已验证超 24h 且非活跃的历史冷会话，在进程内 5 分钟窗口内直接复用缓存跳过重复 stat，
+    并用单次解析的 ``brain_root()`` 字符串拼装路径，彻底消除高频 ``Path`` 构造与双倍 ``stat``。
     """
     from frago.session import agy_store
 
     target_cache = cache_file or AGY_CACHE_FILE
+    cache_key = str(target_cache)
     cached = _load_cache(target_cache)
     fresh: dict[str, dict[str, Any]] = {}
     entries: dict[str, AgyIndexEntry] = {}
     translator = translate_fn or translate_agy_session
     dirty = False
 
+    active_set = frozenset(active_ids) if active_ids else frozenset()
+    brain_dir_str = str(agy_store.brain_root())
+    now_s = time.time()
+    now_mono = time.monotonic()
+    stat_updates: list[tuple[tuple[str, str], tuple[float, int, int]]] = []
+
+    with _AGY_COLD_STAT_LOCK:
+        cold_snapshot = dict(_AGY_COLD_STAT_MEMO)
+
     for conv in convs:
         cid = conv.conversation_id
         last_mod = getattr(conv, "last_modified", 0.0)
         last_input = getattr(conv, "last_user_input", 0.0)
+        entry = cached.get(cid)
+        memo_key = (cache_key, cid)
+
         t_size = 0
         t_mtime_ns = 0
-        try:
-            t_path = getattr(conv, "transcript_path", None) or agy_store.transcript_path(cid)
-            st = t_path.stat()
-            t_size = st.st_size
-            t_mtime_ns = st.st_mtime_ns
-        except OSError:
-            pass
+        skipped_cold_stat = False
 
-        entry = cached.get(cid)
+        if (
+            isinstance(entry, dict)
+            and cid not in active_set
+            and entry.get("last_modified") == last_mod
+            and entry.get("last_user_input") == last_input
+            and "title" in entry
+        ):
+            cached_t_mtime_ns = int(entry.get("t_mtime_ns") or 0)
+            cached_t_size = int(entry.get("t_size") or 0)
+            memo = cold_snapshot.get(memo_key)
+            if (
+                memo is not None
+                and memo[1] == cached_t_size
+                and memo[2] == cached_t_mtime_ns
+                and (now_mono - memo[0]) < _AGY_COLD_STAT_RECHECK_S
+            ):
+                ref_ts = max(
+                    float(last_mod or 0.0),
+                    float(last_input or 0.0),
+                    (cached_t_mtime_ns / 1e9) if cached_t_mtime_ns > 0 else 0.0,
+                )
+                if ref_ts > 0.0 and (now_s - ref_ts) > _AGY_COLD_AGE_S:
+                    t_size = cached_t_size
+                    t_mtime_ns = cached_t_mtime_ns
+                    skipped_cold_stat = True
+
+        if not skipped_cold_stat:
+            try:
+                explicit_t_path = getattr(conv, "transcript_path", None)
+                if explicit_t_path is not None:
+                    st = os.stat(explicit_t_path)
+                else:
+                    st = os.stat(
+                        os.path.join(
+                            brain_dir_str,
+                            cid,
+                            ".system_generated",
+                            "logs",
+                            "transcript.jsonl",
+                        )
+                    )
+                t_size = st.st_size
+                t_mtime_ns = st.st_mtime_ns
+            except OSError:
+                t_size = 0
+                t_mtime_ns = 0
+
+            ref_ts = max(
+                float(last_mod or 0.0),
+                float(last_input or 0.0),
+                (t_mtime_ns / 1e9) if t_mtime_ns > 0 else 0.0,
+            )
+            if cid not in active_set and ref_ts > 0.0 and (now_s - ref_ts) > _AGY_COLD_AGE_S:
+                stat_updates.append((memo_key, (now_mono, t_size, t_mtime_ns)))
+
+        t_mtime_s = (t_mtime_ns / 1e9) if t_mtime_ns > 0 else None
+
         if (
             isinstance(entry, dict)
             and entry.get("last_modified") == last_mod
@@ -1457,6 +1538,7 @@ def agy_tail_signals(
                 ),
                 created_at=int(created_raw) if isinstance(created_raw, int) else None,
                 title=title_raw if isinstance(title_raw, str) else None,
+                transcript_mtime=t_mtime_s,
             )
             fresh[cid] = entry
             continue
@@ -1469,7 +1551,12 @@ def agy_tail_signals(
         tail = tail_signals_of(records)
         created_at = next((r.ts for r in records if r.ts > 0), None)
         title = _codex_first_user_line(records)
-        entries[cid] = AgyIndexEntry(tail=tail, created_at=created_at, title=title)
+        entries[cid] = AgyIndexEntry(
+            tail=tail,
+            created_at=created_at,
+            title=title,
+            transcript_mtime=t_mtime_s,
+        )
         fresh[cid] = {
             "last_modified": last_mod,
             "last_user_input": last_input,
@@ -1483,6 +1570,11 @@ def agy_tail_signals(
             "created_at": created_at,
             "title": title,
         }
+
+    if stat_updates:
+        with _AGY_COLD_STAT_LOCK:
+            for k, v in stat_updates:
+                _AGY_COLD_STAT_MEMO[k] = v
 
     if dirty or len(fresh) != len(cached):
         _save_cache(target_cache, fresh)
@@ -1772,6 +1864,7 @@ def agy_tail_signals_for_ids(
     cached = _load_cache(target_cache)
     entries: dict[str, AgyIndexEntry] = {}
     translator = translate_fn or translate_agy_session
+    brain_dir_str = str(agy_store.brain_root())
     for conv in convs:
         cid = conv.conversation_id
         last_mod = getattr(conv, "last_modified", 0.0)
@@ -1779,12 +1872,24 @@ def agy_tail_signals_for_ids(
         t_size = 0
         t_mtime_ns = 0
         try:
-            t_path = getattr(conv, "transcript_path", None) or agy_store.transcript_path(cid)
-            st = t_path.stat()
+            explicit_t_path = getattr(conv, "transcript_path", None)
+            if explicit_t_path is not None:
+                st = os.stat(explicit_t_path)
+            else:
+                st = os.stat(
+                    os.path.join(
+                        brain_dir_str,
+                        cid,
+                        ".system_generated",
+                        "logs",
+                        "transcript.jsonl",
+                    )
+                )
             t_size = st.st_size
             t_mtime_ns = st.st_mtime_ns
         except OSError:
             pass
+        t_mtime_s = (t_mtime_ns / 1e9) if t_mtime_ns > 0 else None
         entry = cached.get(cid)
         if (
             isinstance(entry, dict)
@@ -1806,6 +1911,7 @@ def agy_tail_signals_for_ids(
                 ),
                 created_at=int(created_raw) if isinstance(created_raw, int) else None,
                 title=title_raw if isinstance(title_raw, str) else None,
+                transcript_mtime=t_mtime_s,
             )
             continue
         try:
@@ -1818,6 +1924,7 @@ def agy_tail_signals_for_ids(
             tail=tail,
             created_at=created_at,
             title=_codex_first_user_line(records),
+            transcript_mtime=t_mtime_s,
         )
     return entries
 

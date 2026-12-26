@@ -243,11 +243,12 @@ def test_launch_keeps_binding_when_db_unreadable() -> None:
 def test_launch_native_deleted_session_falls_back_without_writing_binding(
     live_db: sqlite3.Connection,
 ) -> None:
-    """native id 也可能已被删除；回落裸起，且 NEVER 写映射文件。"""
+    """波次 1 硬校验：native id 已被删除时严禁静默裸起新会话，抛出 session_record_missing 且不写映射。"""
     _add_session(live_db, "ses_present", "/w", 1)
     driver = load_driver("opencode")
-    cmd = driver.launch_command(LaunchCtx(cwd="/w", session_id="ses_gone", native_session_id=True))
-    assert cmd == "opencode"
+    with pytest.raises(TmuxSendError) as exc_info:
+        driver.launch_command(LaunchCtx(cwd="/w", session_id="ses_gone", native_session_id=True))
+    assert exc_info.value.error_kind == "session_record_missing"
     assert opencode_store.get_binding("ses_gone") is None
     assert not opencode_store.BINDINGS_PATH.exists()
 

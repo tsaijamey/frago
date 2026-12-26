@@ -427,9 +427,12 @@ class TestActivationTargets:
         drivers["codex"].profile_apply.assert_called_once()
 
     def test_disabled_claude_target_is_refused_before_writing(
-        self, tmp_profiles_path, sample_profile, drivers
+        self, tmp_profiles_path, sample_profile, drivers, monkeypatch
     ):
-        """Claude Code 已临时禁用，任何包含 claude 的激活请求必须在落盘前直接拒绝。"""
+        """当单一总闸将 claude 设为临时禁用时，任何包含 claude 的激活请求必须在落盘前直接拒绝。"""
+        import frago.ontology.runtime as ont_runtime
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
         add_profile(sample_profile)
 
         with pytest.raises(ValueError, match="临时禁用"):
