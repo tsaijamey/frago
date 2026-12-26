@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from frago.agent_driver.driver import (
     AgentDriver,
+    ColdStartSpec,
     CompletionVerdict,
     LaunchCtx,
     PaneMatcher,
@@ -692,29 +693,66 @@ def _launch(ctx: LaunchCtx) -> str:
     # 这一场若换了连接，连接的值经 ``--settings`` 带上（见 _session_settings_args）——
     # 只写进 tmux 会话环境的话，用户 settings.json 的 env 段会把它们盖回去。
     head = "claude --dangerously-skip-permissions" + _session_settings_args(ctx) + _model_flag(ctx)
-    if ctx.native_session_id:
-        # 真实 claude 会话 id 原样使用，按 transcript 是否已存在二分——与下方非 native
-        # 分支同一套规则：
-        #   已存在（WebUI 点开页面上的某会话）→ ``--resume``，续上原对话并把回复写回
-        #     同一个 ``<sid>.jsonl``（页面正读的那个）。此时 NEVER 用 ``--session-id``：
-        #     撞上已存在的会话会直接 ``Error: Session ID ... is already in use`` 并退出。
-        #   不存在（WebUI「新建会话」先生成一个全新 uuid）→ ``--session-id`` 首次创建。
-        #     反过来对不存在的 id 用 ``--resume`` 同样起不来，故这个二分是必须的。
-        if tc_mod.locate_transcript(ctx.session_id, cwd=ctx.cwd) is not None:
-            return f"{head} --resume {ctx.session_id}"
-        return f"{head} --session-id {ctx.session_id}"
-    # 非 native：frago 自己的标识经 uuid5 确定性映射成合法 claude 会话 id。
-    # 关键分流（spec 20260627 Phase 5）：``--session-id`` 是"用此 id **新建**会话"，
-    # 撞上已存在的 ``<sid>.jsonl`` 直接 ``Error: Session ID ... is already in use``
-    # 退出（判的是 transcript 文件存在、非活锁）；同 id 换 ``--resume`` 则正常起且
-    # 把整段历史载回上下文。重启 / 空闲回收 / token 轮换后同一 conv_key 重新拉起即属
-    # 此情形——故按该 sid 的 transcript 是否已存在二分：存在 → ``--resume`` 续接，
-    # 不存在 → ``--session-id`` 首次创建。定位核心已下沉 session/，agent_driver→session
-    # 是合法正向依赖，故顶层 eager 导入（消环后还原，不再需要延迟）。
-    sid = claude_session_uuid(ctx.session_id)
+    # 生产冷启动恢复 Claude Code 必须强制携带 `--` 分隔符，防止以 `-` 开头的首句被解析为非法选项
+    prompt_part = (
+        f" -- {shlex.quote(ctx.initial_prompt)}"
+        if ctx.initial_prompt is not None
+        else ""
+    )
+    sid = ctx.session_id if ctx.native_session_id else claude_session_uuid(ctx.session_id)
     if tc_mod.locate_transcript(sid, cwd=ctx.cwd) is not None:
-        return f"{head} --resume {sid}"
-    return f"{head} --session-id {sid}"
+        return f"{head} --resume {sid}{prompt_part}"
+    if ctx.require_existing_session:
+        raise TmuxSendError(
+            ctx.session_id,
+            "原会话记录已不存在或无法读取，请新建任务继续。",
+            error_kind="session_record_missing",
+        )
+    return f"{head} --session-id {sid}{prompt_part}"
+
+
+def _verify_resume_target_exists(ctx: LaunchCtx) -> bool:
+    sid = ctx.session_id if ctx.native_session_id else claude_session_uuid(ctx.session_id)
+    return tc_mod.locate_transcript(sid, cwd=ctx.cwd) is not None
+
+
+def _cold_start_baseline(session: TmuxAgentSession) -> int | None:
+    path = transcript_path_for(session)
+    return _transcript_size(path)
+
+
+def _cold_start_advanced(
+    _session: TmuxAgentSession, baseline: int | None, current: int | None
+) -> bool:
+    if baseline is None:
+        return isinstance(current, int) and current > 0
+    return isinstance(current, int) and current > baseline
+
+
+CLAUDE_COLD_START_CONFIRM_WINDOW_S: float = 25.0
+
+_CLAUDE_COLD_START_SPEC = ColdStartSpec(
+    confirm_window_s=CLAUDE_COLD_START_CONFIRM_WINDOW_S,
+    supports_resume_delivery=True,
+    supports_new_session_delivery=False,
+    verify_resume_target_exists=_verify_resume_target_exists,
+    transcript_baseline=_cold_start_baseline,
+    has_transcript_advanced=_cold_start_advanced,
+    missing_session_patterns=(r"No conversation found with session ID:",),
+    unsupported_flag_patterns=(r"error:\s*unknown option",),
+    startup_block_patterns=(
+        r"Quick safety check",
+        r"Yes,\s*I trust this folder",
+        r"Do you want to use this API key",
+        r"Bypass Permissions mode",
+        r"invalid\s+api\s+key",
+        r"api\s+key[^\n]{0,40}(?:invalid|expired)",
+        r"please\s+run\s*/login",
+        r"not\s+logged\s+in",
+        r"authentication\s+failed",
+        r"sign\s+in\s+to\s+continue",
+    ),
+)
 
 
 def transcript_path_for(session: TmuxAgentSession) -> Path | None:
@@ -1217,10 +1255,11 @@ CLAUDE_DRIVER = AgentDriver(
         native_model_apply=_native_model_apply,
         list_native_models=_list_native_models,
         read_native_model=_read_native_model,
-        # 显式挂载待输入探针、忙碌探针与 Profile 激活切面
+        # 显式挂载待输入探针、忙碌探针、Profile 激活与冷启动直传契约
         awaiting_input=awaiting_input,
         is_busy=is_terminal_busy,
         profile_mode="file_and_env",
+        cold_start_spec=_CLAUDE_COLD_START_SPEC,
     )
 
 register_driver(CLAUDE_DRIVER)

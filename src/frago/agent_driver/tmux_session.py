@@ -29,11 +29,13 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from frago.agent_driver.driver import (
     AgentDriver,
+    ColdStartSpec,
     CompletionVerdict,
     LaunchCtx,
     load_driver,
 )
 from frago.agent_driver.pane_lock import pane_write_lock
+from frago.agent_driver.prompt_carrier import prepare_cold_start_prompt
 from frago.agent_driver.tmux_cmd import (
     assert_tmux_allowed,
     build_tmux_argv,
@@ -200,6 +202,89 @@ class TmuxTextEncodingError(RuntimeError):
     """
 
 
+TmuxSendErrorKind = Literal[
+    "busy",
+    "view_drifted",
+    "submit_unconfirmed",
+    "session_record_missing",
+    "startup_auth_or_trust_blocked",
+    "startup_process_exited",
+    "other",
+]
+
+COLD_START_SEND_ERROR_KINDS: tuple[str, ...] = (
+    "session_record_missing",
+    "startup_auth_or_trust_blocked",
+    "startup_process_exited",
+)
+
+# 服务端进程内冷启动版本降级缓存：仅在命中「即刻非零退出 + 全回滚区非法参数特征词 +
+# 转录基线零变化」三条件静默回退后写入，按 (agent_type, binary_signature) 隔离。
+_COLD_START_FALLBACK_LOCK = threading.Lock()
+_COLD_START_FALLBACK_CACHE: set[tuple[str, str]] = set()
+
+
+def _driver_binary_cache_key(driver: AgentDriver) -> str:
+    """生成驱动对应的 CLI 二进制指纹键（路径 + mtime/size），版本升级后自动失效。"""
+    located: str | None = None
+    locate_fn = getattr(driver, "locate", None)
+    if callable(locate_fn):
+        with contextlib.suppress(Exception):
+            located = locate_fn()
+    if located:
+        try:
+            real = os.path.realpath(located)
+            st = os.stat(real)
+            return f"{real}:{int(st.st_mtime_ns)}:{int(st.st_size)}"
+        except OSError:
+            return str(located)
+    return str(getattr(driver, "agent_type", "") or "unknown")
+
+
+def is_cold_start_downgraded(driver: AgentDriver) -> bool:
+    """判断该驱动当前版本是否已因不支持冷启动首句参数而写入进程内降级缓存。"""
+    key = (driver.agent_type, _driver_binary_cache_key(driver))
+    with _COLD_START_FALLBACK_LOCK:
+        return key in _COLD_START_FALLBACK_CACHE
+
+
+def mark_cold_start_downgraded(driver: AgentDriver) -> None:
+    """将当前驱动版本写入进程内冷启动降级缓存，后续会话直接走三段式 fallback。"""
+    key = (driver.agent_type, _driver_binary_cache_key(driver))
+    with _COLD_START_FALLBACK_LOCK:
+        _COLD_START_FALLBACK_CACHE.add(key)
+
+
+def clear_cold_start_downgrade_cache() -> None:
+    """清空进程内冷启动降级缓存（单测或版本重载使用）。"""
+    with _COLD_START_FALLBACK_LOCK:
+        _COLD_START_FALLBACK_CACHE.clear()
+
+
+class _ColdStartFallbackRequested(RuntimeError):
+    """模块内部信号：全回滚区三条件静默回退闸门命中，请求单次降级至三段式 fallback。"""
+
+    def __init__(self, scrollback: str) -> None:
+        self.scrollback = scrollback
+        super().__init__("cold start silent fallback requested")
+
+
+def _matches_any_pattern(text: str, patterns: tuple[str, ...]) -> bool:
+    if not text or not patterns:
+        return False
+    plain = _ESCAPES.sub("", text)
+    for pat in patterns:
+        if not pat:
+            continue
+        try:
+            if re.search(pat, plain, re.IGNORECASE | re.MULTILINE) is not None:
+                return True
+        except re.error:
+            if pat.lower() in plain.lower():
+                return True
+    return False
+
+
 class TmuxSendError(RuntimeError):
     """投喂消息给 agent TUI 确认未落地（重试耗尽仍未进入会话记录）或前置闸门拒绝。
 
@@ -215,7 +300,7 @@ class TmuxSendError(RuntimeError):
         tmux_name: str = "",
         attempts: int = 0,
         tail: str = "",
-        error_kind: Literal["busy", "view_drifted", "submit_unconfirmed", "other"] = "other",
+        error_kind: TmuxSendErrorKind = "other",
     ) -> None:
         self.session_id = session_id
         self.reason = reason
@@ -870,13 +955,14 @@ class TmuxAgentSession:
             claimed_session_id=claimed,
         )
 
-    def open(self, *, ready_timeout_s: float = 30.0) -> None:
-        """起 detached 会话、投喂启动命令、等就绪、跑一次性异常处理。
-
-        借住模式（``tmux_target`` 给定）不建会话：先确认那个会话在、前台是一个空闲的
-        shell，再把启动命令打进去。环境变量走命令行前缀（``env K=V …``），因为借住的
-        会话早就起好了，``new-session -e`` 那条路不存在。
-        """
+    def _prepare_and_spawn(
+        self,
+        *,
+        initial_prompt: str | None = None,
+        require_existing_session: bool = False,
+        remain_on_exit: bool = False,
+    ) -> LaunchCtx:
+        """构造统一启动上下文、对齐工作目录与环境并拉起 tmux 会话（冷启动直传与三段式共用）。"""
         if self._native_client:
             _ensure_tmux_binary(tmux_name=self.tmux_name)
         ctx = LaunchCtx(
@@ -884,19 +970,24 @@ class TmuxAgentSession:
             session_id=self.session_id,
             native_session_id=self.native_session_id,
             model=self.model,
+            initial_prompt=initial_prompt,
+            require_existing_session=require_existing_session,
         )
-        # driver 自己声明的基线环境变量（如 opencode 的权限放行配置）先落，调用方
-        # 传进来的 env（profile 翻译结果、自定义端点等）后落、同名键覆盖它——profile
-        # 版本的配置自带权限放行，覆盖基线是预期行为。未声明 session_env 的 driver
-        # 行为完全不变。
+        # 驱动自声明启动工作目录归一化/同目录锁定（如 Codex rollout 原目录 realpath 锁定），
+        # 零末端特判，在构造环境与 tmux -c 之前完成对齐。
+        resolve_cwd_fn = getattr(self.driver, "resolve_launch_cwd", None)
+        if callable(resolve_cwd_fn):
+            with contextlib.suppress(Exception):
+                resolved_cwd = resolve_cwd_fn(ctx)
+                if isinstance(resolved_cwd, str) and resolved_cwd.strip():
+                    self.cwd = strip_windows_drive_leading_slash(resolved_cwd.strip())
+                    ctx = dataclasses.replace(ctx, cwd=self.cwd)
+
         merged_env: dict[str, str] = {}
         if self.driver.session_env is not None:
             with contextlib.suppress(Exception):
                 merged_env.update(self.driver.session_env(ctx))
         merged_env.update(self.env)
-        # 数字员工（Employee）会话角色保护：若调用方显式传入了 FRAGO_EMPLOYEE_ID 或
-        # FRAGO_AGENT_ROLE=employee（或当前进程环境已携带 FRAGO_EMPLOYEE_ID 且调用方未显式
-        # 声明 worker），确保 FRAGO_AGENT_ROLE 固定为 "employee"，绝不被默认的 "worker" 覆盖。
         _emp_id = (
             self.env.get("FRAGO_EMPLOYEE_ID")
             or merged_env.get("FRAGO_EMPLOYEE_ID")
@@ -932,47 +1023,24 @@ class TmuxAgentSession:
             merged_env["FRAGO_AGENT_ROLE"] = self.env["FRAGO_AGENT_ROLE"]
             if self.env.get("FRAGO_AGENT_ROLE") == "worker":
                 merged_env.pop("FRAGO_EMPLOYEE_ROLE_TYPE", None)
-        # 代理设置随会话走，不靠 tmux server 的继承环境。tmux server 是独立守护进程，
-        # 它的环境在**第一次被谁拉起**时就定死；之后新建的 pane 继承的是那一份，而不是
-        # 本进程当下的环境。于是在必须走代理才能出网的机器上，服务带着代理重启也没用
-        # ——pane 里的 agent 照旧直连，而报出来的是鉴权失败，看着像登录问题（2026-09-29
-        # 原生 Windows 实测：claude 报 403 Request not allowed；杀掉 tmux server、让它
-        # 由带代理的服务重新拉起才通）。按会话注入把这条隐式依赖去掉。调用方显式给的
-        # env 优先，这里只补缺。
         for _proxy_name in _PROXY_ENV_NAMES:
             _proxy_val = os.environ.get(_proxy_name)
             if _proxy_val:
                 merged_env.setdefault(_proxy_name, _proxy_val)
-        # 隔离路径变量随会话透传（调用方显式传入优先）：确保容器/测试/多实例场景下
-        # 子窗格内的 codex / claude / agy / opencode / frago-core 均写入重定向目录，
-        # 而非继承宿主机默认 tmux server 的 ~/.codex 或 ~/.frago。
         for _iso_name in _ISOLATION_PATH_ENV_NAMES:
             _iso_val = os.environ.get(_iso_name)
             if _iso_val:
                 merged_env.setdefault(_iso_name, _iso_val)
-        # 若显式指定 TMUX_TMPDIR，一并透传给子窗格内可能再拉起的隔离 tmux。
         _tmux_tmpdir = os.environ.get("TMUX_TMPDIR")
         if _tmux_tmpdir and "TMUX_TMPDIR" not in merged_env:
             merged_env["TMUX_TMPDIR"] = _tmux_tmpdir
         if self.conv_key:
             merged_env.setdefault("FRAGO_CONV_KEY", self.conv_key)
-        # 把"我是清单上的哪一场"写进会话环境。**会话里再起会话时，靠的就是这一条**：
-        # 子会话的进程继承它，从而说得出自己是谁派出去的（见
-        # ``session_origin.parent_from_env``），左栏据此把子会话折到这场下面。
-        #
-        # 注入的是**本场自己在清单上的编号**，不是拉起本场那一场的编号——本场里跑的任何
-        # 命令都属于本场，不是属于上一场。上一层的关系由派活那一刻记的账负责。
-        # claude / 内核那两家自己也会声明身份（claude 注入 CLAUDE_CODE_SESSION_ID，内核
-        # 每条命令都带 FRAGO_SESSION_ID）；这里对它们是同名覆盖成同一个编号，不冲突。
-        # 借住模式同样注入：借的是别人的窗口，跑的是本场的 agent，命令前缀只覆盖这一条
-        # 命令，不碰主人的环境。
         from frago.session.self_id import _KERNEL_ENV_KEYS
 
         if self.driver.agent_type in _KERNEL_ENV_KEYS:
             merged_env.setdefault("FRAGO_CLI_AGENT", self.driver.agent_type)
         if self.driver.agent_type == "agy":
-            # agy 1.5.2+ 在 macOS 上默认开启 Option-as-Alt 快捷键映射，中文左双引号 “（Option+[）
-            # 会被劫持为 alt+[ 并直接切入 Agent View 分栏；默认注入官方关闭开关，保留显式覆写口。
             merged_env.setdefault("AGY_CLI_MAC_OPTION_AS_ALT", "0")
         if self._own_listed_id():
             merged_env.setdefault("FRAGO_SESSION_ID", self._own_listed_id())
@@ -981,16 +1049,8 @@ class TmuxAgentSession:
             or self.driver.agent_type in ("agy", "codex", "opencode")
         ):
             merged_env.setdefault("FRAGO_LAUNCH_HANDLE", self.session_id)
-        # launch 要看得见最终环境：codex 的 provider 开关由它推出（见 LaunchCtx.env）。
         ctx = dataclasses.replace(ctx, env=dict(merged_env))
 
-        # 兜底：``tmux new-session -c <目录>`` 碰到不存在的目录不报错，静默退回 ``$HOME``
-        # 起会话。对认领型内核来说，会话把工作区记成了 ``$HOME``，认领器却按原目录去比对，
-        # 两边永远对不上，最终只报一句「会话没起来」。上层（工作台新建会话那条接口）已经
-        # 会把这类目录拦下来或建出来，这里再兜一道：持久池预热、命令行直接拉起等不经那条
-        # 接口的路径同样会走到这儿。只建 ``~/.frago`` 下的——那是 frago 自己的地盘；家目录
-        # 外的路径不在这儿凭空造，那种目录该由调用方负责，宁可让它建会话失败得明白。
-        # 只在真驱动本机 tmux 时做：单测塞的 fake runner 没有客户端，也不该有建目录的副作用。
         if self._native_client and not self.tmux_target:
             _cwd_path = Path(self.cwd)
             _frago_root = (Path.home() / ".frago").resolve()
@@ -1004,8 +1064,6 @@ class TmuxAgentSession:
         if self.tmux_target:
             self._enter_target(ctx, merged_env)
         else:
-            # 真实客户端下，由于 new-session 显式经 POSIX /bin/sh -c 启动（不走用户交互式登录 shell），
-            # 确保当前进程的 PATH 与 driver.locate() 所在目录随会话透传，避免最小化 PATH 下找不到 CLI。
             if self._native_client and "PATH" not in merged_env:
                 cur_path = os.environ.get("PATH", "")
                 extra_dirs: list[str] = []
@@ -1039,14 +1097,8 @@ class TmuxAgentSession:
                 "-y",
                 str(self.height),
             ]
-            # win32 tmux 移植版的 ``new-session -c <目录>`` 无论路径怎么写（POSIX /
-            # Windows、正反斜杠）一律 "create window failed: spawn failed"，不带 -c
-            # 才建得起来（2026-09-24 实测 3.6a-win32）。工作目录改经 shell 落地：先
-            # ``cd`` 再启动，与借住模式（_enter_target）同一套做法。
             if not _WINDOWS:
                 argv += ["-c", self.cwd]
-            # tmux >= 3.0 走 ``new-session -e K=V`` 注入会话环境；tmux < 3.0 自动降级为
-            # 命令行 ``env K=V`` 前缀，兼容老版本 tmux 零报错。
             if use_dash_e:
                 for _k, _v in merged_env.items():
                     argv += ["-e", f"{_k}={_v}"]
@@ -1068,22 +1120,46 @@ class TmuxAgentSession:
             if _WINDOWS:
                 launch_body = f"cd {shlex.quote(self.cwd)} && {launch_body}"
 
-            # 非 POSIX Shell 免疫 & 绝不修改全局配置：
-            # 直接经 POSIX /bin/sh -c（Windows 下经 Git Bash -c）启动目标命令，
-            # 彻底绕开用户默认 shell（fish / nu / xonsh / pwsh / cmd.exe），无需 set-option -g。
             posix_shell = (_windows_posix_shell() or "/bin/sh") if _WINDOWS else "/bin/sh"
             argv += [posix_shell, "-c", launch_body]
-            self._tmux(*argv)
+            if remain_on_exit and self._native_client:
+                # 在真实 tmux 服务端同一次往返内原子开启 remain-on-exit，确保 40ms 级即刻退出也留存全回滚区与退出码
+                argv += [";", "set-option", "-t", self.tmux_name, "remain-on-exit", "on"]
+                self._tmux(*argv)
+            else:
+                self._tmux(*argv)
+                with contextlib.suppress(Exception):
+                    self._tmux(
+                        "set-option",
+                        "-t",
+                        self.tmux_name,
+                        "remain-on-exit",
+                        "on" if remain_on_exit else "off",
+                    )
 
-            # 仅设置会话级选项，绝不触碰用户全局 tmux server 配置（禁止 set-option -g）：
-            # 1) remain-on-exit off：防止用户 ~/.tmux.conf 开了 remain-on-exit on 导致死壳常驻；
-            # 2) @frago_sid：持久化真实/句柄会话编号，支撑 find_for_session O(1) 反查。
-            with contextlib.suppress(Exception):
-                self._tmux("set-option", "-t", self.tmux_name, "remain-on-exit", "off")
             sid_tag = self.bound_native_session_id() or self._own_listed_id() or self.session_id
             if sid_tag:
                 with contextlib.suppress(Exception):
                     self._tmux("set-option", "-t", self.tmux_name, "@frago_sid", sid_tag)
+        return ctx
+
+    def open(
+        self,
+        *,
+        ready_timeout_s: float = 30.0,
+        require_existing_session: bool = False,
+    ) -> None:
+        """起 detached 会话、投喂启动命令、等就绪、跑一次性异常处理。
+
+        借住模式（``tmux_target`` 给定）不建会话：先确认那个会话在、前台是一个空闲的
+        shell，再把启动命令打进去。环境变量走命令行前缀（``env K=V …``），因为借住的
+        会话早就起好了，``new-session -e`` 那条路不存在。
+        """
+        self._prepare_and_spawn(
+            initial_prompt=None,
+            require_existing_session=require_existing_session,
+            remain_on_exit=False,
+        )
         try:
             reached = self._wait_for(
                 self.driver.ready_signal.matches,
@@ -1117,6 +1193,387 @@ class TmuxAgentSession:
         self.adopted = False
         self.last_active_at = datetime.now(UTC)
         self._mark_fresh_cold_start()
+
+    def can_use_cold_start_delivery(
+        self,
+        initial_prompt: str | None,
+        *,
+        require_existing_session: bool = False,
+    ) -> bool:
+        """按驱动本体契约判断是否启用冷启动首句直传（零 agent 名称硬编码）。"""
+        if not initial_prompt or not initial_prompt.strip():
+            return False
+        if self.tmux_target is not None:
+            return False
+        spec = getattr(self.driver, "cold_start_spec", None)
+        if spec is None:
+            return False
+        if self.driver.get_capability_level("cold_start_prompt_delivery") != "native":
+            return False
+        if is_cold_start_downgraded(self.driver):
+            return False
+
+        is_resuming = bool(
+            require_existing_session
+            or self.native_session_id
+            or self.bound_native_session_id()
+        )
+        # 对 accepts_session_id=True（如调用方先 mint 新 UUID）且未强制要求既有记录的场景，
+        # 按存在性探针区分「恢复旧会话」与「新建会话」：
+        if (
+            self.driver.accepts_session_id
+            and not require_existing_session
+            and self.native_session_id
+            and spec.verify_resume_target_exists is not None
+        ):
+            probe_ctx = LaunchCtx(
+                cwd=self.cwd,
+                session_id=self.session_id,
+                native_session_id=self.native_session_id,
+                model=self.model,
+                env=dict(self.env),
+            )
+            with contextlib.suppress(Exception):
+                is_resuming = bool(spec.verify_resume_target_exists(probe_ctx))
+
+        if is_resuming:
+            return bool(spec.supports_resume_delivery)
+        return bool(spec.supports_new_session_delivery)
+
+    def _pane_dead_status(self) -> tuple[bool, int | None]:
+        """探测当前冷启动窗格是否已退出，并返回 ``(is_dead, exit_code_or_none)``。"""
+        try:
+            self._tmux("has-session", "-t", self.tmux_name)
+        except subprocess.CalledProcessError:
+            return True, None
+        try:
+            raw = self._tmux(
+                "list-panes", "-t", self.tmux_name, "-F", "#{pane_dead} #{pane_dead_status}"
+            ).strip()
+            if raw:
+                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                if lines:
+                    parts = lines[0].split()
+                    if parts and parts[0] == "1":
+                        rc: int | None = None
+                        if len(parts) >= 2:
+                            with contextlib.suppress(ValueError):
+                                rc = int(parts[1])
+                        return True, rc
+        except Exception:
+            pass
+        if self.has_live_agent() is False:
+            return True, None
+        return False, None
+
+    def _capture_full_scrollback_safe(self) -> str:
+        """使用 ``tmux capture-pane -p -S -`` 读取完整回滚区，避免顶部报错被帮助文本顶出可见屏。"""
+        try:
+            return self.capture_pane(full=True)
+        except Exception:
+            return self._last_pane or ""
+
+    def _read_cold_start_baseline(self, spec: ColdStartSpec) -> Any:
+        if spec.transcript_baseline is not None:
+            try:
+                return spec.transcript_baseline(self)
+            except Exception:
+                return None
+        return self._current_transcript_size()
+
+    def _is_cold_start_advanced(self, spec: ColdStartSpec, baseline: Any, current: Any) -> bool:
+        if spec.has_transcript_advanced is not None:
+            try:
+                return bool(spec.has_transcript_advanced(self, baseline, current))
+            except Exception:
+                return False
+        if isinstance(baseline, int) and isinstance(current, int):
+            return current > baseline
+        if baseline is None and isinstance(current, int):
+            return current > 0
+        return current is not None and baseline is not None and current != baseline
+
+    def open_with_initial_prompt(
+        self,
+        prompt: str,
+        *,
+        require_existing_session: bool = False,
+        on_launched: Callable[[], None] | None = None,
+    ) -> tuple[str | None, str]:
+        """冷启动首句直传主流程：前置存在性硬校验 → 通用短载体压缩 → 原子拉起 → 有界确认窗与三条件静默回退。
+
+        返回 ``(baseline_marker, pre_snapshot)`` 供后续进入完成轮询；若确认窗内失败则清理
+        半死窗格并抛出结构化 ``TmuxSendError``（或内部 ``_ColdStartFallbackRequested``）。
+        """
+        spec = self.driver.cold_start_spec
+        if spec is None:
+            raise RuntimeError(
+                f"driver {self.driver.agent_type!r} has no cold_start_spec"
+            )
+
+        # 1. 启动前存在性硬校验（恢复既有会话缺失时严禁放行给 CLI 静默新建）
+        must_exist = bool(
+            require_existing_session
+            or (self.native_session_id and not self.driver.accepts_session_id)
+        )
+        if must_exist and spec.verify_resume_target_exists is not None:
+            check_ctx = LaunchCtx(
+                cwd=self.cwd,
+                session_id=self.session_id,
+                native_session_id=self.native_session_id,
+                model=self.model,
+                env=dict(self.env),
+                require_existing_session=True,
+            )
+            if not spec.verify_resume_target_exists(check_ctx):
+                self.status = "dead"
+                raise TmuxSendError(
+                    self.session_id,
+                    "原会话记录已不存在或无法读取，无法恢复该会话。",
+                    tmux_name=self.tmux_name,
+                    error_kind="session_record_missing",
+                )
+
+        # 2. 通用短载体落盘压缩（保留驱动可选定制钩子）
+        prep_ctx = LaunchCtx(
+            cwd=self.cwd,
+            session_id=self.session_id,
+            native_session_id=self.native_session_id,
+            model=self.model,
+            env=dict(self.env),
+            initial_prompt=prompt,
+            require_existing_session=must_exist,
+        )
+        if spec.prepare_prompt is not None:
+            prepared_prompt = spec.prepare_prompt(prompt, prep_ctx)
+        else:
+            prepared_prompt = prepare_cold_start_prompt(
+                prompt,
+                agent_type=self.driver.agent_type,
+                session_id=self.session_id,
+            )
+
+        # 3. 启动前锚定原生转录基线与完成探针基线
+        baseline = self._read_cold_start_baseline(spec)
+        baseline_marker: str | None = None
+        if self.driver.completion_probe is not None:
+            with contextlib.suppress(Exception):
+                pre = self.driver.completion_probe(self)
+                baseline_marker = pre.marker if pre else None
+
+        # 4. 原子拉起带首句参数的 tmux 会话（确认窗内开启 remain-on-exit 以防即刻退出丢回滚区）
+        start = self._clock()
+        self._prepare_and_spawn(
+            initial_prompt=prepared_prompt,
+            require_existing_session=must_exist,
+            remain_on_exit=True,
+        )
+
+        # 合并启动若服务新建会话，进程带首句拉起后立即发射 claiming，防前端 90s launching 超时误杀
+        if on_launched is not None:
+            with contextlib.suppress(Exception):
+                on_launched()
+
+        # 5. 有界确认窗轮询：转录推进 + 进程存活 / 全回滚区三条件静默回退 / 阻断分流
+        confirm_deadline = start + max(0.0, float(spec.confirm_window_s))
+        hook_state: dict[str, Any] = {
+            "prepared_prompt": prepared_prompt,
+            "raw_prompt": prompt,
+        }
+        block_streak = 0
+        last_visible_pane = ""
+
+        while True:
+            now = self._clock()
+            dead, exit_code = self._pane_dead_status()
+            if dead:
+                full_scrollback = self._capture_full_scrollback_safe()
+                with contextlib.suppress(Exception):
+                    self.close()
+                self.status = "dead"
+                cur_baseline = self._read_cold_start_baseline(spec)
+                advanced = self._is_cold_start_advanced(spec, baseline, cur_baseline)
+
+                # TC-4a：会话记录缺失绝对禁止静默回退，直接映射 409 session_record_missing
+                if _matches_any_pattern(full_scrollback, spec.missing_session_patterns):
+                    raise TmuxSendError(
+                        self.session_id,
+                        "原会话记录已不存在或无法读取，请新建任务继续。",
+                        tmux_name=self.tmux_name,
+                        tail=_pane_tail(full_scrollback),
+                        error_kind="session_record_missing",
+                    )
+
+                # 全回滚区三条件静默回退闸门（仅当三条件全部成立才允许单次静默降级 fallback）
+                cond1_fast_nonzero = (now - start) <= spec.fallback_exit_window_s and (
+                    exit_code is None or exit_code != 0
+                )
+                cond2_unsupported_flag = _matches_any_pattern(
+                    full_scrollback, spec.unsupported_flag_patterns
+                )
+                cond3_zero_transcript_change = (not advanced) and (
+                    baseline is not None or spec.transcript_baseline is None
+                )
+                if cond1_fast_nonzero and cond2_unsupported_flag and cond3_zero_transcript_change:
+                    mark_cold_start_downgraded(self.driver)
+                    raise _ColdStartFallbackRequested(full_scrollback)
+
+                if _matches_any_pattern(full_scrollback, spec.startup_block_patterns):
+                    raise TmuxSendError(
+                        self.session_id,
+                        "代理需要先完成登录授权或确认目录信任，请完成授权后再试。",
+                        tmux_name=self.tmux_name,
+                        tail=_pane_tail(full_scrollback),
+                        error_kind="startup_auth_or_trust_blocked",
+                    )
+
+                raise TmuxSendError(
+                    self.session_id,
+                    "代理进程启动后立即退出，请重试或查看服务日志后再试。",
+                    tmux_name=self.tmux_name,
+                    tail=_pane_tail(full_scrollback),
+                    error_kind="startup_process_exited",
+                )
+
+            pane = ""
+            try:
+                pane = self.capture_pane()
+                self._last_pane = pane
+                last_visible_pane = pane
+            except Exception:
+                pane = last_visible_pane
+
+            # 优先核验原生转录基线推进（首句已确定落地）
+            cur_baseline = self._read_cold_start_baseline(spec)
+            if self._is_cold_start_advanced(spec, baseline, cur_baseline):
+                with contextlib.suppress(Exception):
+                    self._tmux("set-option", "-t", self.tmux_name, "remain-on-exit", "off")
+                self.status = "ready"
+                self.adopted = False
+                self.last_active_at = datetime.now(UTC)
+                self.consume_cold_start_exemption()
+                return baseline_marker, pane
+
+            # 启动窗内若明确命中缺失会话提示（如 CLI 不退出仅告警的场景）
+            if pane and _matches_any_pattern(pane, spec.missing_session_patterns):
+                with contextlib.suppress(Exception):
+                    self.close()
+                self.status = "dead"
+                raise TmuxSendError(
+                    self.session_id,
+                    "原会话记录已不存在或无法读取，请新建任务继续。",
+                    tmux_name=self.tmux_name,
+                    tail=_pane_tail(pane),
+                    error_kind="session_record_missing",
+                )
+
+            # 启动窗内命中鉴权登录墙 / 目录信任 / 危险模式 / API Key / Codex 四选一目录模态
+            busy_now = False
+            if pane and self.driver.is_busy is not None:
+                with contextlib.suppress(Exception):
+                    busy_now = bool(self.driver.is_busy(pane))
+            if (
+                pane
+                and not busy_now
+                and _matches_any_pattern(pane, spec.startup_block_patterns)
+            ):
+                block_streak += 1
+                if block_streak >= 2:
+                    with contextlib.suppress(Exception):
+                        self.close()
+                    self.status = "dead"
+                    raise TmuxSendError(
+                        self.session_id,
+                        "代理需要先完成登录授权或确认目录信任，请完成授权后再试。",
+                        tmux_name=self.tmux_name,
+                        tail=_pane_tail(pane),
+                        error_kind="startup_auth_or_trust_blocked",
+                    )
+            else:
+                block_streak = 0
+
+            # 驱动级确认窗内钩子（如 OpenCode 四条件唯一单键 Enter 状态机）
+            if spec.post_launch_poll_hook is not None and pane:
+                with contextlib.suppress(Exception):
+                    spec.post_launch_poll_hook(self, pane, baseline, now, hook_state)
+
+            if now >= confirm_deadline:
+                # 截止瞬间最后复核一次转录，避免恰好卡边误报
+                final_baseline = self._read_cold_start_baseline(spec)
+                if self._is_cold_start_advanced(spec, baseline, final_baseline):
+                    with contextlib.suppress(Exception):
+                        self._tmux("set-option", "-t", self.tmux_name, "remain-on-exit", "off")
+                    self.status = "ready"
+                    self.adopted = False
+                    self.last_active_at = datetime.now(UTC)
+                    self.consume_cold_start_exemption()
+                    return baseline_marker, pane
+                with contextlib.suppress(Exception):
+                    self.close()
+                self.status = "dead"
+                raise TmuxSendError(
+                    self.session_id,
+                    "冷启动首句投喂未落地：确认窗内未检测到会话记录推进，已停止且未重发。",
+                    tmux_name=self.tmux_name,
+                    tail=_pane_tail(pane),
+                    error_kind="submit_unconfirmed",
+                )
+
+            self._sleep(self._poll_interval_s)
+
+    def await_cold_start_turn(
+        self,
+        prompt: str,
+        *,
+        baseline_marker: str | None,
+        pre_snapshot: str,
+        timeout_s: float | None = None,
+    ) -> TurnResult:
+        """在冷启动首句已确认落地后，接续进入统一完成轮询并产出归一化 TurnResult。"""
+        start = self._clock()
+        started_wall = datetime.now()
+        self._in_flight = True
+        self.status = "busy"
+        try:
+            return self._poll_turn_completion(
+                prompt,
+                start=start,
+                started_wall=started_wall,
+                timeout_s=timeout_s,
+                pre_snapshot=pre_snapshot,
+                baseline_marker=baseline_marker,
+            )
+        except _SessionVanished as vanished:
+            self.status = "dead"
+            self.last_active_at = datetime.now(UTC)
+            duration_ms = max(0, int((self._clock() - start) * 1000))
+            ended_wall = datetime.now()
+            if duration_ms > 0 and ended_wall <= started_wall:
+                ended_wall = started_wall + timedelta(milliseconds=duration_ms)
+            tail = "\n".join(vanished.last_pane.splitlines()[-20:])
+            note = (
+                f"tmux session {self.tmux_name!r} disappeared mid-turn; "
+                "the agent process is gone and this turn produced no answer."
+            )
+            if tail:
+                note = f"{note}\n--- last pane ---\n{tail}"
+            return TurnResult(
+                text=note,
+                raw_delta=vanished.last_pane,
+                status="error",
+                duration_ms=duration_ms,
+                started_at=started_wall,
+                ended_at=ended_wall,
+                canonical_session_id=self.canonical_session_id(),
+                tmux_name=self.tmux_name,
+            )
+        except Exception:
+            if self.status == "busy":
+                self.status = "idle"
+                self.last_active_at = datetime.now(UTC)
+            raise
+        finally:
+            self._in_flight = False
 
     def _current_transcript_size(self) -> int | None:
         """查询当前会话转录文件大小（字节），用于检测冷启动后是否已发生外部/并发写入。"""
@@ -1437,6 +1894,26 @@ class TmuxAgentSession:
             with contextlib.suppress(Exception):
                 on_submitted()
 
+        return self._poll_turn_completion(
+            prompt,
+            start=start,
+            started_wall=started_wall,
+            timeout_s=timeout_s,
+            pre_snapshot=pre_snapshot,
+            baseline_marker=baseline_marker,
+        )
+
+    def _poll_turn_completion(
+        self,
+        prompt: str,
+        *,
+        start: float,
+        started_wall: datetime,
+        timeout_s: float | None,
+        pre_snapshot: str,
+        baseline_marker: str | None,
+    ) -> TurnResult:
+        probe = self.driver.completion_probe
         # 轮询直到本轮答完 / 撞上 needs_input 门（认证墙、权限门、澄清门）/ 超时。
         needs_input = self.driver.needs_input_signal
         # ok 判定：有探针时优先采信 JSONL 权威信号（marker 须推进过 baseline 才算

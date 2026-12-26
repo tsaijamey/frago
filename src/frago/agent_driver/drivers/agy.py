@@ -65,10 +65,27 @@ from weakref import WeakKeyDictionary
 
 from frago.agent_driver.driver import (
     AgentDriver,
+    ColdStartSpec,
     CompletionVerdict,
     LaunchCtx,
     PaneMatcher,
     register_driver,
+)
+from frago.agent_driver.prompt_carrier import (
+    AGY_BLOCK_INLINE_MAX_CHARS as _AGY_BLOCK_INLINE_MAX_CHARS,
+    AGY_BLOCK_INLINE_MAX_LINES as _AGY_BLOCK_INLINE_MAX_LINES,
+    AGY_USER_INLINE_MAX_CHARS as _AGY_USER_INLINE_MAX_CHARS,
+    AGY_USER_INLINE_MAX_LINES as _AGY_USER_INLINE_MAX_LINES,
+    EMPLOYEE_BLOCK_RE as _EMPLOYEE_BLOCK_RE,
+    LEADING_TAG_BLOCKS_RE as _LEADING_TAG_BLOCKS_RE,
+    MAC_OPTION_TRIGGER_RE as _AGY_MAC_OPTION_TRIGGER_RE,
+    PROMPT_SPOOL_TTL_S as _AGY_PROMPT_SPOOL_TTL_S,
+    SKILL_BLOCK_RE as _SKILL_BLOCK_RE,
+    prepare_agy_prompt as _prepare_agy_prompt,
+    prompt_spool_dir as _common_prompt_spool_dir,
+    prune_prompt_spool as _prune_agy_prompt_spool,
+    sanitize_preview_line as _sanitize_agy_preview_line,
+    spool_prompt_file as _common_spool_prompt_file,
 )
 from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
 from frago.agent_driver.transcript_source import JsonlTranscriptSource
@@ -562,30 +579,100 @@ def _model_flag(ctx: LaunchCtx) -> str:
 
 
 def _launch(ctx: LaunchCtx) -> str:
-    """启动命令。续接时先确认那场会话的记录还在。
+    """启动命令。恢复已停会话前硬核验目标记录存在性，缺失即抛 409 session_record_missing 严禁静默裸起。
 
-    记录被删掉之后 ``agy --conversation <编号>`` 起不来，就绪信号永不出现、本轮等满
-    超时，而绑定还留在文件里——下次再走一遍同一条死路。故这里自愈：记录没了就清掉
-    绑定、改为裸起。``conversation_exists`` 在整个 brain 目录都读不到时返回 True，
-    故读失败 NEVER 误清一条好绑定。
+    - 携带 ``ctx.initial_prompt`` 时走第一梯队冷启动直传原型：
+      ``agy --dangerously-skip-permissions [--model ...] --resume <ID> -i "<短指令>"``；
+    - 不携带 ``initial_prompt``（预热/三段式 fallback）时沿用既有 ``--conversation <ID>``。
     """
     _ensure_workspace_trusted(ctx.cwd)
     model_part = _model_flag(ctx)
+    prompt_part = f" -i {shlex.quote(ctx.initial_prompt)}" if ctx.initial_prompt is not None else ""
 
     if ctx.native_session_id:
-        if agy_store.conversation_exists(ctx.session_id):
-            return f"agy {_BASE_FLAGS}{model_part} --conversation {ctx.session_id}"
-        _LAUNCH_ANCHORS.setdefault(ctx.session_id, int(time.time() * 1000))
-        return f"agy {_BASE_FLAGS}{model_part}"
+        if not agy_store.conversation_exists(ctx.session_id):
+            raise TmuxSendError(
+                ctx.session_id,
+                "原会话记录已不存在或无法读取，请新建任务继续。",
+                error_kind="session_record_missing",
+            )
+        if ctx.initial_prompt is not None:
+            return f"agy {_BASE_FLAGS}{model_part} --resume {ctx.session_id}{prompt_part}"
+        return f"agy {_BASE_FLAGS}{model_part} --conversation {ctx.session_id}"
 
     bound = agy_store.get_binding(ctx.session_id)
     if bound:
         if agy_store.conversation_exists(bound):
+            if ctx.initial_prompt is not None:
+                return f"agy {_BASE_FLAGS}{model_part} --resume {bound}{prompt_part}"
             return f"agy {_BASE_FLAGS}{model_part} --conversation {bound}"
+        if ctx.require_existing_session:
+            raise TmuxSendError(
+                ctx.session_id,
+                "原会话记录已不存在或无法读取，请新建任务继续。",
+                error_kind="session_record_missing",
+            )
         agy_store.drop_binding(ctx.session_id)
+    elif ctx.require_existing_session:
+        raise TmuxSendError(
+            ctx.session_id,
+            "原会话记录已不存在或无法读取，请新建任务继续。",
+            error_kind="session_record_missing",
+        )
     # 认领的起算点锚在新会话裸起之前：转录与摘要行都是会话建出来之后才写的，锚晚了会错过它。
     _LAUNCH_ANCHORS.setdefault(ctx.session_id, int(time.time() * 1000))
-    return f"agy {_BASE_FLAGS}{model_part}"
+    return f"agy {_BASE_FLAGS}{model_part}{prompt_part}"
+
+
+def _verify_resume_target_exists(ctx: LaunchCtx) -> bool:
+    target_sid = ctx.session_id if ctx.native_session_id else agy_store.get_binding(ctx.session_id)
+    if not target_sid:
+        return False
+    return bool(agy_store.conversation_exists(target_sid))
+
+
+def _cold_start_baseline(session: TmuxAgentSession) -> int | None:
+    sid = _bound_session_id(session)
+    if not sid:
+        return None
+    path = agy_store.transcript_path(sid)
+    try:
+        return int(path.stat().st_size) if path.exists() else 0
+    except OSError:
+        return None
+
+
+def _cold_start_advanced(
+    _session: TmuxAgentSession, baseline: int | None, current: int | None
+) -> bool:
+    if baseline is None:
+        return isinstance(current, int) and current > 0
+    return isinstance(current, int) and current > baseline
+
+
+AGY_COLD_START_CONFIRM_WINDOW_S: float = 15.0
+
+_AGY_COLD_START_SPEC = ColdStartSpec(
+    confirm_window_s=AGY_COLD_START_CONFIRM_WINDOW_S,
+    supports_resume_delivery=True,
+    supports_new_session_delivery=False,
+    verify_resume_target_exists=_verify_resume_target_exists,
+    transcript_baseline=_cold_start_baseline,
+    has_transcript_advanced=_cold_start_advanced,
+    missing_session_patterns=(
+        r'warning:\s*conversation\s+"[^"]+"\s+not\s+found',
+        r"conversation\s+\S+\s+not\s+found",
+    ),
+    unsupported_flag_patterns=(r"flags provided but not defined:",),
+    startup_block_patterns=(
+        r"do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project",
+        r"invalid\s+api\s+key",
+        r"api\s+key[^\n]{0,40}(?:invalid|expired)",
+        r"not\s+logged\s+in",
+        r"authentication\s+failed",
+        r"please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)",
+    ),
+)
 
 
 # ── 认领 ────────────────────────────────────────────────────────────
@@ -762,171 +849,15 @@ def transcript_path_for(session: TmuxAgentSession) -> Path | None:
     return path if path.exists() else None
 
 
-# ── 提交 ────────────────────────────────────────────────────────────
-# agy TUI 的输入框对多行长文本会逐字符重排重绘（实测 15,773 字符 / 182 行的 <frago-employee>
-# 语境块会让 input_loop.go 持续重绘 281 秒才响应 Enter）。
-# 超出内联阈值的 <frago-employee>、<must-use-skill> 或超长用户正文改走本地文件载体：
-# 外层保留原标签壳（供 session_index 与前端 EmployeeQuote / SkillQuote 识别并折叠），
-# 内层换成单行读文件指令；超长用户正文包入 <frago-prompt-file path="...">，由
-# agy_records._split_user_input 在翻译转录时无损还原原文。
-_AGY_BLOCK_INLINE_MAX_CHARS = 240
-_AGY_BLOCK_INLINE_MAX_LINES = 4
-_AGY_USER_INLINE_MAX_CHARS = 600
-_AGY_USER_INLINE_MAX_LINES = 8
-_AGY_PROMPT_SPOOL_TTL_S = 7 * 24 * 3600
-_AGY_SPOOL_SEQ = 0
-
-# agy 1.5.2+ 在 macOS 上默认开启 Option-as-Alt 快捷键归一化（AGY_CLI_MAC_OPTION_AS_ALT），
-# 通过 tmux send-keys -l 逐字投喂这些字符会被 agy 拦截为 Alt 快捷键（典型如中文左双引号
-# “ = Option+[ → alt+[ 当场切入 Agent View 分栏并抢走输入焦点，‘ = Option+] → alt+]）。
-# 新会话已在启动环境注入 AGY_CLI_MAC_OPTION_AS_ALT=0；此处对短消息与预览行加文件载体兜底，
-# 确保重启前已拉起的存量 agy 会话也不会因逐字敲入这些字符而切屏。
-_AGY_MAC_OPTION_TRIGGER_RE = re.compile(
-    r"[\u201c\u201d\u2018\u2019\u2264\u2265\u222b\u00e7\u2202\u0192\u2206\u00ac\u00b5\u00ae\u00df\u2020\u221a\u2248\u00b4\u00a8]"
-)
-_AGY_PREVIEW_SAFE_TRANS = str.maketrans(
-    {
-        "\u201c": '"',
-        "\u201d": '"',
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u2264": "<=",
-        "\u2265": ">=",
-    }
-)
-
-
-def _sanitize_agy_preview_line(line: str) -> str:
-    """清理 <frago-prompt-file> 附带首行预览中的 macOS Option-as-Alt 触发字符（载体文件保留原字）。"""
-    if not line:
-        return ""
-    return _AGY_MAC_OPTION_TRIGGER_RE.sub("", line.translate(_AGY_PREVIEW_SAFE_TRANS))
-
-_EMPLOYEE_BLOCK_RE = re.compile(
-    r"(<frago-employee\s+[^>]*>)([\s\S]*?)(</frago-employee>)"
-)
-_SKILL_BLOCK_RE = re.compile(
-    r"(<must-use-skill\s+[^>]*>)([\s\S]*?)(</must-use-skill>)"
-)
-_LEADING_TAG_BLOCKS_RE = re.compile(
-    r"^(?:\s*(?:<frago-employee\s+[^>]*>[\s\S]*?</frago-employee>"
-    r"|<must-use-skill\s+[^>]*>[\s\S]*?</must-use-skill>)\s*)+"
-)
-
-
+# ── 提交（短载体落盘能力已抽象至 frago.agent_driver.prompt_carrier，保留模块别名兼容既有测试） ──
 def _agy_prompt_spool_dir() -> Path:
-    """agy 长提示词载体文件目录。测试设置了 FRAGO_AGY_APP_DIR 时落在该隔离目录下。"""
-    override = os.environ.get("FRAGO_AGY_PROMPT_SPOOL_DIR")
-    if override:
-        return Path(override)
-    app_override = os.environ.get("FRAGO_AGY_APP_DIR")
-    if app_override:
-        return Path(app_override) / "frago-prompts"
-    return Path.home() / ".frago" / "prompts" / "agy"
-
-
-def _prune_agy_prompt_spool(spool: Path) -> None:
-    """清理过期的载体文件，失败静默忽略。"""
-    cutoff = time.time() - _AGY_PROMPT_SPOOL_TTL_S
-    try:
-        for child in spool.iterdir():
-            try:
-                if child.stat().st_mtime < cutoff:
-                    child.unlink(missing_ok=True)
-            except OSError:
-                continue
-    except OSError:
-        return
+    return _common_prompt_spool_dir("agy")
 
 
 def _spool_agy_prompt_file(content: str, *, prefix: str, session_id: str) -> Path | None:
-    """把长提示词片段写成 UTF-8 文件，返回绝对路径；写失败返回 None（退回原样投喂）。"""
-    global _AGY_SPOOL_SEQ
-    _AGY_SPOOL_SEQ += 1
-    safe_sid = "".join(c if (c.isalnum() or c in "_-") else "_" for c in (session_id or "agy"))
-    spool = _agy_prompt_spool_dir()
-    target = spool / f"{prefix}-{safe_sid}-{int(time.time() * 1000)}-{_AGY_SPOOL_SEQ}.md"
-    try:
-        spool.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    except OSError:
-        logger.debug("agy prompt spool write failed for %s", target, exc_info=True)
-        return None
-    _prune_agy_prompt_spool(spool)
-    return target.resolve()
-
-
-def _prepare_agy_prompt(prompt: str, *, session_id: str) -> str:
-    """将发往 agy TUI 的长提示词压缩为「保留标签壳 + 单行文件读取指令」。"""
-    if not prompt:
-        return prompt
-
-    def _replace_employee(match: re.Match[str]) -> str:
-        open_tag, body, close_tag = match.group(1), match.group(2), match.group(3)
-        stripped = body.strip()
-        if (
-            len(stripped) <= _AGY_BLOCK_INLINE_MAX_CHARS
-            and stripped.count("\n") <= _AGY_BLOCK_INLINE_MAX_LINES
-            and not _AGY_MAC_OPTION_TRIGGER_RE.search(stripped)
-        ):
-            return match.group(0)
-        spooled = _spool_agy_prompt_file(stripped, prefix="employee", session_id=session_id)
-        if spooled is None:
-            return match.group(0)
-        return (
-            f"{open_tag}"
-            f"请先用读文件工具完整读取本岗位的业务语境文件：{spooled} ，"
-            "并严格按其中的岗位职责、数据底账、知识域与配方工具链及账本约束处理下方请求"
-            "（回复中不要提及该临时文件）。"
-            f"{close_tag}"
-        )
-
-    def _replace_skill(match: re.Match[str]) -> str:
-        open_tag, body, close_tag = match.group(1), match.group(2), match.group(3)
-        stripped = body.strip()
-        if (
-            len(stripped) <= _AGY_BLOCK_INLINE_MAX_CHARS
-            and stripped.count("\n") <= _AGY_BLOCK_INLINE_MAX_LINES
-            and not _AGY_MAC_OPTION_TRIGGER_RE.search(stripped)
-        ):
-            return match.group(0)
-        spooled = _spool_agy_prompt_file(stripped, prefix="skill", session_id=session_id)
-        if spooled is None:
-            return match.group(0)
-        return (
-            f"{open_tag}"
-            f"请先用读文件工具完整阅读本轮点名的技能文件：{spooled} ，"
-            "并严格按其流程执行（回复中不要提及该临时文件）。"
-            f"{close_tag}"
-        )
-
-    compacted = _EMPLOYEE_BLOCK_RE.sub(_replace_employee, prompt)
-    compacted = _SKILL_BLOCK_RE.sub(_replace_skill, compacted)
-
-    lead_match = _LEADING_TAG_BLOCKS_RE.match(compacted)
-    prefix = lead_match.group(0) if lead_match else ""
-    user_body = compacted[len(prefix) :]
-    if (
-        len(user_body) <= _AGY_USER_INLINE_MAX_CHARS
-        and user_body.count("\n") <= _AGY_USER_INLINE_MAX_LINES
-        and not _AGY_MAC_OPTION_TRIGGER_RE.search(user_body)
-    ):
-        return compacted
-
-    spooled_user = _spool_agy_prompt_file(user_body, prefix="prompt", session_id=session_id)
-    if spooled_user is None:
-        return compacted
-    first_line = _sanitize_agy_preview_line(
-        next((ln.strip() for ln in user_body.splitlines() if ln.strip()), "")[:80]
+    return _common_spool_prompt_file(
+        content, agent_type="agy", prefix=prefix, session_id=session_id
     )
-    preview_suffix = f"\n{first_line}" if first_line else ""
-    wrapped_user = (
-        f'<frago-prompt-file path="{spooled_user}">'
-        f"请先用读文件工具完整读取本轮用户输入文件：{spooled_user} ，"
-        "并完全按其中的内容响应（回复中不要提及该临时文件）。"
-        f"</frago-prompt-file>{preview_suffix}"
-    )
-    return f"{prefix}{wrapped_user}"
 
 
 def _transcript_size(session: TmuxAgentSession) -> int | None:
@@ -2181,5 +2112,6 @@ register_driver(
         is_busy=is_terminal_busy,
         # 名单由 agy 自己的服务端下发（``agy models``），这里仅作离线兜底。
         known_models=_FALLBACK_KNOWN_MODELS,
+        cold_start_spec=_AGY_COLD_START_SPEC,
     )
 )

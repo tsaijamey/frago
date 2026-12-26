@@ -114,15 +114,13 @@ def test_runs_on_kernel_contract() -> None:
 
 
 def test_registered_drivers_have_facets_and_probes() -> None:
-    from frago.agent_driver.drivers.claude import CLAUDE_DRIVER
-
     drivers = registered_drivers()
-    assert "claude" not in drivers
+    assert "claude" in drivers
     assert "agy" in drivers
     assert "codex" in drivers
     assert "opencode" in drivers
 
-    claude_driver = CLAUDE_DRIVER
+    claude_driver = load_driver("claude")
     assert claude_driver.awaiting_input is not None
     assert callable(claude_driver.awaiting_input)
     assert claude_driver.facets.awaiting_input_probe.awaiting_input is not None

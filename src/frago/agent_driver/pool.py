@@ -34,6 +34,7 @@ from frago.agent_driver.tmux_session import (
     TmuxAgentSession,
     TmuxRunner,
     TurnResult,
+    _ColdStartFallbackRequested,
 )
 
 logger = logging.getLogger(__name__)
@@ -191,35 +192,65 @@ class WarmSessionPool:
         env: dict[str, str] | None = None,
         model: str | None = None,
         origin: Literal["human", "worker"] | None = None,
+        require_existing_session: bool = False,
     ) -> TmuxAgentSession:
-        # 别名先翻成真实键：认领来的原生编号与新建时那个把手指的是同一个 TUI，
-        # 不翻的话这里会为同一场会话再起一个 tmux（见 ``alias``）。
+        session, _ = self._acquire_internal(
+            agent_type,
+            session_id,
+            cwd,
+            native_session_id=native_session_id,
+            conv_key=conv_key,
+            resume_hook=resume_hook,
+            env=env,
+            model=model,
+            origin=origin,
+            require_existing_session=require_existing_session,
+            initial_prompt=None,
+            on_stage=None,
+        )
+        return session
+
+    def _acquire_internal(
+        self,
+        agent_type: str,
+        session_id: str,
+        cwd: str,
+        *,
+        native_session_id: bool = False,
+        conv_key: str | None = None,
+        resume_hook: ResumeHook | None = None,
+        env: dict[str, str] | None = None,
+        model: str | None = None,
+        origin: Literal["human", "worker"] | None = None,
+        require_existing_session: bool = False,
+        initial_prompt: str | None = None,
+        on_stage: Callable[[str], None] | None = None,
+    ) -> tuple[TmuxAgentSession, tuple[str | None, str] | None]:
+        """取活会话，或对符合本体契约的冷启动执行「带首句直传拉起 + 三条件单次静默回退」。
+
+        返回值二元组 ``(session, cold_start_turn_anchor)``：
+        - ``cold_start_turn_anchor`` 非 None 时表示首句已通过冷启动直传确认落地，调用方直接
+          进入完成轮询（不再重复 ``session.send``）；
+        - ``cold_start_turn_anchor`` 为 None 时表示复用热会话、接管孤儿会话，或走三段式
+          ``open()``（含命中三条件静默回退后自动降级至 ``open()``）。
+        """
         flight_key = self._key(session_id)
         with self._single_flight(flight_key):
-            # 单飞锁内二次解析与 double-check：防止并发冷启动撞名或后写覆盖先写。
             with self._lock:
                 canonical_key = self._aliases.get(session_id, session_id)
                 existing = self._sessions.get(canonical_key)
             if existing is not None:
-                # 两问都要问：tmux 窗口在不在，以及里面那个 agent 还活着没有。只问前一个
-                # 会把"agent 退了、只剩 shell 壳"当成活会话复用——话打进去落在 shell 提示符
-                # 上，探针等不到任何东西，这一轮永久静默。
-                #
-                # 判据取 ``is not False``：只有**明确看见前台是 shell** 才丢弃。问不出来
-                # （tmux 这一拍不答）当成还活着——这是一场本进程自己起、一直在驱动的会话，
-                # 为一次瞬时查询失败把它杀了重建，正是要消灭的那种浪费。
                 if existing.is_alive() and existing.has_live_agent() is not False:
                     if origin is not None and existing.origin is None:
                         existing.origin = origin
                     with self._lock:
                         if self._sessions.get(canonical_key) is existing:
-                            self._sessions.move_to_end(canonical_key)  # 标记最近使用
+                            self._sessions.move_to_end(canonical_key)
                             if self._protect_grace_s > 0:
                                 self._protected_until[canonical_key] = (
                                     self._clock() + self._protect_grace_s
                                 )
-                    return existing
-                # 探测到崩溃 → 丢弃，走重建（可 resume 恢复）。
+                    return existing, None
                 with self._lock:
                     if self._sessions.get(canonical_key) is existing:
                         del self._sessions[canonical_key]
@@ -240,7 +271,6 @@ class WarmSessionPool:
                 model=model,
                 origin=origin,
             )
-            # 若该会话已绑定原生编号且对应别名已在池中存活，直接复用既有句柄。
             bound_id = session.bound_native_session_id()
             if bound_id and bound_id != canonical_key:
                 with self._lock:
@@ -259,31 +289,49 @@ class WarmSessionPool:
                                 self._protected_until[bound_key] = (
                                     self._clock() + self._protect_grace_s
                                 )
-                    return bound_existing
+                    return bound_existing, None
 
-            # 内存池不认识这场会话，但同名 tmux 会话可能还在——服务重启就是这个状态：
-            # 池随进程没了，而 tmux 是独立守护进程，一场都不会跟着死。
-            #
-            # 这时**先问它里面那个 agent 还活着没有**，再决定接管还是重建：
-            #
-            # - 还活着 → **接管**。它就是这场会话本人（会话名由同一个编号派生），上下文
-            #   原样在那个 TUI 里。杀掉再 ``--resume`` 得到的是同一段上下文，代价却是十几
-            #   秒冷启动，而且它要是正干着活，那一轮的工具调用与后台 worker 一起丢——
-            #   人只会看到"它怎么从头开始了"。健康的会话 NEVER 杀了重来。
-            # - 只剩一个 shell 壳（agent 早退了）→ 清掉重建。直接 new-session 会撞名 exit 1，
-            #   而那个壳里的上下文也确实不存在了。
             if session.is_alive():
-                # 这里判据取 ``is True``：只有**明确看见 agent 还在跑**才接管。这一场不是
-                # 本进程起的，问不出来就等于不知道那个窗口里现在是什么——宁可多花十几秒
-                # 重建，也不能把用户的话打进一个没人接的窗口然后静默到超时。
                 if session.has_live_agent() is True:
                     self._adopt(session)
-                    return self._insert_and_trigger_evict(session, canonical_key)
+                    return self._insert_and_trigger_evict(session, canonical_key), None
                 self._safe_close(session)
-            session.open()
+
+            # 仅对非借住、已停冷启动且携带首句、且驱动本体声明 cold_start_prompt_delivery == native
+            # 启用冷启动直传；若命中三条件静默回退闸门，单次降级至三段式 open() + send()。
+            if (
+                resume_hook is None
+                and initial_prompt is not None
+                and session.can_use_cold_start_delivery(
+                    initial_prompt,
+                    require_existing_session=require_existing_session,
+                )
+            ):
+                try:
+                    anchor = session.open_with_initial_prompt(
+                        initial_prompt,
+                        require_existing_session=require_existing_session,
+                        on_launched=(
+                            (lambda: on_stage("claiming")) if on_stage is not None else None
+                        ),
+                    )
+                    registered = self._insert_and_trigger_evict(session, canonical_key)
+                    return registered, anchor
+                except _ColdStartFallbackRequested:
+                    logger.info(
+                        "cold-start prompt delivery silently downgraded to 3-stage fallback "
+                        "(agent=%s, session=%s)",
+                        agent_type,
+                        canonical_key,
+                    )
+
+            if require_existing_session:
+                session.open(require_existing_session=True)
+            else:
+                session.open()
             if resume_hook is not None:
                 resume_hook(session)
-            return self._insert_and_trigger_evict(session, canonical_key)
+            return self._insert_and_trigger_evict(session, canonical_key), None
 
     def _insert_and_trigger_evict(
         self, session: TmuxAgentSession, session_id: str
@@ -324,6 +372,41 @@ class WarmSessionPool:
             with self._lock:
                 self._aliases[bound_id] = session_id
 
+    def acquire_or_cold_start_submit(
+        self,
+        agent_type: str,
+        session_id: str,
+        cwd: str,
+        prompt: str,
+        *,
+        native_session_id: bool = False,
+        conv_key: str | None = None,
+        env: dict[str, str] | None = None,
+        model: str | None = None,
+        origin: Literal["human", "worker"] | None = None,
+        require_existing_session: bool = False,
+    ) -> tuple[TmuxAgentSession, bool]:
+        """给 ``submit_when_idle`` 使用：冷启动且具备 native 能力时直接带首句启动并确认落地。
+
+        返回 ``(session, already_landed)``：
+        - ``already_landed=True`` 表示冷启动首句已通过有界确认窗确认写入原生转录，无需再次敲字；
+        - ``already_landed=False`` 表示复用了热会话或已降级为三段式 ``open()``，需由调用方按热会话投喂。
+        """
+        session, cold_anchor = self._acquire_internal(
+            agent_type,
+            session_id,
+            cwd,
+            native_session_id=native_session_id,
+            conv_key=conv_key,
+            env=env,
+            model=model,
+            origin=origin,
+            require_existing_session=require_existing_session,
+            initial_prompt=prompt,
+            on_stage=None,
+        )
+        return session, (cold_anchor is not None)
+
     def run(
         self,
         prompt: str,
@@ -339,6 +422,7 @@ class WarmSessionPool:
         model: str | None = None,
         origin: Literal["human", "worker"] | None = None,
         on_stage: Callable[[str], None] | None = None,
+        require_existing_session: bool = False,
     ) -> TurnResult:
         """取活会话 → 投喂一轮；会话保活留待复用。
 
@@ -348,17 +432,45 @@ class WarmSessionPool:
         if on_stage is not None:
             with contextlib.suppress(Exception):
                 on_stage("launching")
-        session = self.acquire(
-            agent_type,
-            session_id,
-            cwd,
-            native_session_id=native_session_id,
-            conv_key=conv_key,
-            resume_hook=resume_hook,
-            env=env,
-            model=model,
-            origin=origin,
+        acquire_overridden = (
+            "acquire" in self.__dict__ or type(self).acquire is not WarmSessionPool.acquire
         )
+        if acquire_overridden:
+            session = self.acquire(
+                agent_type,
+                session_id,
+                cwd,
+                native_session_id=native_session_id,
+                conv_key=conv_key,
+                resume_hook=resume_hook,
+                env=env,
+                model=model,
+                origin=origin,
+            )
+            cold_anchor = None
+        else:
+            session, cold_anchor = self._acquire_internal(
+                agent_type,
+                session_id,
+                cwd,
+                native_session_id=native_session_id,
+                conv_key=conv_key,
+                resume_hook=resume_hook,
+                env=env,
+                model=model,
+                origin=origin,
+                require_existing_session=require_existing_session,
+                initial_prompt=prompt,
+                on_stage=on_stage,
+            )
+        if cold_anchor is not None:
+            baseline_marker, pre_snapshot = cold_anchor
+            return session.await_cold_start_turn(
+                prompt,
+                baseline_marker=baseline_marker,
+                pre_snapshot=pre_snapshot,
+                timeout_s=timeout_s,
+            )
         if on_stage is not None:
             with contextlib.suppress(Exception):
                 on_stage("submitting")

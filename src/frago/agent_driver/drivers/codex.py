@@ -50,6 +50,7 @@ from weakref import WeakKeyDictionary
 
 from frago.agent_driver.driver import (
     AgentDriver,
+    ColdStartSpec,
     CompletionVerdict,
     LaunchCtx,
     PaneMatcher,
@@ -255,6 +256,7 @@ _NEEDS_INPUT = _CodexNeedsInput(
         r"|not\s+logged\s+in|unauthorized|authentication\s+failed"
         r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
         r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)"
+        r"|choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
         rf"|{_LOCK_SCREEN})"
     ),
 )
@@ -363,7 +365,8 @@ def _ensure_workspace_trusted(cwd: str) -> None:
     agent 启动整个打死。走临时文件 + 原子替换，把与 codex 自身写盘撞车的窗口收到最小。
     """
     try:
-        abspath = os.path.abspath(cwd)
+        # 统一对齐 realpath(cwd)，消除 macOS /tmp -> /private/tmp 等软链漂移导致的信任弹窗重现
+        abspath = os.path.realpath(cwd)
         path = _config_path()
         text = ""
         if path.exists():
@@ -397,29 +400,112 @@ def _native_model_flag(ctx: LaunchCtx) -> str:
     return f" -m {shlex.quote(model)}"
 
 
-def _launch(ctx: LaunchCtx) -> str:
-    """启动命令。发 ``resume`` 之前先确认那个会话的记录还在。
+def _resolve_launch_cwd(ctx: LaunchCtx) -> str:
+    """rollout 原目录 realpath 同目录锁定：消除 Codex 跨目录恢复四选一目录选择模态。"""
+    target_sid = ctx.session_id if ctx.native_session_id else codex_store.get_binding(ctx.session_id)
+    if target_sid:
+        recorded: str | None = None
+        with contextlib.suppress(Exception):
+            meta = codex_store.session_meta(target_sid)
+            if meta is not None and meta.cwd:
+                recorded = meta.cwd
+        if not recorded:
+            with contextlib.suppress(Exception):
+                recorded = codex_store.bound_directory(target_sid)
+        if isinstance(recorded, str) and recorded.strip():
+            real_recorded = os.path.realpath(recorded.strip())
+            if os.path.isdir(real_recorded) or not os.path.isdir(ctx.cwd):
+                return real_recorded
+    return os.path.realpath(ctx.cwd) if ctx.cwd else ctx.cwd
 
-    记录被用户删掉之后 ``codex resume <id>`` 起不来，就绪信号永不出现、本轮等满
-    超时，而绑定还留在文件里——下次再走一遍同一条死路，该 frago 会话就此永久不可用。
-    所以这里自愈：记录没了就清掉绑定、改为裸起。``session_exists`` 在整个 sessions
-    目录都读不到时返回 True，故读失败 NEVER 误清一条好绑定。
+
+def _launch(ctx: LaunchCtx) -> str:
+    """启动命令。恢复已停会话前硬核验 ``codex_store.session_exists``，缺失即抛 409 严禁静默裸起。
+
+    - 自动锁定 rollout 原目录 ``realpath`` 并预写信任；
+    - 携带 ``ctx.initial_prompt`` 时走第一梯队冷启动直传原型：
+      ``codex ... resume <ID> "<短指令>"``。
     """
-    _ensure_workspace_trusted(ctx.cwd)
+    effective_cwd = _resolve_launch_cwd(ctx)
+    _ensure_workspace_trusted(effective_cwd)
     # 认领的起算点锚在启动之前：rollout 文件是 TUI 起来那一刻建的，锚晚了会错过它。
     _LAUNCH_ANCHORS.setdefault(ctx.session_id, int(time.time() * 1000))
 
     flags = f"{_BASE_FLAGS}{_provider_flags(ctx)}{_native_model_flag(ctx)}"
+    prompt_part = (
+        f" {shlex.quote(ctx.initial_prompt)}"
+        if ctx.initial_prompt is not None
+        else ""
+    )
     if ctx.native_session_id:
-        if codex_store.session_exists(ctx.session_id):
-            return f"codex {flags} resume {ctx.session_id}"
-        return f"codex {flags}"
+        if not codex_store.session_exists(ctx.session_id):
+            raise TmuxSendError(
+                ctx.session_id,
+                "原会话记录已不存在或无法读取，请新建任务继续。",
+                error_kind="session_record_missing",
+            )
+        return f"codex {flags} resume {ctx.session_id}{prompt_part}"
     bound = codex_store.get_binding(ctx.session_id)
     if bound:
         if codex_store.session_exists(bound):
-            return f"codex {flags} resume {bound}"
+            return f"codex {flags} resume {bound}{prompt_part}"
+        if ctx.require_existing_session:
+            raise TmuxSendError(
+                ctx.session_id,
+                "原会话记录已不存在或无法读取，请新建任务继续。",
+                error_kind="session_record_missing",
+            )
         codex_store.drop_binding(ctx.session_id)
+    elif ctx.require_existing_session:
+        raise TmuxSendError(
+            ctx.session_id,
+            "原会话记录已不存在或无法读取，请新建任务继续。",
+            error_kind="session_record_missing",
+        )
     return f"codex {flags}"
+
+
+def _verify_resume_target_exists(ctx: LaunchCtx) -> bool:
+    target_sid = ctx.session_id if ctx.native_session_id else codex_store.get_binding(ctx.session_id)
+    if not target_sid:
+        return False
+    return bool(codex_store.session_exists(target_sid))
+
+
+def _cold_start_baseline(session: TmuxAgentSession) -> int | None:
+    return _rollout_size(session)
+
+
+def _cold_start_advanced(
+    _session: TmuxAgentSession, baseline: int | None, current: int | None
+) -> bool:
+    if baseline is None:
+        return isinstance(current, int) and current > 0
+    return isinstance(current, int) and current > baseline
+
+
+CODEX_COLD_START_CONFIRM_WINDOW_S: float = 10.0
+
+_CODEX_COLD_START_SPEC = ColdStartSpec(
+    confirm_window_s=CODEX_COLD_START_CONFIRM_WINDOW_S,
+    supports_resume_delivery=True,
+    supports_new_session_delivery=False,
+    verify_resume_target_exists=_verify_resume_target_exists,
+    transcript_baseline=_cold_start_baseline,
+    has_transcript_advanced=_cold_start_advanced,
+    missing_session_patterns=(r"No saved session found with ID",),
+    unsupported_flag_patterns=(r"error:\s*unexpected argument",),
+    startup_block_patterns=(
+        r"Choose working directory to resume this session",
+        r"Do you trust the contents of this directory",
+        r"invalid\s+api\s+key",
+        r"api\s+key[^\n]{0,40}(?:invalid|expired)",
+        r"not\s+logged\s+in",
+        r"authentication\s+failed",
+        r"please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)",
+        _LOCK_SCREEN,
+    ),
+)
 
 
 # ── profile ─────────────────────────────────────────────────────────
@@ -1226,5 +1312,7 @@ register_driver(
         inline_context_budget_tokens=8000,
         merges_tool_context_into_result=True,
         patch_tool_names=("apply_patch",),
+        cold_start_spec=_CODEX_COLD_START_SPEC,
+        resolve_launch_cwd=_resolve_launch_cwd,
     )
 )

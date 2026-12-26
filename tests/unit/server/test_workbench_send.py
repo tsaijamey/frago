@@ -194,9 +194,10 @@ class TestResolveTarget:
     """判家族与查目录：一处判完，谁都不再猜第二遍。"""
 
     def test_claude_session_keeps_the_cwd_from_its_transcript(self, three_families):
-        # Claude Code 当前已临时禁用，历史已落盘会话在 resolve_target 强拦禁续聊
-        with pytest.raises(session_send.SessionNotResumable, match="临时禁用"):
-            session_send.resolve_target(CC_SID)
+        target = session_send.resolve_target(CC_SID)
+        assert (target.family, target.agent_type) == ("claude-code", "claude")
+        assert target.cwd == "/repos/claude-repo"
+        assert target.is_new is False
 
     def test_codex_session_goes_to_the_codex_driver(self, three_families):
         target = session_send.resolve_target(CODEX_SID)
@@ -302,11 +303,14 @@ class TestResolveTarget:
         assert session_send.resolve_target(CODEX_SID, cwd_hint="/repos/codex-hint").cwd == "/repos/codex-hint"
         assert session_send.resolve_target(CODEX_SID).cwd == str(Path.home())
 
-        # 3. claude-code（历史转录文件存在时已临时禁用，强拦禁续聊）
+        # 3. claude-code（转录文件存在但无 cwd 字段时按链兜底回退 cwd_hint → Path.home()）
         no_cwd_transcript = tmp_path / f"{CC_SID}.jsonl"
         no_cwd_transcript.write_text('{"type": "user"}\n', encoding="utf-8")
-        with pytest.raises(session_send.SessionNotResumable, match="临时禁用"):
-            session_send.resolve_target(CC_SID, cwd_hint="/repos/cc-hint")
+        monkeypatch.setattr(
+            tc, "locate_transcript", lambda sid, **_: no_cwd_transcript if sid == CC_SID else None
+        )
+        assert session_send.resolve_target(CC_SID, cwd_hint="/repos/cc-hint").cwd == "/repos/cc-hint"
+        assert session_send.resolve_target(CC_SID).cwd == str(Path.home())
 
         # 4. coreagent（会话文件存在但无 cwd 字段）
         coreagent_record.write_text(
@@ -359,11 +363,9 @@ class TestSendRoute:
         return client.post(f"/api/workbench/sessions/{sid}/send", json={"text": "接着干", **body})
 
     def test_claude_session_is_driven_by_claude(self, client, runner, three_families):
-        # Claude Code 临时禁用期间，历史 claude-code 会话禁续聊并返回 409
-        res = self._send(client, CC_SID)
-        assert res.status_code == 409
-        assert "临时禁用" in res.json()["detail"]
-        assert runner.calls == []
+        assert self._send(client, CC_SID).status_code == 200
+        assert runner.calls[0]["agent_type"] == "claude"
+        assert runner.calls[0]["cwd"] == "/repos/claude-repo"
 
     def test_codex_session_is_driven_by_codex(self, client, runner, three_families):
         assert self._send(client, CODEX_SID).status_code == 200
