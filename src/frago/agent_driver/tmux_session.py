@@ -621,7 +621,7 @@ class TmuxAgentSession:
         self._cold_start_pending_first_turn: bool = False
         self._cold_start_transcript_size: int | None = None
         # 该活会话在「本池实例」里自己的最后活动时间（wall clock）。open() 与每轮 send()
-        # 结束时刷新。空闲回收据此算 idle 时长——NEVER 用 transcript 时间戳：--resume 一个
+        # 开始与结束时刷新。空闲回收据此算 idle 时长——NEVER 用 transcript 时间戳：--resume 一个
         # 旧 transcript 时它的最后记录可能是几小时前，会让刚预热的会话被秒判「闲了几小时」回收。
         self.last_active_at: datetime | None = None
         # 供单测覆盖 tmux 版本探测（正常路径为 None，走 detect_tmux_version）。
@@ -1355,6 +1355,7 @@ class TmuxAgentSession:
         start = self._clock()
         started_wall = datetime.now()
         self._in_flight = True
+        self.last_active_at = datetime.now(UTC)
         self.status = "busy"
         try:
             return self._send_turn(

@@ -1077,7 +1077,12 @@ class AgySessionAdapter:
         )
 
     def probe_harness_idle(
-        self, session_id: str, pane_text: str = "", pane_ansi: str = ""
+        self,
+        session_id: str,
+        pane_text: str = "",
+        pane_ansi: str = "",
+        *,
+        ignore_stale_turn: bool = False,
     ) -> HarnessIdleVerdict:
         from frago.agent_driver.drivers import agy as agy_driver
 
@@ -1096,8 +1101,10 @@ class AgySessionAdapter:
         has_busy_signal = bool(agy_driver.is_terminal_busy(plain_text))
 
         # 核心防坑：当业务轮次已完成（含双静默收敛），即使停留在评分卡或待输入态，也裁决为空闲
-        completion = self.probe_turn_completion(session_id, pane_text=plain_text)
-        if completion.done:
+        completion = (
+            None if ignore_stale_turn else self.probe_turn_completion(session_id, pane_text=plain_text)
+        )
+        if completion is not None and completion.done:
             return HarnessIdleVerdict(
                 is_busy=False,
                 is_terminal_idle=True,
@@ -1105,20 +1112,22 @@ class AgySessionAdapter:
                 detail="Agy turn completed, pane is idle or awaiting feedback",
             )
 
-        if has_busy_signal:
+        ready_idle = agy_driver._READY.matches(plain_text)
+        running = completion is not None and not completion.unknown
+        background_prompt = ready_idle and agy_driver.has_background_prompt(plain_text)
+        if has_busy_signal or (running and not background_prompt):
             return HarnessIdleVerdict(
                 is_busy=True,
                 is_terminal_idle=False,
                 awaiting_input=False,
-                detail="Agy is busy generating or running tool",
+                detail="Agy turn is still running",
             )
 
-        ready_idle = bool(agy_driver._READY.matches(plain_text))
         return HarnessIdleVerdict(
             is_busy=False,
-            is_terminal_idle=True,
-            awaiting_input=True,
-            detail="Agy ready idle" if ready_idle else "Agy control tail is idle",
+            is_terminal_idle=ready_idle,
+            awaiting_input=ready_idle,
+            detail="Agy ready idle" if ready_idle else "Agy readiness unknown",
         )
 
     def safe_terminate_command(

@@ -505,7 +505,11 @@ def _turn_finished(
                 if callable(is_busy_fn) and is_busy_fn(pane):
                     return False
                 if family not in ("codex", "coreagent"):
-                    idle_verdict = adapter.probe_harness_idle(sid, pane)
+                    # 冷启动首拍或已收口的旧轮次只看新窗格，不能再用旧转录判忙。
+                    if _accepts_kw(adapter.probe_harness_idle, "ignore_stale_turn"):
+                        idle_verdict = adapter.probe_harness_idle(sid, pane, ignore_stale_turn=True)
+                    else:
+                        idle_verdict = adapter.probe_harness_idle(sid, pane)
                     return bool(
                         not getattr(idle_verdict, "is_busy", False)
                         and idle_verdict.is_terminal_idle

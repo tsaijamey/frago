@@ -958,6 +958,12 @@ def _has_autocomplete_popup(pane: str) -> bool:
     return bool(_AUTOCOMPLETE_POPUP_RE.search(tail) and _ESC_CANCEL.search(tail))
 
 
+def has_background_prompt(pane: str) -> bool:
+    """后台 cron 常驻取消提示和可交互空输入框并存。调用方另行确认就绪态。"""
+    tail = _control_tail(pane)
+    return bool(_ESC_CANCEL.search(tail) and _has_idle_input_box(tail))
+
+
 def is_terminal_busy(pane: str) -> bool:
     """agy 专属终端忙碌探针契约：区分「真有前台生成」与「空闲补全浮层 / 常驻后台 cron」。
 
