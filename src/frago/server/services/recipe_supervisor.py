@@ -142,8 +142,17 @@ class RecipeSupervisor:
                     "Daemon %s: recipe %s started (pid=%s)",
                     label, self._spec.recipe, proc.pid,
                 )
-                backoff = self._spec.initial_backoff  # successful spawn resets backoff
+                started_at = time.monotonic()
                 await self._pump(proc)
+                # Starting a process is not evidence that it is healthy. Keep
+                # the delay across short crashes; a clean or sustained run
+                # starts a new backoff sequence.
+                if (
+                    proc.returncode == 0
+                    or proc.returncode in _NORMAL_SHUTDOWN_CODES
+                    or time.monotonic() - started_at >= self._spec.max_backoff
+                ):
+                    backoff = self._spec.initial_backoff
                 if self._stop_event.is_set():
                     logger.info(
                         "Daemon %s: recipe %s stopped (code=%s)",
