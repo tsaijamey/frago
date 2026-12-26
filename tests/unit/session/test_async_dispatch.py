@@ -2328,3 +2328,58 @@ def test_ut06_agy_retry_hard_guards_block_retry_on_abort_and_substantive_error(
 
 
 
+
+
+@pytest.mark.parametrize("kind,mode", [
+    ("employee", "resume"), ("clone", "clone_resume"), ("worker", "resume"),
+])
+@pytest.mark.parametrize("scenario", ["startup", "advanced", "interrupted", "unknown_boundary"])
+def test_agy_resume_retries_only_if_transcript_did_not_advance(
+    isolated_frago_env, monkeypatch, kind, mode, scenario,
+):
+    """A no-text error is not evidence that a submitted prompt did no work."""
+    sid = "22222222-2222-4222-8222-222222222222"
+    job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-agy-interrupted", kind=kind, mode=mode,
+        caller_session_id="caller", caller_employee_id="emp-mgr",
+        caller_cwd=str(isolated_frago_env), target_session_id=sid, target_name=sid,
+        employee_id=None, agent="agy", cwd=str(isolated_frago_env),
+        prompt="non-idempotent task", task_summary="non-idempotent task",
+        resume=sid, status="running", turn_seq=2,
+    )
+    calls = []
+
+    def run(*args, session_id=None, **kwargs):
+        calls.append(session_id)
+        if len(calls) == 1:
+            if scenario == "interrupted":
+                return sid, "error", "agy 本轮执行中途退出 (turn=209)：connection lost"
+            return sid, "error", "agy 启动期/早期无声退出且未产出任何有效文本回复"
+        return sid, "ok", "retried"
+
+    def seq(_sid):
+        if scenario == "unknown_boundary":
+            return None
+        return 13 if scenario == "advanced" and calls else 10
+
+    monkeypatch.setattr(agent_cli, "_run_worker_turn_sync", run)
+    monkeypatch.setattr(emp_cli, "_run_agent_turn_for_employee", run)
+    monkeypatch.setattr(async_dispatch, "current_next_seq", seq)
+    monkeypatch.setattr(async_dispatch, "_has_substantive_turn_reply", lambda *a, **kw: False)
+    monkeypatch.setattr(async_dispatch, "_resolve_bound_session_id", lambda *a: (None, None))
+    monkeypatch.setattr(async_dispatch, "is_job_superseded", lambda *a: (False, None))
+    monkeypatch.setattr(async_dispatch, "_closeout_dispatch_target", lambda *a, **kw: None)
+    monkeypatch.setattr(async_dispatch, "_is_unclaimed_agy_placeholder", lambda *a, **kw: False)
+    monkeypatch.setattr(session_origin, "record_relation", lambda *a, **kw: None)
+
+    execute = getattr(async_dispatch, f"_execute_{kind}_job")
+    rc, out, err = execute(job)
+    if scenario != "startup":
+        assert calls == [sid]
+        assert rc == 1
+        assert "未自动重试" in err
+        if scenario == "interrupted":
+            assert "turn=209" in err and "connection lost" in err
+    else:
+        assert calls == [sid, sid]
+        assert rc == 0 and out == "retried" and not err
