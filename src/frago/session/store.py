@@ -556,9 +556,10 @@ def _deserialize_anchor(raw: str | None) -> Any:
     return raw
 
 
-def _read_legacy_json_readonly(path: Path, *, expected_type: type) -> Any:
+def _read_legacy_json_readonly(path: Path, *, expected_type: type, allow_lkg: bool = True) -> Any:
     """Strictly read-only loader for historical JSON migration sources (with `.lkg` fallback, zero writes)."""
-    for candidate in (path, lkg_path_for(path)):
+    candidates = (path, lkg_path_for(path)) if allow_lkg else (path,)
+    for candidate in candidates:
         if not candidate.is_file():
             continue
         try:
@@ -1313,11 +1314,73 @@ class SessionOntologyStore:
         except ValueError:
             return candidate
 
+    def _reconcile_g1_binding_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        conv_key: str,
+        session_id: str,
+        kernel: str,
+        now_ts: int,
+    ) -> None:
+        """Repair an active bare G1 slot from its own kernel's current binding."""
+        row = conn.execute(
+            """
+            SELECT c.active_session_id, g.session_id, g.agent_kernel
+            FROM channel_conversations c
+            JOIN channel_conversation_generations g ON g.conv_key = c.conv_key
+            WHERE c.conv_key = ? AND c.active_generation = 1
+                AND c.slot_key = c.conv_key AND c.state IN ('active', 'unbound', 'rollover_pending')
+                AND g.generation = 1 AND g.slot_key = c.conv_key AND g.retired_at IS NULL
+            """,
+            (conv_key,),
+        ).fetchone()
+        if row is None or row["agent_kernel"] not in (None, "", kernel):
+            return
+        if not row["agent_kernel"] and row["session_id"] not in (None, "", session_id):
+            return
+        if row["active_session_id"] not in (None, "", row["session_id"], session_id):
+            return
+        if row["active_session_id"] == row["session_id"] == session_id and row["agent_kernel"] == kernel:
+            return
+
+        # A different native session must not inherit the retired session's watermark.
+        watermark = conn.execute(
+            """
+            SELECT st.assistant_steps, st.tool_calls, st.context_tokens, st.context_window
+            FROM sessions s JOIN session_state st ON st.session_id = s.session_id
+            WHERE s.session_id = ? AND s.agent_kernel_id = ?
+            """,
+            (session_id, kernel),
+        ).fetchone()
+        conn.execute(
+            "UPDATE channel_conversations SET active_session_id = ?, updated_at = ? WHERE conv_key = ?",
+            (session_id, now_ts, conv_key),
+        )
+        conn.execute(
+            """
+            UPDATE channel_conversation_generations
+            SET session_id = ?, agent_kernel = ?, assistant_steps = ?, tool_calls = ?,
+                context_tokens = ?, context_window = ?
+            WHERE conv_key = ? AND generation = 1
+            """,
+            (
+                session_id,
+                kernel,
+                int(watermark["assistant_steps"] or 0) if watermark else 0,
+                int(watermark["tool_calls"] or 0) if watermark else 0,
+                int(watermark["context_tokens"] or 0) if watermark else 0,
+                watermark["context_window"] if watermark else None,
+                conv_key,
+            ),
+        )
+
     def _backfill_channel_conversations_unlocked(
         self,
         conn: sqlite3.Connection,
         *,
         bindings_root: Path | None,
+        reconcile_only: bool = False,
     ) -> int:
         """Losslessly backfill G1 (`generation=1`, `slot_key=conv_key`) rows from binding JSONs and known channel sessions."""
         now_ts = int(time.time())
@@ -1394,7 +1457,7 @@ class SessionOntologyStore:
             )
 
         # 1. Existing channel sessions in SQLite (covers coreagent and already-registered kernels)
-        rows = conn.execute(
+        rows = () if reconcile_only else conn.execute(
             """
             SELECT
                 s.session_id,
@@ -1444,7 +1507,12 @@ class SessionOntologyStore:
                 binding_path = bindings_root / filename
                 if not binding_path.is_file():
                     continue
-                raw_bindings = _read_legacy_json_readonly(binding_path, expected_type=dict)
+                live_bindings = _read_legacy_json_readonly(
+                    binding_path, expected_type=dict, allow_lkg=False
+                )
+                raw_bindings = live_bindings
+                if live_bindings is None and not reconcile_only:
+                    raw_bindings = _read_legacy_json_readonly(binding_path, expected_type=dict)
                 if not isinstance(raw_bindings, dict):
                     continue
                 for raw_key, entry in raw_bindings.items():
@@ -1460,31 +1528,28 @@ class SessionOntologyStore:
                         or entry.get("updated_at"),
                         now_ts,
                     )
-                    _seed_g1(
-                        conv_key=raw_key.strip(),
-                        session_id=native_sid.strip(),
-                        agent_kernel=kernel,
-                        created_at=ts,
-                    )
+                    if not reconcile_only:
+                        _seed_g1(
+                            conv_key=raw_key.strip(),
+                            session_id=native_sid.strip(),
+                            agent_kernel=kernel,
+                            created_at=ts,
+                        )
+                    # A last-known-good fallback can seed a missing row, but is not
+                    # current evidence for replacing an existing active binding.
+                    if live_bindings is not None:
+                        self._reconcile_g1_binding_unlocked(
+                            conn,
+                            conv_key=raw_key.strip(),
+                            session_id=native_sid.strip(),
+                            kernel=kernel,
+                            now_ts=now_ts,
+                        )
 
         return inserted
 
     def _run_v2_migration_if_needed(self, conn: sqlite3.Connection) -> None:
         """Idempotently upgrade schema_version to v3 (v2 G1 backfill + v3 relation indexes/meta)."""
-        meta_rows = {
-            str(r[0]): str(r[1])
-            for r in conn.execute(
-                "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?, ?)",
-                (_BACKFILL_V2_META_KEY, _RELATIONS_VERSION_META_KEY),
-            ).fetchall()
-        }
-        if (
-            meta_rows.get("schema_version") == _SCHEMA_VERSION
-            and _BACKFILL_V2_META_KEY in meta_rows
-            and _RELATIONS_VERSION_META_KEY in meta_rows
-        ):
-            return
-
         bindings_root = self._resolve_bindings_root_for_backfill()
         with self._write_tx(conn):
             in_tx = {
@@ -1499,6 +1564,11 @@ class SessionOntologyStore:
                 and _BACKFILL_V2_META_KEY in in_tx
                 and _RELATIONS_VERSION_META_KEY in in_tx
             ):
+                # A still-running legacy server may have rotated the binding after a
+                # new CLI created the migration marker but before this process started.
+                self._backfill_channel_conversations_unlocked(
+                    conn, bindings_root=bindings_root, reconcile_only=True
+                )
                 return
             self._ensure_v2_columns(conn)
             conn.execute(
@@ -1516,6 +1586,10 @@ class SessionOntologyStore:
                 conn.execute(
                     "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
                     (_BACKFILL_V2_META_KEY, str(int(time.time()))),
+                )
+            else:
+                self._backfill_channel_conversations_unlocked(
+                    conn, bindings_root=bindings_root, reconcile_only=True
                 )
 
     def _ensure_initialized(self, conn: sqlite3.Connection) -> None:
