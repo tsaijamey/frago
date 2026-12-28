@@ -362,6 +362,8 @@ DailyDigest.main()
 | `execution <id>` | 查看单次执行记录及其数据 |
 | `cancel <id>` | 取消正在运行的执行 |
 
+前台配方默认超时为 300 秒。如果配方声明 `daemon: true`，省略 `--timeout` 时不设此超时；显式传入 `--timeout N` 仍然生效，`--timeout 0` 表示不限时。常驻配方建议使用 `frago daemon` 托管。异步及定时执行的默认超时保持不变。
+
 ### 页面与共享
 
 | 命令 | 用途 |

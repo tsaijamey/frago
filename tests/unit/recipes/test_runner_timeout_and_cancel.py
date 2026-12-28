@@ -40,27 +40,6 @@ def _make_recipe() -> MagicMock:
 
 
 class TestCliTimeoutPropagation:
-    def test_sync_run_forwards_default_300s_timeout(self):
-        captured: dict = {}
-
-        def fake_run(self, *args, **kwargs):
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            return {
-                "success": True,
-                "data": {"ok": True},
-                "stderr": "",
-                "execution_time": 0.1,
-                "execution_id": "exec_1",
-                "recipe_name": "demo",
-            }
-
-        with patch.object(RecipeRunner, "run", fake_run):
-            res = CliRunner().invoke(recipe_group, ["run", "demo"])
-
-        assert res.exit_code == 0, res.output
-        assert captured["kwargs"]["timeout"] == 300
-
     def test_sync_run_forwards_explicit_timeout(self):
         captured: dict = {}
 
@@ -310,3 +289,97 @@ class TestTerminateProcessTreeSafety:
 
         mock_killpg.assert_not_called()
         proc.kill.assert_called_once()
+
+@pytest.mark.parametrize(
+    ("daemon", "args", "expected"),
+    [
+        (True, [], None),
+        (False, [], 300),
+        (True, ["--timeout", "300"], 300),
+        (True, ["--timeout", "42"], 42),
+        (True, ["--timeout", "0"], None),
+    ],
+)
+def test_sync_recipe_timeout_respects_daemon_declaration(tmp_path, monkeypatch, daemon, args, expected):
+    runner = _make_runner(tmp_path, monkeypatch)
+    recipe = _make_recipe()
+    recipe.metadata.daemon = daemon
+    runner.registry.find.return_value = recipe
+    result = {
+        "success": True, "data": {"ok": True}, "stderr": "",
+        "execution_time": 0.1, "execution_id": "exec_daemon",
+        "recipe_name": "demo", "runtime": "python",
+    }
+    with (
+        patch("frago.cli.recipe_commands.RecipeRunner", return_value=runner),
+        patch.object(runner, "_run_with_execution", return_value=result) as execute,
+    ):
+        res = CliRunner().invoke(recipe_group, ["run", "demo", "--source", "community", *args])
+    assert res.exit_code == 0, res.output
+    assert runner.store.create.call_args.kwargs["timeout_seconds"] == expected
+    assert execute.call_args.kwargs["timeout"] == expected
+    if daemon and not args:
+        assert "--timeout" in res.output and "frago daemon" in res.output
+    runner.registry.find.assert_called_with("demo", source="community")
+
+
+def test_real_runner_timeout_does_not_request_sandbox_diagnostics(tmp_path, monkeypatch):
+    from frago.recipes.exceptions import RecipeExecutionError
+
+    runner = _make_runner(tmp_path, monkeypatch)
+    recipe = _make_recipe()
+    def expire(*args, **kwargs):
+        try:
+            raise subprocess.TimeoutExpired("stub", 1)
+        except subprocess.TimeoutExpired as cause:
+            raise RecipeExecutionError("demo", "python", -1, stderr="Execution timeout (1s)") from cause
+
+    with (
+        patch.object(runner, "_run_python", side_effect=expire),
+        patch("frago.recipes.isolation.explain_refusals", return_value="Unrelated isolation hint") as explain,
+        pytest.raises(RecipeExecutionError) as error,
+    ):
+        runner._run_with_execution(
+            execution_id="exec_timeout", name="demo", recipe=recipe,
+            params={}, resolved_env={}, timeout=1,
+        )
+    explain.assert_not_called()
+    assert "Execution timeout (1s)" in str(error.value)
+    assert "Unrelated isolation hint" not in str(error.value)
+    assert runner.store.complete.call_args.kwargs["status"] == ExecutionStatus.TIMEOUT
+
+
+def test_async_daemon_recipe_preserves_default_timeout(tmp_path, monkeypatch):
+    runner = _make_runner(tmp_path, monkeypatch)
+    recipe = _make_recipe()
+    recipe.metadata.daemon = True
+    runner.registry.find.return_value = recipe
+    with (
+        patch("frago.cli.recipe_commands.RecipeRunner", return_value=runner),
+        patch.object(runner, "run_async", return_value="exec_async") as execute,
+    ):
+        res = CliRunner().invoke(recipe_group, ["run", "demo", "--async"])
+    assert res.exit_code == 0, res.output
+    assert execute.call_args.kwargs["timeout"] == 300
+    runner.registry.find.assert_not_called()
+
+
+def test_cli_explains_confirmed_timeout(tmp_path, monkeypatch):
+    from frago.recipes.exceptions import RecipeExecutionError
+
+    runner = _make_runner(tmp_path, monkeypatch)
+
+    def expire(*args, **kwargs):
+        try:
+            raise subprocess.TimeoutExpired("stub", 1)
+        except subprocess.TimeoutExpired as cause:
+            raise RecipeExecutionError("demo", "python", -1, stderr="Execution timeout (1s)") from cause
+
+    with (
+        patch("frago.cli.recipe_commands.RecipeRunner", return_value=runner),
+        patch.object(runner, "run", side_effect=expire),
+    ):
+        res = CliRunner().invoke(recipe_group, ["run", "demo", "--timeout", "1"])
+    assert res.exit_code == 1
+    assert "Execution timeout (1s)" in res.output
+    assert "--timeout 0" in res.output and "frago daemon" in res.output
