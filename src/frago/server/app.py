@@ -278,9 +278,13 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     # the peer's messages and feed them in. Idles without touching the network
     # when this machine is in no team, which is the normal state.
     from frago.server.services.team_sync_service import TeamSyncService
+    from frago.server.services.whisper_sync_service import WhisperSyncService
 
     team_sync = TeamSyncService.get_instance()
     await team_sync.start()
+
+    whisper_sync = WhisperSyncService.get_instance()
+    await whisper_sync.start()
 
     # Start autonomous workbench queue patrol (decouples callback delivery from WebUI views)
     from frago.server.services import workbench_queue
@@ -519,6 +523,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     await community_service.stop()
 
     await team_sync.stop()
+    await whisper_sync.stop()
     await queue_patrol.stop()
     workbench_queue.mark_server_process(False)
 
@@ -831,6 +836,12 @@ def create_app(
     from frago.server.routes.teaming import router as teaming_router
 
     app.include_router(teaming_router, prefix="/api", tags=["teaming"])
+
+    # frago whisper（隔空私语）：无服务器 GitHub 私密 Gist 端到端加密通道，严格独立于
+    # vibe teaming（3B 隔离原则），落在默认 token 安全区（仅主人可访问）。
+    from frago.server.routes.whisper import router as whisper_router
+
+    app.include_router(whisper_router, prefix="/api", tags=["whisper"])
 
     # 会话页右栏读槽位
     from frago.server.routes.session_observer import router as session_observer_router
