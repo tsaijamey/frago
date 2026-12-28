@@ -295,7 +295,9 @@ def _port_alive(port: int | None) -> bool:
     if not port:
         return False
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=1).read()
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            f"http://127.0.0.1:{port}/status", timeout=1
+        ).read()
         return True
     except Exception:
         return False

@@ -505,6 +505,10 @@ class TestDirectorUnattendedEnv:
             raise AssertionError(f"单测不应向真实虚拟桌面发起请求: {url}")
 
         monkeypatch.setattr(aos.urllib.request, "urlopen", guarded_urlopen)
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(aos.urllib.request, "build_opener",
+                            lambda *_args: SimpleNamespace(open=guarded_urlopen))
 
         def make(*_a, **kw):
             captured_envs.append(dict(kw.get("env") or {}))

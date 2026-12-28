@@ -131,6 +131,15 @@ class FakeResponse:
         return False
 
 
+def _fake_request(urlopen, **kwargs):
+    def build_opener(proxy_handler):
+        assert proxy_handler == {}
+        return types.SimpleNamespace(open=urlopen)
+
+    return types.SimpleNamespace(urlopen=urlopen, ProxyHandler=lambda proxies: proxies,
+                                 build_opener=build_opener, **kwargs)
+
+
 class FakeNet:
     """顶掉 urllib：一条真请求都出不去。
 
@@ -139,7 +148,7 @@ class FakeNet:
     """
 
     def __init__(self):
-        self.request = types.SimpleNamespace(urlopen=self._urlopen)
+        self.request = _fake_request(self._urlopen)
         self.error = types.SimpleNamespace(URLError=OSError, HTTPError=OSError)
         self.calls: list[str] = []
         self._fixed = None
@@ -793,7 +802,7 @@ class ExplodingNet:
         raise AssertionError(f"broker 在 build 期打了真请求: {url}")
 
     def __init__(self):
-        self.request = types.SimpleNamespace(urlopen=self._boom)
+        self.request = _fake_request(self._boom)
         self.error = types.SimpleNamespace(URLError=OSError, HTTPError=OSError)
 
 
@@ -1091,8 +1100,7 @@ class TimingOutNet:
 
     def __init__(self, status_payload=None):
         import urllib.request as _real
-        self.request = types.SimpleNamespace(urlopen=self._urlopen,
-                                             Request=_real.Request)
+        self.request = _fake_request(self._urlopen, Request=_real.Request)
         self.error = types.SimpleNamespace(URLError=OSError,
                                            HTTPError=_NeverHTTPError)
         self.status_payload = status_payload

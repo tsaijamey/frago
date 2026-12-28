@@ -476,7 +476,7 @@ async def _wait_cdp_up(port: int, timeout: float) -> bool:
 
 def _cdp_answering(port: int) -> bool:
     try:
-        urllib.request.urlopen(
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
             f"http://127.0.0.1:{port}/json/version", timeout=2).read()
         return True
     except Exception:
@@ -486,7 +486,7 @@ def _cdp_answering(port: int) -> bool:
 def _broker_alive(port: int) -> bool:
     """这个端口上已经有一台应答得了 /status 的 broker。"""
     try:
-        urllib.request.urlopen(
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
             f"http://127.0.0.1:{port}/status", timeout=1).read()
         return True
     except Exception:
@@ -504,7 +504,7 @@ async def _list_pages(port: int) -> list[dict]:
     """这个 CDP 实例当前**属于人的**标签。拿不到就当没有，不抛。"""
     try:
         raw = await asyncio.to_thread(
-            lambda: urllib.request.urlopen(
+            lambda: urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
                 f"http://127.0.0.1:{port}/json/list", timeout=2
             ).read()
         )
@@ -518,7 +518,7 @@ async def _list_pages(port: int) -> list[dict]:
 async def _browser_ws(port: int) -> str:
     """浏览器级 CDP 端点。开标签要它——标签级会话开不了新标签。"""
     raw = await asyncio.to_thread(
-        lambda: urllib.request.urlopen(
+        lambda: urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
             f"http://127.0.0.1:{port}/json/version", timeout=5
         ).read()
     )
