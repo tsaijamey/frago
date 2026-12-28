@@ -359,6 +359,7 @@ if [ -n "$BUNDLE_DIR" ]; then
     --no-default-browser-check \
     --enable-logging=stderr \
     --disable-sync \
+    --silent-debugger-extension-api \
     "$@"
 fi
 
@@ -369,6 +370,7 @@ exec "$REAL_BIN" \
   --no-default-browser-check \
   --enable-logging=stderr \
   --disable-sync \
+  --silent-debugger-extension-api \
   "$@"
 """
 

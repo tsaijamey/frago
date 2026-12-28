@@ -375,9 +375,36 @@ def test_macos_wrapper_bare_launch_prepares_extension_and_profile(tmp_path, argv
     assert "--no-default-browser-check" in passed
     assert "--enable-logging=stderr" in passed
     assert "--disable-sync" in passed
+    assert "--silent-debugger-extension-api" in passed
     assert not any(a.startswith("--remote-debugging-port") for a in passed)
     for orig in argv:
         assert orig in passed
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS .app wrapper")
+def test_macos_wrapper_fallback_without_bundle_passes_silent_debugger_flag(tmp_path):
+    """When extension bundle cannot be resolved, fallback launch still passes silent debugger flag."""
+    import subprocess
+
+    _app, binary = _make_fake_cft_app(tmp_path)
+    assert cf.ensure_cft_wrapper(binary, system="Darwin") is True
+
+    fake_home = tmp_path / "empty_home"
+    fake_home.mkdir()
+    args_log = tmp_path / "stub_fallback_args.log"
+    env = {
+        "HOME": str(fake_home),
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "STUB_ARGS_LOG": str(args_log),
+    }
+    proc = subprocess.run([str(binary)], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+    passed = args_log.read_text(encoding="utf-8").splitlines()
+    assert f"--user-data-dir={fake_home / '.frago' / 'profiles' / 'cft' / 'extension'}" in passed
+    assert not any(a.startswith("--load-extension") for a in passed)
+    assert "--disable-sync" in passed
+    assert "--silent-debugger-extension-api" in passed
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS .app wrapper")

@@ -833,6 +833,11 @@ def launch_chrome_with_extension(bundle_dir: Path,
         # and the rest) is unaffected; this disables only the sync of
         # browser data into the profile.
         "--disable-sync",
+        # Suppress Chromium's "started debugging this browser" infobar when
+        # the extension attaches chrome.debugger (hidden-tab wake, background
+        # screenshots, CSP fallback) across all extension-backend browsers
+        # (PM-RELEASE-20261228-EXT-SILENT-DEBUGGER-1).
+        "--silent-debugger-extension-api",
     ]
 
     if linux_needs_no_sandbox(binary):

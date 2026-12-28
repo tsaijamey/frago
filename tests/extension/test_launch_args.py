@@ -29,14 +29,14 @@ def launched(monkeypatch, tmp_path):
     # which also keeps these assertions off this machine's settings.
     monkeypatch.setattr(proxy_detect, "_system_bypass_entries", list)
 
-    def run(**kwargs):
+    def run(brand: str = "cft", **kwargs):
         bundle = tmp_path / "bundle"
         bundle.mkdir(exist_ok=True)
         ext_mod.launch_chrome_with_extension(
             bundle,
             user_data_dir=tmp_path / "profile",
             chrome_binary="/nonexistent/browser",
-            brand="cft",
+            brand=brand,
             **kwargs,
         )
         return captured["args"]
@@ -61,6 +61,18 @@ def test_sync_is_disabled(launched):
     connected" long after the sign-in that caused it.
     """
     assert "--disable-sync" in launched()
+
+
+@pytest.mark.parametrize("brand", ["cft", "edge", "chromium"])
+def test_silent_debugger_extension_api_enabled_for_all_extension_brands(launched, brand):
+    """All extension-backend browsers suppress the chrome.debugger infobar by default."""
+    args = launched(brand=brand)
+    assert "--silent-debugger-extension-api" in args
+    assert args[-1] == "about:blank"
+
+    app_args = launched(brand=brand, app_url="http://127.0.0.1:8093/#/sessions")
+    assert "--silent-debugger-extension-api" in app_args
+    assert app_args[-1] == "--app=http://127.0.0.1:8093/#/sessions"
 
 
 # ── proxy ───────────────────────────────────────────────────────────
