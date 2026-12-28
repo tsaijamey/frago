@@ -636,6 +636,145 @@ def test_profile_apply_and_revert_manage_context_window(app_dir, monkeypatch):
     assert reverted["colorScheme"] == "dark"
 
 
+# Real terminal shape from #233: optional feedback menu occupies the input.
+_AGY_SURVEY_PANE = (
+    "⚠ There was a network issue connecting to the server, please try again.\n"
+    "Error ID: 00000000-0000-0000-0000-000000000000-71\n\n"
+    " How's the CLI experience so far? Help us improve:\n"
+    " [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+    " ? for shortcuts                                    Model · high\n"
+)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        'API error (attempt 8): request failed: Post "https://api.example.invalid/v1": EOF',
+        "API error (attempt 8): request failed: stream idle timeout (5m0s): context deadline exceeded",
+    ],
+)
+def test_agy_native_transport_failure_on_survey_screen(app_dir, error):
+    _write_transcript(
+        app_dir,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>run</USER_REQUEST>"},
+            {
+                "step_index": 1,
+                "source": "SYSTEM",
+                "type": "ERROR_MESSAGE",
+                "status": "DONE",
+                "error": error,
+            },
+        ],
+    )
+    assert agy_driver._is_fatal_system_error(error)
+    assert agy_driver._extract_fatal_pane_banner(_AGY_SURVEY_PANE) == (
+        "⚠ There was a network issue connecting to the server, please try again."
+    )
+
+    class _SurveySession:
+        session_id = CONVERSATION_ID
+        native_session_id = True
+        cwd = "/tmp/proj"
+
+        def capture_pane(self):
+            return _AGY_SURVEY_PANE
+
+    verdict = agy_driver._completion_probe(_SurveySession())
+    assert verdict is not None and verdict.done and verdict.status == "error"
+    assert verdict.text == error
+
+    # A transient failure in the transcript is not the final failure while
+    # the CLI is visibly retrying, even if the final footer looks ready.
+    class _RetryingSession(_SurveySession):
+        def capture_pane(self):
+            return "Retrying in 2 seconds...\n" + _AGY_SURVEY_PANE
+
+    retrying = agy_driver._completion_probe(_RetryingSession())
+    assert retrying is not None and not retrying.done
+
+
+@pytest.mark.parametrize("operation", ["submit", "clear-input"])
+@pytest.mark.parametrize(
+    "after_skip",
+    [READY_PANE, _AGY_SURVEY_PANE, BUSY_PANE, TRUST_PANE, "◆ New conversation\n" + READY_PANE],
+    ids=["idle", "still-survey", "busy", "trust-menu", "wrong-conversation"],
+)
+def test_dismisses_only_optional_survey_before_typing(monkeypatch, after_skip, operation):
+    from frago.agent_driver.tmux_session import TmuxSendError
+
+    actions = []
+    size = 128
+
+    class _SurveySession:
+        session_id = "test-survey"
+        native_session_id = True
+        cwd = "/tmp/proj"
+        tmux_name = "test-survey"
+        _poll_interval_s = 0.0
+        pane = _AGY_SURVEY_PANE
+
+        def capture_pane(self):
+            return self.pane
+
+        def send_text(self, text):
+            actions.append(("text", text))
+
+        def send_keys(self, key):
+            nonlocal size
+            actions.append(("key", key))
+            if key == "0":
+                self.pane = after_skip
+            if key == "Enter":
+                size += 1
+
+        def _sleep(self, _seconds):
+            pass
+
+    monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: None)
+    monkeypatch.setattr(agy_driver, "_transcript_size", lambda _s: size)
+    session = _SurveySession()
+    if operation == "clear-input":
+        assert agy_driver._clear_input(session) is (after_skip == READY_PANE)
+        assert actions == [("key", "0")]
+        return
+    if after_skip == READY_PANE:
+        agy_driver._submit(session, "continue")
+        assert actions == [("key", "0"), ("text", "continue"), ("key", "Enter")]
+    else:
+        with pytest.raises(TmuxSendError):
+            agy_driver._submit(session, "continue")
+        assert actions == [("key", "0")]
+
+
+def test_submit_does_not_skip_a_survey_quoted_by_the_model(monkeypatch):
+    from frago.agent_driver.tmux_session import TmuxSendError
+
+    class _QuotedSurveySession:
+        session_id = "quoted-survey"
+        native_session_id = True
+        cwd = "/tmp/proj"
+        tmux_name = "quoted-survey"
+        _poll_interval_s = 0.0
+
+        def capture_pane(self):
+            return "● Here is a quoted screenshot:\n" + _AGY_SURVEY_PANE
+
+        def send_keys(self, key):
+            pytest.fail(f"Unexpected key into ambiguous UI: {key}")
+
+        def send_text(self, text):
+            pytest.fail("Unexpected prompt into ambiguous UI")
+
+        def _sleep(self, _seconds):
+            pass
+
+    monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: None)
+    monkeypatch.setattr(agy_driver, "_transcript_size", lambda _s: 128)
+    with pytest.raises(TmuxSendError):
+        agy_driver._submit(_QuotedSurveySession(), "continue")
+
+
 def test_submit_first_turn_does_not_resend_enter_once_transcript_appears(monkeypatch):
     """回归：新会话首轮提交前 baseline 为 None；Enter #1 后一旦 transcript 出现且非空，
     应立即视为 landed=True，绝不能 break 后重发第二次 Enter。
