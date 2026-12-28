@@ -56,7 +56,7 @@ class TestOntologyV150SchemaAndContracts:
 
     def test_schema_v150_classes_capabilities_events_and_audit_fields(self) -> None:
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.5.0"
+        assert insp.schema["ontology_version"] == "1.7.0"
         assert insp.validate_schema_integrity() == []
 
         unit = insp.get_domain_class("ChannelConversationUnit")

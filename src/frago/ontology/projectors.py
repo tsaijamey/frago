@@ -2721,3 +2721,275 @@ def project_channel_conversation_dict(
     )
 
 
+# ============================================================================
+# Serverless Gist Chat (`frago whisper`) Shadow Projection (v1.6.0)
+# ============================================================================
+
+SERVERLESS_CHANNEL_STATES: tuple[str, ...] = (
+    "awaiting_handshake",
+    "awaiting_confirmation",
+    "active",
+    "closed",
+    "revoked",
+    "expired",
+)
+
+SERVERLESS_CHANNEL_STATE_ALIASES: Mapping[str, str] = {
+    "pending_activation": "awaiting_confirmation",
+}
+
+SERVERLESS_CHANNEL_PUBLIC_FIELDS: tuple[str, ...] = (
+    "channel_id",
+    "role",
+    "state",
+    "local_state",
+    "own_login",
+    "peer_login",
+    "expected_peer",
+    "own_gist_id",
+    "peer_gist_id",
+    "session_id",
+    "sas_code",
+    "expires_at",
+    "last_own_seq",
+    "last_peer_seq",
+    "created_at",
+    "updated_at",
+    "friend_alias",
+    "friend_tags",
+    "friend_note",
+    "peer_profile",
+)
+
+REMOTE_ASSIST_ROLES: tuple[str, ...] = ("requester", "helper")
+RELAY_LINK_HEALTH_STATES: tuple[str, ...] = (
+    "connected",
+    "transient_retrying",
+    "expired_or_invalid",
+    "disconnected",
+)
+
+SERVERLESS_CHANNEL_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {
+        "github_token",
+        "token",
+        "hs_key",
+        "hs_key_b64",
+        "a_eph_priv",
+        "a_eph_priv_b64",
+        "b_eph_priv",
+        "b_eph_priv_b64",
+        "k_a2b",
+        "k_a2b_b64",
+        "k_b2a",
+        "k_b2a_b64",
+        "invite_token",
+        "secret",
+        "private_key",
+    }
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ServerlessGistChannelProjection:
+    """Strictly whitelisted shadow projection of `ServerlessGistChannel` (+R) & `ServerlessChannelState` (~R)."""
+
+    channel_id: str
+    role: str
+    state: str
+    local_state: str
+    own_login: str | None
+    peer_login: str | None
+    expected_peer: str | None
+    own_gist_id: str | None
+    peer_gist_id: str | None
+    session_id: str | None
+    sas_code: str | None
+    expires_at: int | None
+    last_own_seq: int
+    last_peer_seq: int
+    created_at: int | None
+    updated_at: int | None
+    friend_alias: str | None
+    friend_tags: list[str]
+    friend_note: str | None
+    peer_profile: dict[str, Any] | None
+    channel: Resource
+    state_node: QualityState
+    peer_role: Role | None
+    policy: RulePolicy | None
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize strictly through `SERVERLESS_CHANNEL_PUBLIC_FIELDS` whitelist (zero key leakage)."""
+        return {
+            field: getattr(self, field)
+            for field in SERVERLESS_CHANNEL_PUBLIC_FIELDS
+            if field not in SERVERLESS_CHANNEL_FORBIDDEN_FIELDS
+        }
+
+
+def project_serverless_channel(
+    raw_channel: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> ServerlessGistChannelProjection:
+    """Project a whisper channel dictionary into `ServerlessGistChannel` (+R) and `ServerlessChannelState` (~R).
+
+    Strictly enforces a public field whitelist and NEVER reads, stores, or projects
+    `github_token`, `hs_key`, `a_eph_priv`, `k_a2b`, `k_b2a`, or any other secret key fields.
+    """
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    channel_id = str(raw_channel.get("channel_id") or "").strip()
+    if not channel_id:
+        raise ProjectionValidationError(
+            "ServerlessGistChannel requires non-empty 'channel_id'."
+        )
+
+    raw_state = str(raw_channel.get("state") or "awaiting_handshake").strip().lower()
+    canonical_state = SERVERLESS_CHANNEL_STATE_ALIASES.get(raw_state, raw_state)
+    if canonical_state not in SERVERLESS_CHANNEL_STATES:
+        raise ProjectionValidationError(
+            f"Invalid ServerlessChannelState '{raw_state}'; expected one of {list(SERVERLESS_CHANNEL_STATES)}."
+        )
+
+    raw_role = str(raw_channel.get("role") or "creator").strip().lower()
+    if raw_role not in {"creator", "acceptor"}:
+        raise ProjectionValidationError(
+            f"Invalid ServerlessPeerRole '{raw_role}'; expected 'creator' or 'acceptor'."
+        )
+
+    own_login = _opt_clean_str(raw_channel.get("own_login"))
+    peer_login = _opt_clean_str(raw_channel.get("peer_login"))
+    expected_peer = _opt_clean_str(raw_channel.get("expected_peer"))
+    own_gist_id = _opt_clean_str(raw_channel.get("own_gist_id"))
+    peer_gist_id = _opt_clean_str(raw_channel.get("peer_gist_id"))
+    session_id = _opt_clean_str(raw_channel.get("session_id"))
+    sas_code = _opt_clean_str(raw_channel.get("sas_code"))
+    expires_at = _opt_int(raw_channel.get("expires_at"))
+    last_own_seq = _opt_int(raw_channel.get("last_own_seq"))
+    last_peer_seq = _opt_int(raw_channel.get("last_peer_seq"))
+    created_at = _opt_int(raw_channel.get("created_at"))
+    updated_at = _opt_int(raw_channel.get("updated_at"))
+    friend_alias = _opt_clean_str(raw_channel.get("friend_alias"))
+    raw_tags = raw_channel.get("friend_tags")
+    friend_tags: list[str] = []
+    if isinstance(raw_tags, list):
+        for item in raw_tags:
+            cleaned = str(item or "").strip()
+            if cleaned and cleaned not in friend_tags:
+                friend_tags.append(cleaned[:32])
+            if len(friend_tags) >= 6:
+                break
+    friend_note = _opt_clean_str(raw_channel.get("friend_note"))
+    raw_profile = raw_channel.get("peer_profile")
+    peer_profile: dict[str, Any] | None = None
+    if isinstance(raw_profile, Mapping):
+        p_name = _opt_clean_str(raw_profile.get("display_name")) or ""
+        p_bio = _opt_clean_str(raw_profile.get("bio")) or ""
+        p_specs: list[str] = []
+        raw_specs = raw_profile.get("specialties")
+        if isinstance(raw_specs, list):
+            for sp in raw_specs:
+                sc = str(sp or "").strip()
+                if sc and sc not in p_specs:
+                    p_specs.append(sc[:32])
+                if len(p_specs) >= 6:
+                    break
+        if p_name or p_bio or p_specs:
+            peer_profile = {
+                "display_name": p_name,
+                "specialties": p_specs,
+                "bio": p_bio,
+            }
+
+    channel_entity = registry.create("ServerlessGistChannel", uid=f"whisper:{channel_id}")
+    assert isinstance(channel_entity, Resource)
+    state_node = registry.create(
+        "ServerlessChannelState",
+        bearer_id=channel_entity.ontological_id(),
+        context_id=f"channel:{channel_id}",
+        value=canonical_state,
+    )
+    assert isinstance(state_node, QualityState)
+    g.link(channel_entity, "exhibits_state", state_node, replace_functional=True)
+
+    peer_role: Role | None = None
+    if own_login:
+        principal = registry.create("HumanPrincipal", uid=f"github:{own_login}")
+        assert isinstance(principal, Actor)
+        peer_role = registry.create(
+            "ServerlessPeerRole",
+            bearer_id=principal.ontological_id(),
+            context_id=channel_entity.ontological_id(),
+        )
+        assert isinstance(peer_role, Role)
+        g.link(principal, "plays_role", peer_role)
+
+    policy = registry.create(
+        "ServerlessPeerSecurityPolicy",
+        norm_id="policy:serverless-peer-security",
+    )
+    assert isinstance(policy, RulePolicy)
+    g.register_entity(policy)
+
+    return ServerlessGistChannelProjection(
+        channel_id=channel_id,
+        role=raw_role,
+        state=canonical_state,
+        local_state=raw_state,
+        own_login=own_login,
+        peer_login=peer_login,
+        expected_peer=expected_peer,
+        own_gist_id=own_gist_id,
+        peer_gist_id=peer_gist_id,
+        session_id=session_id,
+        sas_code=sas_code,
+        expires_at=expires_at,
+        last_own_seq=-1 if last_own_seq is None else last_own_seq,
+        last_peer_seq=-1 if last_peer_seq is None else last_peer_seq,
+        created_at=created_at,
+        updated_at=updated_at,
+        friend_alias=friend_alias,
+        friend_tags=friend_tags,
+        friend_note=friend_note,
+        peer_profile=peer_profile,
+        channel=channel_entity,
+        state_node=state_node,
+        peer_role=peer_role,
+        policy=policy,
+        graph=g,
+    )
+
+
+class FivePillarShadowProjector:
+    """Thin shadow-projector facade sharing one `DomainClassRegistry` and `OntologyGraph`."""
+
+    def __init__(
+        self,
+        *,
+        registry: DomainClassRegistry | None = None,
+        graph: OntologyGraph | None = None,
+    ) -> None:
+        self._registry = registry if registry is not None else get_default_domain_registry()
+        self._graph = graph if graph is not None else OntologyGraph()
+
+    @property
+    def graph(self) -> OntologyGraph:
+        return self._graph
+
+    def project_serverless_channel(
+        self,
+        raw_channel: Mapping[str, Any],
+    ) -> ServerlessGistChannelProjection:
+        """Project a `ServerlessGistChannel` (+R) and `ServerlessChannelState` (~R) onto `self.graph`."""
+        return project_serverless_channel(
+            raw_channel,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+

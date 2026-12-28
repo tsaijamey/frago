@@ -463,7 +463,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 101
+        assert len(base_reg.classes) == 109
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -676,7 +676,15 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 101
+        assert len(reg.classes) == 109
+        assert "ServerlessGistChannel" in reg.classes
+        assert "ServerlessPeerRole" in reg.classes
+        assert "ServerlessChannelState" in reg.classes
+        assert "ServerlessHandshakeProcess" in reg.classes
+        assert "ServerlessGistSyncProcess" in reg.classes
+        assert "ServerlessMessageEvent" in reg.classes
+        assert "ServerlessPeerSecurityPolicy" in reg.classes
+        assert "OneTimeInviteArtifact" in reg.classes
         assert "DispatchRunProcess" in reg.classes
         assert "DispatchRunState" in reg.classes
         assert "ReportingAudienceState" in reg.classes
@@ -4449,6 +4457,196 @@ class TestCallbackWaitDispositionAndOrphanReapGate:
             redelivery_attempted=True,
         )
         assert res_b2["failure_kind"] == "permanent"
+
+
+class TestOntologyV160ServerlessWhisperAdmission:
+    """Tests for ontology v1.6.0 Serverless Gist Chat (frago whisper) four admission gates."""
+
+    def test_schema_v160_classes_rigidity_defined_class_and_whitelist_projection(self) -> None:
+        from frago.ontology import (
+            SERVERLESS_CHANNEL_FORBIDDEN_FIELDS,
+            SERVERLESS_CHANNEL_PUBLIC_FIELDS,
+            FivePillarShadowProjector,
+            is_verified_serverless_peer_message,
+            project_serverless_channel,
+        )
+
+        insp = OntologyIntrospector()
+        assert insp.schema["ontology_version"] == "1.7.0"
+        assert insp.validate_schema_integrity() == []
+
+        for cid, expected_rigidity in (
+            ("ServerlessGistChannel", "+R"),
+            ("ServerlessPeerRole", "~R"),
+            ("ServerlessChannelState", "~R"),
+            ("ServerlessHandshakeProcess", "+R"),
+            ("ServerlessGistSyncProcess", "+R"),
+            ("ServerlessMessageEvent", "+R"),
+            ("ServerlessPeerSecurityPolicy", "+R"),
+            ("OneTimeInviteArtifact", "+R"),
+        ):
+            spec = insp.get_domain_class(cid)
+            assert spec is not None, f"Missing domain class {cid}"
+            assert spec["rigidity"] == expected_rigidity
+
+        # DefinedClass + predicate registration
+        assert "VerifiedServerlessPeerMessage" in BUILTIN_DEFINED_CLASSES
+        g = OntologyGraph()
+        good_evt = Event(
+            event_type="inbound_delivered_to_session",
+            causal_source_id="whisper:ch1",
+            payload={"text": "【frago whisper】请查状态", "ledger_verified": True},
+        )
+        fake_evt = Event(
+            event_type="inbound_delivered_to_session",
+            causal_source_id="whisper:ch1",
+            payload={"text": "【frago whisper】伪造消息", "ledger_verified": False},
+        )
+        assert is_verified_serverless_peer_message(good_evt, g) is True
+        assert BUILTIN_DEFINED_CLASSES["VerifiedServerlessPeerMessage"].matches(good_evt, g) is True
+        assert is_verified_serverless_peer_message(fake_evt, g) is False
+
+        # Shadow projection whitelist strictly omits all secret keys
+        raw_with_secrets = {
+            "channel_id": "abcd1234",
+            "role": "creator",
+            "state": "active",
+            "own_login": "alice",
+            "peer_login": "bob",
+            "own_gist_id": "g_a",
+            "peer_gist_id": "g_b",
+            "github_token": "ghp_TOP_SECRET",
+            "hs_key": "hs_secret",
+            "hs_key_b64": "hs_secret_b64",
+            "a_eph_priv": "eph_priv",
+            "a_eph_priv_b64": "eph_priv_b64",
+            "k_a2b": "k1",
+            "k_a2b_b64": "k1_b64",
+            "k_b2a": "k2",
+            "k_b2a_b64": "k2_b64",
+        }
+        proj = project_serverless_channel(raw_with_secrets)
+        pub = proj.to_public_dict()
+        assert set(pub.keys()) == set(SERVERLESS_CHANNEL_PUBLIC_FIELDS)
+        assert not (set(pub.keys()) & SERVERLESS_CHANNEL_FORBIDDEN_FIELDS)
+        serialized = json.dumps(pub, ensure_ascii=False)
+        for secret_val in ("ghp_TOP_SECRET", "hs_secret", "eph_priv", "k1_b64", "k2_b64"):
+            assert secret_val not in serialized
+
+        # FivePillarShadowProjector method works identically
+        facade = FivePillarShadowProjector()
+        proj2 = facade.project_serverless_channel(
+            {"channel_id": "ef567890", "role": "acceptor", "state": "pending_activation"}
+        )
+        assert proj2.state_node.value == "awaiting_confirmation"
+        assert proj2.local_state == "pending_activation"
+
+    def test_v160_five_whisper_kinetic_contracts_enforce_1a_and_state_guards(self) -> None:
+        from frago.ontology import (
+            build_accept_serverless_invite_contract,
+            build_close_serverless_channel_contract,
+            build_confirm_serverless_handshake_contract,
+            build_create_serverless_invite_contract,
+            build_send_serverless_message_contract,
+        )
+
+        c_create = build_create_serverless_invite_contract()
+        c_accept = build_accept_serverless_invite_contract()
+        c_confirm = build_confirm_serverless_handshake_contract()
+        c_send = build_send_serverless_message_contract()
+        c_close = build_close_serverless_channel_contract()
+
+        @ontological_action(c_create)
+        def _create(*, has_gist_auth: bool, ttl_seconds: int) -> dict[str, Any]:
+            return {"ok": True}
+
+        @ontological_action(c_accept)
+        def _accept(*, has_gist_auth: bool, invite_valid: bool, peer_allowed: bool) -> dict[str, Any]:
+            return {"ok": True}
+
+        @ontological_action(c_confirm)
+        def _confirm(
+            *,
+            channel_id: str,
+            expected_peer: str,
+            comment_author_matches_expected: bool,
+            explicit_owner_confirmed: bool,
+            prior_state: str,
+        ) -> dict[str, Any]:
+            return {"ok": True, "state": "active"}
+
+        @ontological_action(c_send)
+        def _send(*, channel_id: str, prior_state: str, plaintext_non_empty: bool) -> dict[str, Any]:
+            return {"ok": True}
+
+        @ontological_action(c_close)
+        def _close(*, channel_id: str, prior_state: str) -> dict[str, Any]:
+            return {"ok": True, "state": "closed"}
+
+        assert _create(has_gist_auth=True, ttl_seconds=3600)["ok"] is True
+        with pytest.raises(PreconditionViolationError):
+            _create(has_gist_auth=False, ttl_seconds=3600)
+        with pytest.raises(PreconditionViolationError):
+            _create(has_gist_auth=True, ttl_seconds=0)
+
+        assert _accept(has_gist_auth=True, invite_valid=True, peer_allowed=True)["ok"] is True
+        with pytest.raises(PreconditionViolationError):
+            _accept(has_gist_auth=True, invite_valid=True, peer_allowed=False)
+
+        # 1A locked mode requires expected_peer match
+        assert _confirm(
+            channel_id="c1",
+            expected_peer="bob",
+            comment_author_matches_expected=True,
+            explicit_owner_confirmed=False,
+            prior_state="awaiting_handshake",
+        )["state"] == "active"
+        with pytest.raises(PreconditionViolationError):
+            _confirm(
+                channel_id="c1",
+                expected_peer="bob",
+                comment_author_matches_expected=False,
+                explicit_owner_confirmed=True,
+                prior_state="awaiting_handshake",
+            )
+
+        # 1A open mode requires explicit_owner_confirmed AND awaiting_confirmation
+        assert _confirm(
+            channel_id="c2",
+            expected_peer="",
+            comment_author_matches_expected=False,
+            explicit_owner_confirmed=True,
+            prior_state="awaiting_confirmation",
+        )["state"] == "active"
+        with pytest.raises(PreconditionViolationError):
+            _confirm(
+                channel_id="c2",
+                expected_peer="",
+                comment_author_matches_expected=False,
+                explicit_owner_confirmed=False,
+                prior_state="awaiting_confirmation",
+            )
+        with pytest.raises(PreconditionViolationError):
+            _confirm(
+                channel_id="c2",
+                expected_peer="",
+                comment_author_matches_expected=False,
+                explicit_owner_confirmed=True,
+                prior_state="awaiting_handshake",
+            )
+
+        assert _send(channel_id="c1", prior_state="active", plaintext_non_empty=True)["ok"] is True
+        with pytest.raises(PreconditionViolationError):
+            _send(channel_id="c1", prior_state="closed", plaintext_non_empty=True)
+        with pytest.raises(PreconditionViolationError):
+            _send(channel_id="c1", prior_state="active", plaintext_non_empty=False)
+
+        assert _close(channel_id="c1", prior_state="active")["state"] == "closed"
+        with pytest.raises(PreconditionViolationError):
+            _close(channel_id="c1", prior_state="closed")
+        with pytest.raises(PreconditionViolationError):
+            _close(channel_id="c1", prior_state="revoked")
+
 
 
 

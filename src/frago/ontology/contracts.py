@@ -161,6 +161,24 @@ def _is_verified_teammate_instruction(
     return text.startswith("【frago team】") and verified
 
 
+def is_verified_serverless_peer_message(
+    entity: OntologyEntity,
+    _graph: OntologyGraph,
+) -> bool:
+    """Predicate for `VerifiedServerlessPeerMessage`: inbound whisper message verified by local ledger."""
+    if not isinstance(entity, Event):
+        return False
+    if entity.event_type not in {"user", "inbound_delivered_to_session"}:
+        return False
+    text = str(entity.payload.get("text", ""))
+    verified = bool(
+        entity.payload.get("ledger_verified")
+        or entity.payload.get("whisper_verified")
+        or entity.payload.get("verified")
+    )
+    return text.startswith("【frago whisper】") and verified
+
+
 def _is_direct_executable_schedule(
     entity: OntologyEntity,
     _graph: OntologyGraph,
@@ -198,6 +216,14 @@ BUILTIN_DEFINED_CLASSES: dict[str, DefinedClass] = {
         predicate=_is_verified_teammate_instruction,
         description=(
             "User message carrying '【frago team】' prefix and passing relay verification."
+        ),
+    ),
+    "VerifiedServerlessPeerMessage": DefinedClass(
+        class_id="VerifiedServerlessPeerMessage",
+        base_type=Event,
+        predicate=is_verified_serverless_peer_message,
+        description=(
+            "Inbound whisper message carrying '【frago whisper】' prefix and verified by local ledger."
         ),
     ),
     "DirectExecutableSchedule": DefinedClass(

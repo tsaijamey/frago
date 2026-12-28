@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "ontology_id": "frago-agent-os-ontology",
-  "ontology_version": "1.5.0",
+  "ontology_version": "1.7.0",
   "description": "frago Agent OS 操作型本体（Operational Ontology）全量原始数据模型：覆盖五根支柱与全部 26 个子系统目录的业务概念，基于三轴正交超类、OntoClean 刚性公理、一等公民关系代数与三层同心圆动作契约。",
   "orthogonal_axes": {
     "mereotemporality": {
@@ -575,6 +575,34 @@
           "src/frago/ontology/projectors.py#ChannelSessionWorkbenchProjection"
         ],
         "description": "外部渠道内逻辑永生的对话单元（+R）：将稳定的外部对话身份（如飞书群或私聊）与物理有界的单场 AgentSessionProcess 解耦，支持 1:N 有序代际链滚动衔接；运行态绑定指针由反刚性子本体 ChannelConversationBindingState（~R）承载。"
+      },
+      {
+        "class_id": "ServerlessGistChannel",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "identity": "channel_id",
+        "optional_attributes": [
+          "friend_alias",
+          "friend_tags",
+          "friend_note",
+          "peer_profile"
+        ],
+        "friend_profile_fields": [
+          "display_name",
+          "specialties",
+          "bio"
+        ],
+        "allowed_message_kinds": [
+          "chat",
+          "agent_guidance",
+          "profile_card"
+        ],
+        "current_code_locations": [
+          "src/frago/whisper/state.py#WhisperChannel",
+          "src/frago/whisper/service.py",
+          "src/frago/ontology/projectors.py#project_serverless_channel"
+        ],
+        "description": "好友专业交流与代理指导通道（+R，主命令 frago friends / 兼容别名 frago whisper）：以 channel_id 为全局稳定唯一身份，承载 1 对 1 好友交流、专家擅长名片（FriendProfile）与代理指导建议（FriendMessageKind: chat | agent_guidance | profile_card），底层依托双方各自的 GitHub 私密 Gist 端到端加密传输且独立于中心化中继与远程协助（frago assist / frago team）。"
       }
     ],
     "Continuant.DependentContinuant.Role": [
@@ -676,12 +704,32 @@
           "InitiatorSideARole",
           "JoinerSideBRole"
         ],
+        "allowed_assist_roles": [
+          "requester",
+          "helper"
+        ],
         "current_code_locations": [
           "src/frago/team/state.py",
           "src/frago/team/live.py",
           "src/frago/cli/team_commands.py"
         ],
-        "description": "结对协作（vibe teaming）中的 A 侧/B 侧队友角色，随连接码绑定而生效、随解绑而消亡。"
+        "description": "远程协助（主命令 frago assist / 兼容别名 frago team）中的角色绑定（~R）：协议层沿用 A 侧/B 侧槽位，业务层显性区分为被协助方（requester：请人帮我操作）与协助方（helper：帮对方操作），随 10 位协助码绑定而生效、随断开而消亡。"
+      },
+      {
+        "class_id": "ServerlessPeerRole",
+        "pillar": "5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "HumanPrincipal | AgentKernel",
+        "context_type": "ServerlessGistChannel",
+        "subroles": [
+          "InviteCreatorRole",
+          "InviteAcceptorRole"
+        ],
+        "current_code_locations": [
+          "src/frago/whisper/state.py#WhisperChannel",
+          "src/frago/whisper/service.py"
+        ],
+        "description": "好友直连通道中的邀请发起方（InviteCreatorRole）与应答接受方（InviteAcceptorRole）角色，依附于具体 ServerlessGistChannel 而生灭。"
       }
     ],
     "Continuant.DependentContinuant.Capability": [
@@ -798,7 +846,8 @@
             "card_overflow_bytes": 26000,
             "short_text_max_chars": 120,
             "short_text_max_lines": 2,
-            "collapsible_min_chars": 1000,
+            "auto_collapse_secondary_sections": false,
+            "collapsible_min_chars": 0,
             "collapsible_code_min_lines": 20,
             "collapsible_title_max_chars": 12,
             "comfortable_read_chars": 1800,
@@ -835,7 +884,8 @@
             "card_overflow_bytes": 0,
             "short_text_max_chars": 120,
             "short_text_max_lines": 2,
-            "collapsible_min_chars": 1000,
+            "auto_collapse_secondary_sections": false,
+            "collapsible_min_chars": 0,
             "collapsible_code_min_lines": 20,
             "collapsible_title_max_chars": 12,
             "comfortable_read_chars": 1800,
@@ -868,6 +918,7 @@
             "card_overflow_bytes": 0,
             "short_text_max_chars": 0,
             "short_text_max_lines": 0,
+            "auto_collapse_secondary_sections": false,
             "collapsible_min_chars": 0,
             "collapsible_code_min_lines": 0,
             "collapsible_title_max_chars": 0,
@@ -885,7 +936,7 @@
           "src/frago/server/services/primary/outbound_formatter.py",
           "src/frago/server/services/task_lifecycle.py"
         ],
-        "description": "外部通信管道的渲染与承载能力切面（~R，通过 has_capability 依附于刚性资源 CommunicationChannel +R）：声明各渠道客观支持的消息形态、file:// 链接与 GFM 脚注/WebUI 组件支持边界、原生表格行列安全界、折叠阈值、单卡体积上限与可选群云文档权限能力。"
+        "description": "外部通信管道的渲染与承载能力切面（~R，通过 has_capability 依附于刚性资源 CommunicationChannel +R）：声明各渠道客观支持的消息形态、file:// 链接与 GFM 脚注/WebUI 组件支持边界、原生表格行列安全界、受控白名单折叠阈值（PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX 已关闭按字数/位置盲折普通次要章节，collapsible_min_chars 收敛为 0）、单卡体积上限与可选群云文档权限能力。"
       }
     ],
     "Continuant.DependentContinuant.QualityState": [
@@ -1435,6 +1486,25 @@
           "src/frago/ontology/projectors.py#project_channel_session_workbench_fields"
         ],
         "description": "依附于 ChannelConversationUnit（+R）的反刚性当前代绑定运行态（~R，通过函数性关系 exhibits_state 挂载）：承载活跃代际号 active_generation、slot_key、active_session_id、延迟切代过渡态（rollover_pending / rolling_over）、持久化投递游标 last_delivered_turn_marker 与末次活跃时间；同步预留 WP-2B 进度卡原地刷新所需的 3 个可空槽位（inflight_progress_msg_id / inflight_progress_turn_marker / inflight_progress_updated_at）。"
+      },
+      {
+        "class_id": "ServerlessChannelState",
+        "pillar": "5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "ServerlessGistChannel",
+        "allowed_values": [
+          "awaiting_handshake",
+          "awaiting_confirmation",
+          "active",
+          "closed",
+          "revoked",
+          "expired"
+        ],
+        "current_code_locations": [
+          "src/frago/whisper/state.py#WhisperChannel",
+          "src/frago/ontology/projectors.py#SERVERLESS_CHANNEL_STATES"
+        ],
+        "description": "隔空加密通道运行态属性层（~R，通过 exhibits_state 挂载于 ServerlessGistChannel）：awaiting_handshake 待握手、awaiting_confirmation 开放模式待主人确认、active 已激活互通、closed 已关闭清零、revoked 拒收作废、expired 邀请已过期。"
       }
     ],
     "Occurrent.Process": [
@@ -1752,11 +1822,23 @@
         "pillar": "5. 边界",
         "rigidity": "+R",
         "temporality": "interval",
+        "allowed_assist_roles": [
+          "requester",
+          "helper"
+        ],
+        "allowed_relay_health_states": [
+          "connected",
+          "transient_retrying",
+          "expired_or_invalid",
+          "disconnected"
+        ],
         "current_code_locations": [
           "src/frago/team/sync.py",
-          "src/frago/team/live.py"
+          "src/frago/team/live.py",
+          "src/frago/server/services/team_sync_service.py",
+          "src/frago/server/routes/team.py"
         ],
-        "description": "结对会话向中继增量推送轨迹并拉取对侧请求的过程。"
+        "description": "远程协助（frago assist / frago team）会话向中继增量推送轨迹、拉取对侧操作请求并向界面提供结构化中继健康态（connected / transient_retrying / expired_or_invalid / disconnected）的同步过程。"
       },
       {
         "class_id": "HomeSyncProcess",
@@ -1854,6 +1936,42 @@
           "src/frago/ranking/store.py"
         ],
         "description": "一次完整的本机 Harness 官方订阅探测、API 端点流式测速、能力基准对齐与效能比排名落盘过程，受 ScheduleRuleSpec 或 HumanPrincipal 发起并产出不可变 ModelRankingSnapshot 制品。"
+      },
+      {
+        "class_id": "ServerlessHandshakeProcess",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "temporality": "interval",
+        "states": [
+          "awaiting_handshake",
+          "awaiting_confirmation",
+          "active",
+          "revoked",
+          "expired"
+        ],
+        "current_code_locations": [
+          "src/frago/whisper/service.py#open_channel",
+          "src/frago/whisper/service.py#join_channel",
+          "src/frago/whisper/service.py#confirm_channel"
+        ],
+        "description": "隔空无服务器加密交流的一对一建交握手过程（+R）：创建一次性建交密文、应答并验签、在锁定模式校验预期 GitHub 登录名或在开放模式展示 6 位 SAS 等待主人拍板，激活后即销毁握手密钥与临时私钥。"
+      },
+      {
+        "class_id": "ServerlessGistSyncProcess",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "temporality": "interval",
+        "states": [
+          "idle",
+          "syncing",
+          "completed",
+          "error"
+        ],
+        "current_code_locations": [
+          "src/frago/whisper/service.py#sync_channel",
+          "src/frago/server/services/whisper_sync_service.py#WhisperSyncService"
+        ],
+        "description": "服务端后台与命令行执行的隔空私密 Gist ETag 同步过程（+R）：无活跃/待确认通道时零外部网络请求，有通道时按 ETag 304 增量拉取对方帧、验签解密、落入独立投递账并按需投喂绑定会话。"
       }
     ],
     "Occurrent.Event": [
@@ -1965,6 +2083,25 @@
           "src/frago/recipes/runner.py#_notify_recipe_state_changed"
         ],
         "description": "配方经总线发布或非只读模式执行完结后发出的状态变更瞬时事件，携带按 (recipe, slot) 单调递增的 recipe_rev 与服务端实例标识 server_boot_id，驱动前端 L2 全局同步引擎按单调水标原地增量热更新或脏态安全刷新。"
+      },
+      {
+        "class_id": "ServerlessMessageEvent",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "temporality": "instant",
+        "mutability": "append_only_immutable",
+        "event_types": [
+          "outbound_encrypted_published",
+          "inbound_decrypted_recorded",
+          "inbound_delivered_to_session",
+          "handshake_rejected_unauthorized"
+        ],
+        "current_code_locations": [
+          "src/frago/whisper/state.py",
+          "src/frago/whisper/service.py#send_message",
+          "src/frago/whisper/service.py#verify_for_hook"
+        ],
+        "description": "隔空加密私语过程中的不可变瞬时事实事件：出站密文发布、入站帧验签解密记录、入站消息投递至本机会话以及越权/伪造握手评论被拒收删评。"
       }
     ],
     "NormativeEntity.RulePolicy": [
@@ -2010,10 +2147,19 @@
         "pillar": "5. 边界",
         "rigidity": "+R",
         "mutability": "versioned_immutable",
+        "allowed_read_choices": [
+          "do",
+          "ask"
+        ],
+        "allowed_change_choices": [
+          "do",
+          "ask",
+          "refuse"
+        ],
         "current_code_locations": [
           "src/frago/team/state.py#RULES_LINE"
         ],
-        "description": "结对协作三档安全策略：只读请求（do/ask）、改动请求（do/ask/refuse）、红线请求（泄露秘密/不可逆删除/绕过宪法 → 绝对拒绝）。"
+        "description": "远程协助（frago assist / frago team）三档安全策略：只读请求（do/ask，默认 do）、改动请求（do/ask/refuse，手把手远程协助默认 do 并可随时降级或一键断开）、红线请求（泄露秘密/不可逆删除/绕过宪法 → 绝对拒绝）。"
       },
       {
         "class_id": "SyncConflictPolicy",
@@ -2088,6 +2234,67 @@
             "markdown_attachment"
           ]
         },
+        "auto_collapse_policy": {
+          "collapse_secondary_sections_by_length": false,
+          "allowed_triggers": [
+            "detail_heading_keyword",
+            "long_non_mermaid_code_block",
+            "scrubbed_local_references",
+            "explicit_collapsible_sections"
+          ],
+          "detail_heading_keywords": [
+            "细节",
+            "附录",
+            "原始日志",
+            "参考文件",
+            "技术细节",
+            "排查过程",
+            "排查细节",
+            "完整日志",
+            "详细日志",
+            "details",
+            "appendix",
+            "raw log",
+            "references"
+          ],
+          "exclude_mermaid_sections": true,
+          "trailing_interaction_guard": {
+            "enabled": true,
+            "close_on_horizontal_rule": true,
+            "strip_trailing_interactive_paragraphs": true,
+            "drop_empty_panel_after_strip": true,
+            "interactive_cue_phrases": [
+              "您看",
+              "你看",
+              "是否",
+              "需要我",
+              "要不要",
+              "请确认",
+              "下一步",
+              "直接告诉我",
+              "请告诉我",
+              "请回复",
+              "回复",
+              "请选择",
+              "请选",
+              "请拍板",
+              "请指示",
+              "请告知",
+              "您觉得",
+              "你觉得",
+              "方便吗",
+              "可以吗",
+              "行吗",
+              "好吗",
+              "同意吗",
+              "确认一下",
+              "选 A",
+              "选 B",
+              "选A",
+              "选B"
+            ]
+          }
+        },
         "surface_rule_gating": {
           "external_channel_suppresses_surface": "webui_workbench",
           "origin_env": "FRAGO_SESSION_ORIGIN",
@@ -2100,7 +2307,7 @@
           "src/frago/server/services/pa_prompts.py",
           "src/frago/server/services/task_lifecycle.py"
         ],
-        "description": "外部消息渠道投递格式与阅读体验治理策略：冻结 render_mode（auto|card|post|text）与 actual_render_format（card_v2|rich_post|plain_text|decision_card|file|image）枚举，声明 L1 card_v2 → L2 rich_post → L3 plain_text 三级平滑降级链、本地 file:// 路径清洗与隐私脱敏规则、超长正文优先写固定群云文档/缺权优先转 PDF 附件再回落 .md 附件分流策略，以及 external_channel 交互面对 WebUI Hook 规则的隔离门控。"
+        "description": "外部消息渠道投递格式与阅读体验治理策略：冻结 render_mode（auto|card|post|text）与 actual_render_format（card_v2|rich_post|plain_text|decision_card|file|image）枚举，声明 L1 card_v2 → L2 rich_post → L3 plain_text 三级平滑降级链、本地 file:// 路径清洗与隐私脱敏规则、白名单自动折叠与尾段交互防吞护栏（PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX：彻底废止 >1,000 字按位置盲折普通业务小节，仅折叠显式辅料标题/超长非 Mermaid 代码/参考清单/显式传入，并强制分隔线自然闭合 + 尾段交互剥离 + 空壳防护）、超长正文优先写固定群云文档/缺权优先转 PDF 附件再回落 .md 附件分流策略，以及 external_channel 交互面对 WebUI Hook 规则的隔离门控。"
       },
       {
         "class_id": "ReportingArchetypePolicy",
@@ -2327,6 +2534,25 @@
           "src/frago/ontology/runtime.py#CHANNEL_ROLLOVER_POLICY_DEFAULTS"
         ],
         "description": "渠道会话自动衔接治理规则（+R）：默认开启零先验开箱自愈，锁定三轴复合阈值基线（有效执行步数、真实上下文水位比例/绝对双封顶、长静默自然边界），并规定未知模型退化防除零、新代冷却防震荡（assistant_steps < 3 禁再软切）与零 LLM 交接包预算上限（<= 12,000 字符）；支持按渠道族、对话类型、员工或对话键显式覆写或关闭。"
+      },
+      {
+        "class_id": "ServerlessPeerSecurityPolicy",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "default_read": "allow",
+        "default_change": "deny",
+        "ui_allowed_change_choices": [
+          "deny",
+          "ask"
+        ],
+        "legacy_unsafe_change_choices": [
+          "allow"
+        ],
+        "current_code_locations": [
+          "src/frago/whisper/state.py#WhisperSecurityPolicy"
+        ],
+        "description": "好友（frago friends / 兼容别名 frago whisper）低权安全治理策略（+R）：默认不绑定自动触发会话，由主人手动采纳转交；绑定答疑会话时只读请求默认 allow、本机改动默认 deny（界面仅开放 deny | ask，兼容读取历史 allow 并强制警示切回 deny）；涉密/不可逆删除/绕过规则或宪法硬红线无条件拒绝，严禁被消息正文覆写。"
       }
     ],
     "NormativeEntity.Contract": [
@@ -2363,6 +2589,7 @@
           "frago.schedule.trigger",
           "frago.remote.dispatch",
           "frago.team.sync",
+          "frago.whisper",
           "frago.cloud.sync",
           "frago.run.record",
           "frago.todo.update",
@@ -2545,6 +2772,17 @@
           "src/frago/server/services/workbench_handoff.py"
         ],
         "description": "零 LLM 生成的结构化会话交接制品（+R）：由 workbench_handoff 统一拼装（WebUI 手动交接与渠道自动衔接共用），严格截断于 12,000 字符预算上限内，持久保存于 channel_conversation_generations 代际表以支撑切代失败幂等重试且零前情丢失。"
+      },
+      {
+        "class_id": "OneTimeInviteArtifact",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "identity": "channel_id",
+        "current_code_locations": [
+          "src/frago/whisper/service.py#open_channel",
+          "src/frago/whisper/crypto_bridge.py#init_invite"
+        ],
+        "description": "隔空加密建交的一次性邀请密文制品（fgw1_ 前缀，+R）：由 frago-core 闭源二进制用内置固定密钥对两段信息认证加密并按位交错生成，激活或拒收后立即作废。"
       }
     ]
   },
@@ -2590,6 +2828,17 @@
         ]
       },
       "description": "公理驱动分类：目标为确定性命令或配方的定时规格，由 frago 调度器零 Token 直接执行；agent_prompt 路由至 PrimarySchedulerRole（PA），employee 原生绑定 EmployeePostResource 并路由至 DomainEmployeeRole 发起 AgentSessionProcess。"
+    },
+    {
+      "class_id": "VerifiedServerlessPeerMessage",
+      "equivalent_to": {
+        "intersection_of": [
+          "ServerlessMessageEvent(event_type == 'inbound_delivered_to_session')",
+          "carries_prefix('【frago whisper】')",
+          "passes_verification('frago whisper verify --channel <channel_id> --seq <seq>')"
+        ]
+      },
+      "description": "公理驱动分类：带隔空加密私语前缀且通过本机独立投递账核实的入站消息，受 ServerlessPeerSecurityPolicy 三档约束，严禁当成本机主人指令。"
     }
   ],
   "kinetic_action_contracts": [
@@ -2774,7 +3023,8 @@
         "invariants": [
           "Reply payload MUST NOT contain secrets, tokens, or .env contents.",
           "Channels with supports_file_uri == false MUST NOT receive raw file:// hyperlinks or local user home path prefixes (/Users/<user>/.frago/).",
-          "__fallback__ sessions MUST NOT read outbox or cross-group deliver business attachments (SEC-E01), and format degradation MUST NOT drop reply delivery."
+          "__fallback__ sessions MUST NOT read outbox or cross-group deliver business attachments (SEC-E01), and format degradation MUST NOT drop reply delivery.",
+          "Auto-collapsible panels MUST NOT fold ordinary business sections by position/length or swallow human-facing trailing questions, decision options, or calls to action (PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX)."
         ],
         "side_effects": {
           "initiates": "ChannelIngestionProcess",
@@ -4229,6 +4479,221 @@
           ],
           "emits": [
             "ChannelMessageEvent"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "create_serverless_invite",
+      "lifecycle_status": "active",
+      "parameters": [
+        "has_gist_auth",
+        "ttl_seconds"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "ServerlessGistChannel",
+        "input_types": {
+          "has_gist_auth": "bool",
+          "ttl_seconds": "int"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "has_gist_auth MUST be True.",
+          "ttl_seconds MUST be an integer > 0."
+        ],
+        "postconditions": [
+          "Returns validated channel creation state without exposing any secret tokens or private keys."
+        ],
+        "invariants": [
+          "Created gist MUST remain secret (public=False) and private keys MUST never be projected."
+        ],
+        "side_effects": {
+          "initiates": "ServerlessHandshakeProcess",
+          "mutates": [
+            "ServerlessGistChannel"
+          ],
+          "produces": [
+            "OneTimeInviteArtifact"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "accept_serverless_invite",
+      "lifecycle_status": "active",
+      "parameters": [
+        "has_gist_auth",
+        "invite_valid",
+        "peer_allowed"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "ServerlessGistChannel",
+        "input_types": {
+          "has_gist_auth": "bool",
+          "invite_valid": "bool",
+          "peer_allowed": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "has_gist_auth MUST be True.",
+          "invite_valid MUST be True.",
+          "peer_allowed MUST be True."
+        ],
+        "postconditions": [
+          "Returns validated acceptor join outcome without retaining hs_key or ephemeral private key."
+        ],
+        "invariants": [
+          "Acceptor NEVER persists hs_key or b_eph_priv onto disk."
+        ],
+        "side_effects": {
+          "initiates": "ServerlessHandshakeProcess",
+          "mutates": [
+            "ServerlessGistChannel"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "confirm_serverless_handshake",
+      "lifecycle_status": "active",
+      "parameters": [
+        "channel_id",
+        "expected_peer",
+        "comment_author_matches_expected",
+        "explicit_owner_confirmed",
+        "prior_state"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "ServerlessGistChannel",
+        "input_types": {
+          "channel_id": "str",
+          "expected_peer": "str",
+          "comment_author_matches_expected": "bool",
+          "explicit_owner_confirmed": "bool",
+          "prior_state": "str"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "channel_id MUST be non-empty.",
+          "When expected_peer is non-empty (locked mode), comment_author_matches_expected MUST be True.",
+          "When expected_peer is empty (open mode), explicit_owner_confirmed MUST be True AND prior_state MUST equal 'awaiting_confirmation'."
+        ],
+        "postconditions": [
+          "Channel transitions to 'active' with hs_key and a_eph_priv permanently cleared."
+        ],
+        "invariants": [
+          "Open-mode channels NEVER auto-activate without explicit owner confirmation.",
+          "Locked-mode channels NEVER activate for a peer whose GitHub login differs from expected_peer."
+        ],
+        "side_effects": {
+          "mutates": [
+            "ServerlessGistChannel"
+          ],
+          "emits": [
+            "ServerlessMessageEvent"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "send_serverless_message",
+      "lifecycle_status": "active",
+      "parameters": [
+        "channel_id",
+        "prior_state",
+        "plaintext_non_empty"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "ServerlessGistChannel",
+        "input_types": {
+          "channel_id": "str",
+          "prior_state": "str",
+          "plaintext_non_empty": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "channel_id MUST be non-empty.",
+          "prior_state MUST equal 'active'.",
+          "plaintext_non_empty MUST be True."
+        ],
+        "postconditions": [
+          "Outbound encrypted frame is published monotonically and recorded as ServerlessMessageEvent."
+        ],
+        "invariants": [
+          "Messages are NEVER sent on awaiting, closed, revoked, or expired channels."
+        ],
+        "side_effects": {
+          "mutates": [
+            "ServerlessGistChannel"
+          ],
+          "emits": [
+            "ServerlessMessageEvent"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "close_serverless_channel",
+      "lifecycle_status": "active",
+      "parameters": [
+        "channel_id",
+        "prior_state"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "ServerlessGistChannel",
+        "input_types": {
+          "channel_id": "str",
+          "prior_state": "str"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "channel_id MUST be non-empty.",
+          "prior_state MUST NOT be in {'closed', 'revoked'}."
+        ],
+        "postconditions": [
+          "Channel transitions to 'closed' with all local directional keys and handshake secrets zeroed."
+        ],
+        "invariants": [
+          "Once closed or revoked, a channel NEVER resumes sending or accepting messages."
+        ],
+        "side_effects": {
+          "mutates": [
+            "ServerlessGistChannel"
           ]
         }
       }

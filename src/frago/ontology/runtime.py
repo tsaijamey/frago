@@ -3687,3 +3687,260 @@ def build_reply_to_inbound_channel_contract(
         },
         return_type=None,
     )
+
+
+# ============================================================================
+# Serverless Gist Chat (`frago whisper`) Kinetic Contracts (v1.6.0)
+# ============================================================================
+
+_WHISPER_FORBIDDEN_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "github_token",
+        "token",
+        "hs_key",
+        "hs_key_b64",
+        "a_eph_priv",
+        "a_eph_priv_b64",
+        "b_eph_priv",
+        "b_eph_priv_b64",
+        "k_a2b",
+        "k_a2b_b64",
+        "k_b2a",
+        "k_b2a_b64",
+        "private_key",
+    }
+)
+
+
+def _whisper_result_has_no_secrets(ctx: Mapping[str, Any]) -> bool:
+    res = ctx.get("result")
+    if not isinstance(res, Mapping):
+        return False
+    lowered_keys = {str(k).strip().lower() for k in res}
+    if lowered_keys & _WHISPER_FORBIDDEN_SECRET_KEYS:
+        return False
+    serialized = json.dumps(res, ensure_ascii=False, default=str)
+    return not bool(_SECRET_LEAK_PATTERN.search(serialized))
+
+
+def build_create_serverless_invite_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `create_serverless_invite` pure kinetic contract (v1.6.0 Gate 3)."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "create_serverless_invite",
+        preconditions=(
+            ConditionCheck(
+                description="has_gist_auth MUST be True.",
+                predicate=lambda args: args.get("has_gist_auth") is True,
+            ),
+            ConditionCheck(
+                description="ttl_seconds MUST be an integer > 0.",
+                predicate=lambda args: (
+                    isinstance(args.get("ttl_seconds"), int)
+                    and not isinstance(args.get("ttl_seconds"), bool)
+                    and int(args["ttl_seconds"]) > 0
+                ),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Result MUST NOT expose github_token, hs_key, or private keys.",
+                predicate=lambda ctx: "result" not in ctx or _whisper_result_has_no_secrets(ctx),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns a dict/mapping without secret leakage.",
+                predicate=_whisper_result_has_no_secrets,
+            ),
+        ),
+        input_types={"has_gist_auth": bool, "ttl_seconds": int},
+        return_type=dict,
+    )
+
+
+def build_accept_serverless_invite_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `accept_serverless_invite` pure kinetic contract (v1.6.0 Gate 3)."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "accept_serverless_invite",
+        preconditions=(
+            ConditionCheck(
+                description="has_gist_auth MUST be True.",
+                predicate=lambda args: args.get("has_gist_auth") is True,
+            ),
+            ConditionCheck(
+                description="invite_valid MUST be True.",
+                predicate=lambda args: args.get("invite_valid") is True,
+            ),
+            ConditionCheck(
+                description="peer_allowed MUST be True.",
+                predicate=lambda args: args.get("peer_allowed") is True,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Acceptor MUST NOT leak or persist hs_key or b_eph_priv.",
+                predicate=lambda ctx: "result" not in ctx or _whisper_result_has_no_secrets(ctx),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns validated join outcome without secret leakage.",
+                predicate=_whisper_result_has_no_secrets,
+            ),
+        ),
+        input_types={"has_gist_auth": bool, "invite_valid": bool, "peer_allowed": bool},
+        return_type=dict,
+    )
+
+
+def build_confirm_serverless_handshake_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `confirm_serverless_handshake` pure kinetic contract encoding 1A guardrails (v1.6.0 Gate 3)."""
+
+    def _valid_1a_confirmation(args: Mapping[str, Any]) -> bool:
+        expected_peer = str(args.get("expected_peer") or "").strip()
+        prior_state = str(args.get("prior_state") or "").strip()
+        if expected_peer:
+            return (
+                args.get("comment_author_matches_expected") is True
+                and prior_state in {"awaiting_handshake", "awaiting_confirmation"}
+            )
+        return (
+            args.get("explicit_owner_confirmed") is True
+            and prior_state == "awaiting_confirmation"
+        )
+
+    def _post_confirmed(ctx: Mapping[str, Any]) -> bool:
+        if not _whisper_result_has_no_secrets(ctx):
+            return False
+        res = ctx.get("result")
+        assert isinstance(res, Mapping)
+        state = res.get("state")
+        return state is None or state == "active"
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "confirm_serverless_handshake",
+        preconditions=(
+            ConditionCheck(
+                description="channel_id MUST be non-empty.",
+                predicate=lambda args: bool(str(args.get("channel_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="1A guardrail: locked mode requires expected_peer match; open mode requires explicit_owner_confirmed and prior_state == 'awaiting_confirmation'.",
+                predicate=_valid_1a_confirmation,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Confirmation MUST NOT expose secrets in contract output.",
+                predicate=lambda ctx: "result" not in ctx or _whisper_result_has_no_secrets(ctx),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Confirmed channel transitions to 'active' with zero secret leaks.",
+                predicate=_post_confirmed,
+            ),
+        ),
+        input_types={
+            "channel_id": str,
+            "expected_peer": str,
+            "comment_author_matches_expected": bool,
+            "explicit_owner_confirmed": bool,
+            "prior_state": str,
+        },
+        return_type=dict,
+    )
+
+
+def build_send_serverless_message_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `send_serverless_message` pure kinetic contract (v1.6.0 Gate 3)."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "send_serverless_message",
+        preconditions=(
+            ConditionCheck(
+                description="channel_id MUST be non-empty.",
+                predicate=lambda args: bool(str(args.get("channel_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="prior_state MUST equal 'active' before sending.",
+                predicate=lambda args: str(args.get("prior_state") or "").strip() == "active",
+            ),
+            ConditionCheck(
+                description="plaintext_non_empty MUST be True.",
+                predicate=lambda args: args.get("plaintext_non_empty") is True,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Send output MUST NOT leak keys or tokens.",
+                predicate=lambda ctx: "result" not in ctx or _whisper_result_has_no_secrets(ctx),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns dict result with zero secret leakage.",
+                predicate=_whisper_result_has_no_secrets,
+            ),
+        ),
+        input_types={
+            "channel_id": str,
+            "prior_state": str,
+            "plaintext_non_empty": bool,
+        },
+        return_type=dict,
+    )
+
+
+def build_close_serverless_channel_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `close_serverless_channel` pure kinetic contract (v1.6.0 Gate 3)."""
+
+    def _post_closed(ctx: Mapping[str, Any]) -> bool:
+        if not _whisper_result_has_no_secrets(ctx):
+            return False
+        res = ctx.get("result")
+        assert isinstance(res, Mapping)
+        state = res.get("state")
+        return state is None or state == "closed"
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "close_serverless_channel",
+        preconditions=(
+            ConditionCheck(
+                description="channel_id MUST be non-empty.",
+                predicate=lambda args: bool(str(args.get("channel_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="prior_state MUST NOT already be in {'closed', 'revoked'}.",
+                predicate=lambda args: str(args.get("prior_state") or "").strip() not in {"closed", "revoked"},
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Closed channel projection MUST NOT leak secrets.",
+                predicate=lambda ctx: "result" not in ctx or _whisper_result_has_no_secrets(ctx),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Channel transitions to 'closed' with zero secret leaks.",
+                predicate=_post_closed,
+            ),
+        ),
+        input_types={"channel_id": str, "prior_state": str},
+        return_type=dict,
+    )
