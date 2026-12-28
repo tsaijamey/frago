@@ -6,11 +6,10 @@
 
 **为什么已经是 frago 自己的文件了还要再备一份。** CoreAgent 的记录本来就是磁盘上的
 JSONL（``~/.frago/coreagent/sessions/<工作目录编码>/<会话编号>.jsonl``），看着不需要备份。
-但**命令行那一侧读的不是那个目录**：``frago session list`` 扫的是
-``~/.frago/sessions/<家名>/<会话编号>/raw.jsonl``，``frago session search`` 的语料也是
-同一棵树（``search.py`` 的 ``_CORE_DIRS`` 自己写着「MUST 与会话备份的写入侧对齐」）。
-少这一份，CoreAgent 的会话在命令行上就是不存在——清单里没有、检索也搜不到，而网页会话页
-因为直接读原生根，一直看得见。两边对不上，人才会以为"没做过"。
+但**命令行检索语料读的是备份目录**：``frago session search`` 扫的是
+``~/.frago/sessions/<家名>/<会话编号>/raw.jsonl``（``search.py`` 的 ``_CORE_DIRS``
+写着「MUST 与会话备份的写入侧对齐」）。``frago session list`` 在镜像缺失时也会读取
+CoreAgent 原生记录，避免后台同步停用后清单漏报；检索仍需要备份。
 
 备份文件就是账本：已经备到第几条，看它自己有多少行，不另记偏移。记录只会被追加，所以行数
 是稳定的游标。

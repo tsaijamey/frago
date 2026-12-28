@@ -1,18 +1,19 @@
 """CoreAgent 会话镜像进会话存储这一件事的单测。
 
-要点只有一个：**命令行那一侧读的是 ``~/.frago/sessions/``，不是 CoreAgent 自己的根。**
-少这一份镜像，CoreAgent 的会话在 ``frago session list`` 里没有、在 ``frago session search``
-里也搜不到——而网页会话页因为直接读原生根，一直看得见。两边对不上，人才会以为"没做过"。
-
-所以这里盯两件事：镜像的落点与增量语义（与另外三家同构），以及镜像落下去之后命令行这一侧
-真的认得它。
+镜像为 ``frago session search`` 提供检索语料；``frago session list`` 在镜像缺失时
+读取 CoreAgent 自己的根。因此需要检查镜像的落点与增量语义，以及清单在同步前后均可读。
 """
 
+import json
 import os
 import time
+from datetime import UTC, datetime, timedelta
 
+from click.testing import CliRunner
+
+from frago.cli.session_commands import list_cmd
 from frago.session import coreagent_store, coreagent_sync, search, storage
-from frago.session.models import AgentType
+from frago.session.models import AgentType, SessionStatus
 
 _SID = "core_e2edemo0001"
 _WORKDIR = "-private-tmp-work"
@@ -235,3 +236,54 @@ def test_已结束的_CoreAgent_会话在清单里显示_completed_与真实步�
 
     steps = storage.read_steps("core_finished01", AgentType.COREAGENT)
     assert len(steps) == 5
+
+
+def test_native_only_sessions_are_listed_without_mirroring(mock_home):
+    """A disabled background sync must not hide an existing native transcript."""
+    now = datetime.now(UTC)
+    old = now - timedelta(days=2)
+
+    def row(timestamp, message):
+        return json.dumps({
+            "type": "assistant",
+            "timestamp": timestamp.isoformat(),
+            "message": {"role": "assistant", "content": [{"type": "text", "text": message}]},
+        })
+
+    archived = _write_source(mock_home, [row(old, "archived")], "core_archived")
+    os.utime(archived, (old.timestamp(), old.timestamp()))
+    coreagent_sync.sync_coreagent_sessions()
+    source = _write_source(mock_home, [row(now, "native")], "core_native")
+    slots = coreagent_sync.raw_backup_path("core_native").parent
+    slots.mkdir(parents=True)
+    (slots / "observer-slots.json").write_text("{}", encoding="utf-8")
+    _write_source(mock_home, [], "core_empty")
+    original = source.read_bytes()
+
+    result = CliRunner().invoke(list_cmd, ["--agent-type", "coreagent", "--json"])
+    assert result.exit_code == 0, result.output
+    assert [s["session_id"] for s in json.loads(result.output)] == ["core_native", "core_archived"]
+    sessions = storage.list_sessions(agent_type=AgentType.COREAGENT, limit=10)
+    assert [s.session_id for s in sessions] == ["core_native", "core_archived"]
+    assert storage.list_sessions(agent_type=AgentType.COREAGENT, limit=1)[0].session_id == "core_native"
+    assert storage.count_sessions(agent_type=AgentType.COREAGENT) == 2
+    assert storage.list_sessions(agent_type=AgentType.CLAUDE, limit=10) == []
+    assert "core_native" in [s.session_id for s in storage.list_sessions(limit=10)]
+    assert "core_native" in [s.session_id for s in storage.list_sessions(
+        agent_type=AgentType.COREAGENT, status=SessionStatus.COMPLETED, limit=10
+    )]
+    assert storage.count_sessions(agent_type=AgentType.COREAGENT, status=SessionStatus.COMPLETED) == 2
+    assert not coreagent_sync.raw_backup_path("core_native").exists()
+    assert source.read_bytes() == original
+    assert (slots / "observer-slots.json").read_text(encoding="utf-8") == "{}"
+
+
+def test_native_only_sessions_without_session_storage_root(mock_home, monkeypatch):
+    monkeypatch.setenv("FRAGO_SESSION_DIR", str(mock_home / "missing-sessions"))
+    source = _write_source(mock_home, ['{"type":"user","message":{"content":"hello"}}'])
+    assert not storage.get_session_base_dir().exists()
+    sessions = storage.list_sessions(limit=10)
+    assert [s.session_id for s in sessions] == [_SID]
+    assert sessions[0].source_file == str(source)
+    assert storage.count_sessions() == 1
+    assert not storage.get_session_base_dir().exists()
