@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -84,6 +84,16 @@ def _parse_interval(spec: str) -> int:
         return int(spec)
 
 
+class ScheduleAlreadyRunningError(RuntimeError):
+    """A manual run cannot start while another run holds this schedule."""
+
+
+# FileGuard is thread-reentrant, so distinguish concurrent coroutines (and
+# separate service instances) before acquiring the inter-process advisory lock.
+_RUN_RESERVATIONS: set[Path] = set()
+_RUN_RESERVATIONS_LOCK = threading.Lock()
+
+
 class SchedulerService:
     """定时任务的调度与执行。机械任务自己跑，自然语言任务转给 PA。"""
 
@@ -114,6 +124,26 @@ class SchedulerService:
             lock = asyncio.Lock()
             self._schedule_locks[schedule_id] = lock
         return lock
+
+    @contextlib.contextmanager
+    def _reserve_run(self, schedule_id: str) -> Iterator[None]:
+        path = self._schedules_path.resolve()
+        digest = hashlib.sha256(schedule_id.encode()).hexdigest()
+        run_lock = path.parent / "locks" / "schedules" / f"{path.name}-{digest}"
+        with _RUN_RESERVATIONS_LOCK:
+            if run_lock in _RUN_RESERVATIONS:
+                raise ScheduleAlreadyRunningError(f"Schedule {schedule_id} is already running")
+            _RUN_RESERVATIONS.add(run_lock)
+        try:
+            with contextlib.ExitStack() as stack:
+                try:
+                    stack.enter_context(locked_file(run_lock, timeout_s=0, exclusive=True))
+                except FileLockTimeoutError as exc:
+                    raise ScheduleAlreadyRunningError(f"Schedule {schedule_id} is already running") from exc
+                yield
+        finally:
+            with _RUN_RESERVATIONS_LOCK:
+                _RUN_RESERVATIONS.discard(run_lock)
 
     @classmethod
     def get_instance(cls) -> "SchedulerService":
@@ -809,7 +839,8 @@ class SchedulerService:
         outcome: Any,
         decision: Any,
         notify_result: dict[str, Any],
-        triggered_at: str | None,
+        triggered_at: str,
+        manual: bool,
     ) -> None:
         try:
             with locked_file(
@@ -819,7 +850,7 @@ class SchedulerService:
                 for s in self._schedules:
                     if s["id"] != schedule_id:
                         continue
-                    if triggered_at is None and schedule.get("last_run_at"):
+                    if not manual and schedule.get("last_run_at"):
                         s["last_run_at"] = schedule["last_run_at"]
                         s["run_count"] = max(
                             int(s.get("run_count", 0)), int(schedule.get("run_count", 0))
@@ -851,8 +882,8 @@ class SchedulerService:
                         s["consecutive_notify_failures"] = 0
                         s["last_notify_error"] = None
                     run_item = {
-                        "triggered_at": triggered_at or s.get("last_run_at", _now_utc().isoformat()),
-                        "manual": triggered_at is not None,
+                        "triggered_at": triggered_at,
+                        "manual": manual,
                         "status": s["last_status"],
                         "kind": s.get("kind"),
                         "exit_code": outcome.exit_code,
@@ -987,34 +1018,68 @@ class SchedulerService:
         self._active_schedule_ids.add(schedule_id)
         try:
             async with lock:
-                # Ensure we mutate the current dict in self._schedules even if _load() replaced the list
-                for s in self._schedules:
-                    if s["id"] == schedule_id:
-                        if s is not schedule:
-                            s.update(schedule)
-                            schedule = s
-                        break
+                with contextlib.ExitStack() as reservation:
+                    while True:
+                        try:
+                            reservation.enter_context(self._reserve_run(schedule_id))
+                            break
+                        except ScheduleAlreadyRunningError:
+                            if overlap == "skip":
+                                return
+                            await asyncio.sleep(TICK_INTERVAL)
 
-                # Immediately update last_run_at to prevent re-triggering on next tick
-                now_iso = _now_utc().isoformat()
-                schedule = await asyncio.to_thread(
-                    self._record_run_start_sync, schedule_id, now_iso, schedule
-                )
+                    # Ensure we mutate the current dict in self._schedules even if _load() replaced the list
+                    for s in self._schedules:
+                        if s["id"] == schedule_id:
+                            if s is not schedule:
+                                s.update(schedule)
+                                schedule = s
+                            break
 
-                await self._execute_native(schedule)
+                    # Immediately update last_run_at to prevent re-triggering on next tick
+                    now_iso = _now_utc().isoformat()
+                    schedule = await asyncio.to_thread(
+                        self._record_run_start_sync, schedule_id, now_iso, schedule
+                    )
+                    await self._execute_native(schedule)
         finally:
             self._active_schedule_ids.discard(schedule_id)
 
-    async def run_manual(self, schedule: dict[str, Any], *, triggered_at: str) -> None:
-        """手动立即触发：加同一把 schedule_id 锁防并发重入，不改正常调度周期。"""
+    async def start_manual(self, schedule: dict[str, Any], *, triggered_at: str) -> asyncio.Task[None]:
+        """Reserve the run before accepting it, including from a separate CLI process."""
         schedule_id = schedule["id"]
         lock = self._get_schedule_lock(schedule_id)
-        self._active_schedule_ids.add(schedule_id)
+        if schedule_id in self._active_schedule_ids or lock.locked():
+            raise ScheduleAlreadyRunningError(f"Schedule {schedule_id} is already running")
+        await lock.acquire()
+        reservation = contextlib.ExitStack()
         try:
-            async with lock:
-                await self._execute_native(schedule, triggered_at=triggered_at)
-        finally:
+            reservation.enter_context(self._reserve_run(schedule_id))
+            self._active_schedule_ids.add(schedule_id)
+            task = asyncio.create_task(self._execute_native(schedule, triggered_at=triggered_at))
+        except BaseException:
             self._active_schedule_ids.discard(schedule_id)
+            try:
+                reservation.close()
+            finally:
+                lock.release()
+            raise
+
+        def release(_task: asyncio.Task[None]) -> None:
+            # Also runs if the task is cancelled before its coroutine starts.
+            self._active_schedule_ids.discard(schedule_id)
+            try:
+                reservation.close()
+            finally:
+                lock.release()
+
+        task.add_done_callback(release)
+        return task
+
+    async def run_manual(self, schedule: dict[str, Any], *, triggered_at: str) -> None:
+        """Run once without advancing the regular schedule cycle."""
+        task = await self.start_manual(schedule, triggered_at=triggered_at)
+        await task
 
     async def _execute_native(
         self, schedule: dict[str, Any], *, triggered_at: str | None = None
@@ -1033,7 +1098,8 @@ class SchedulerService:
         }
 
         exec_schedule = dict(schedule)
-        exec_schedule["_triggered_at"] = triggered_at or schedule.get("last_run_at") or _now_utc().isoformat()
+        run_triggered_at = triggered_at or schedule.get("last_run_at") or _now_utc().isoformat()
+        exec_schedule["_triggered_at"] = run_triggered_at
         exec_schedule["_seq"] = max(
             int(schedule.get("run_count") or 0),
             len(schedule.get("history") or []) + (1 if triggered_at is not None else 0),
@@ -1103,7 +1169,8 @@ class SchedulerService:
             outcome,
             decision,
             notify_result,
-            triggered_at,
+            run_triggered_at,
+            triggered_at is not None,
         )
 
         logger.info(

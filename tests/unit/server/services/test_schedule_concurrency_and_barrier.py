@@ -71,3 +71,158 @@ def test_wait_for_employee_children_settles_with_child_output_when_callback_stuc
 
     assert settled is True
     assert text == "完整调研报告已生成"
+
+
+@pytest.mark.asyncio
+async def test_manual_and_periodic_runs_do_not_overlap_between_instances(tmp_path, monkeypatch):
+    """The CLI and server have separate service instances but share the schedule file."""
+    first, second = SchedulerService(), SchedulerService()
+    first._schedules_path = second._schedules_path = tmp_path / "schedules.json"
+    schedule = first.add_schedule(command="synthetic", interval_seconds=60, notify={"on": "never"})
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def fake_run(schedule):
+        calls.append(schedule["_triggered_at"])
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+        return ex.RunOutcome(ok=True, kind="command", digest="run")
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run)
+    running = asyncio.create_task(first.run_manual(schedule, triggered_at="2026-01-01T00:00:01"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    try:
+        await asyncio.wait_for(second._execute(second.list_schedules()[0]), timeout=1)
+        assert calls == ["2026-01-01T00:00:01"]
+        with pytest.raises(RuntimeError, match="already running"):
+            await second.run_manual(second.list_schedules()[0], triggered_at="2026-01-01T00:00:02")
+    finally:
+        release.set()
+        await running
+
+    await second.run_manual(second.list_schedules()[0], triggered_at="2026-01-01T00:00:03")
+    assert calls == ["2026-01-01T00:00:01", "2026-01-01T00:00:03"]
+    assert second.list_schedules()[0]["run_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_run_reservation_is_visible_to_another_process(tmp_path, monkeypatch):
+    import sys
+
+    first = SchedulerService()
+    first._schedules_path = tmp_path / "schedules.json"
+    schedule = first.add_schedule(command="synthetic", interval_seconds=60, notify={"on": "never"})
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_run(_schedule):
+        started.set()
+        await release.wait()
+        return ex.RunOutcome(ok=True, kind="command", digest="parent")
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run)
+    code = """
+import asyncio, sys
+from pathlib import Path
+from frago.server.services.scheduler_service import SchedulerService
+from frago.server.services import schedule_executor as ex
+svc = SchedulerService()
+svc._schedules_path = Path(sys.argv[1])
+async def fake_run(_schedule):
+    print('executed', flush=True)
+    return ex.RunOutcome(ok=True, kind='command', digest='child')
+ex.run_scheduled = fake_run
+try:
+    asyncio.run(svc.run_manual(svc.list_schedules()[0], triggered_at='2026-01-01T00:00:02'))
+except RuntimeError as exc:
+    print(str(exc), flush=True)
+    sys.exit(17)
+"""
+
+    async def child():
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", code, str(first._schedules_path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise
+        return proc.returncode, stdout.decode(), stderr.decode()
+
+    running = asyncio.create_task(first.run_manual(schedule, triggered_at="2026-01-01T00:00:01"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    try:
+        status, stdout, stderr = await child()
+        assert status == 17, (stdout, stderr)
+        assert "already running" in stdout and "executed" not in stdout
+    finally:
+        release.set()
+        await running
+
+    status, stdout, stderr = await child()
+    assert status == 0, (stdout, stderr)
+    assert "executed" in stdout
+    assert [row["manual"] for row in first.list_schedules()[0]["history"]] == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_manual_task_releases_reservation_before_execution(tmp_path, monkeypatch):
+    svc = SchedulerService()
+    svc._schedules_path = tmp_path / "schedules.json"
+    schedule = svc.add_schedule(command="synthetic", interval_seconds=60, notify={"on": "never"})
+    calls = []
+
+    async def fake_run(schedule):
+        calls.append(schedule["_triggered_at"])
+        return ex.RunOutcome(ok=True, kind="command", digest="run")
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run)
+    task = await svc.start_manual(schedule, triggered_at="2026-01-01T00:00:01")
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not calls
+    await svc.run_manual(schedule, triggered_at="2026-01-01T00:00:02")
+    assert calls == ["2026-01-01T00:00:02"]
+
+
+@pytest.mark.asyncio
+async def test_queued_periodic_run_waits_without_blocking_other_schedules(tmp_path, monkeypatch):
+    from frago.server.services import scheduler_service as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "TICK_INTERVAL", 0.01)
+    first, second = SchedulerService(), SchedulerService()
+    first._schedules_path = second._schedules_path = tmp_path / "schedules.json"
+    schedule = first.add_schedule(command="first", interval_seconds=60, overlap="queue", notify={"on": "never"})
+    other = first.add_schedule(command="other", interval_seconds=60, notify={"on": "never"})
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def fake_run(schedule):
+        calls.append(schedule["id"])
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+        return ex.RunOutcome(ok=True, kind="command", digest="run")
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run)
+    running = await first.start_manual(schedule, triggered_at="2026-01-01T00:00:01")
+    await asyncio.wait_for(started.wait(), timeout=1)
+    queued = asyncio.create_task(second._execute(second.list_schedules()[0]))
+    try:
+        await asyncio.wait_for(second.run_manual(other, triggered_at="2026-01-01T00:00:02"), timeout=1)
+        assert calls == [schedule["id"], other["id"]]
+        assert not queued.done()
+    finally:
+        release.set()
+        await running
+        await asyncio.wait_for(queued, timeout=1)
+    assert calls == [schedule["id"], other["id"], schedule["id"]]
+    row = next(s for s in second.list_schedules() if s["id"] == schedule["id"])
+    assert row["run_count"] == 1
+    assert [r["manual"] for r in row["history"]] == [True, False]

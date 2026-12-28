@@ -102,3 +102,36 @@ def test_schedule_add_rejects_mixing_employee_with_command(isolated_cli_env):
     )
     assert res.exit_code != 0
     assert "只能给一个" in res.output
+
+
+@pytest.mark.parametrize("previous_run", [None, "2026-01-01T00:00:00"])
+def test_schedule_run_records_manual_trigger_without_moving_cycle(
+    isolated_cli_env, monkeypatch, previous_run
+):
+    from frago.server.services import schedule_executor as ex
+
+    svc = isolated_cli_env
+    schedule = svc.add_schedule(command="synthetic", interval_seconds=60, notify={"on": "never"})
+    if previous_run:
+        svc._record_run_start_sync(schedule["id"], previous_run, schedule)
+    before = svc.list_schedules()[0]
+    calls = []
+
+    async def fake_run(schedule):
+        calls.append(schedule["_triggered_at"])
+        return ex.RunOutcome(ok=True, kind="command", digest="manual", duration_ms=1)
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run)
+    result = CliRunner().invoke(cli, ["schedule", "run", schedule["id"]])
+    assert result.exit_code == 0, result.output
+    after = svc.list_schedules()[0]
+    row = after["history"][-1]
+    assert row["manual"] is True
+    assert calls == [row["triggered_at"]]
+    assert row["triggered_at"] and row["triggered_at"] != previous_run
+    assert after["last_run_at"] == before["last_run_at"]
+    assert after["run_count"] == before["run_count"]
+
+    history = CliRunner().invoke(cli, ["schedule", "history", schedule["id"]])
+    assert history.exit_code == 0, history.output
+    assert any("manual" in line and row["triggered_at"][:19] in line for line in history.output.splitlines())

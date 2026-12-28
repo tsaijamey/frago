@@ -22,7 +22,11 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from frago.server.services.scheduler_service import SchedulerService, _now_utc
+from frago.server.services.scheduler_service import (
+    ScheduleAlreadyRunningError,
+    SchedulerService,
+    _now_utc,
+)
 
 router = APIRouter()
 
@@ -427,22 +431,16 @@ async def api_run_schedule(schedule_id: str) -> dict[str, str]:
     service = SchedulerService.get_instance()
     target = _find(service, schedule_id)
 
-    lock = service._get_schedule_lock(schedule_id)
-    if schedule_id in service._active_schedule_ids or lock.locked():
-        raise HTTPException(status_code=409, detail="上一次触发还没结束，等它跑完再点")
-
     kind = target.get("kind") or (
         "employee"
         if target.get("employee_id")
         else ("recipe" if target.get("recipe") else "prompt")
     )
     triggered_at = _now_utc().isoformat()
-    service._active_schedule_ids.add(schedule_id)
-
-    async def run() -> None:
-        await service.run_manual(target, triggered_at=triggered_at)
-
-    task = asyncio.create_task(run())
+    try:
+        task = await service.start_manual(target, triggered_at=triggered_at)
+    except ScheduleAlreadyRunningError as exc:
+        raise HTTPException(status_code=409, detail="上一次触发还没结束，等它跑完再点") from exc
     _manual_runs.add(task)
     task.add_done_callback(_manual_runs.discard)
     return {"status": "started", "id": schedule_id, "kind": kind, "triggered_at": triggered_at}
