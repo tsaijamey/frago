@@ -183,4 +183,26 @@ describe('GitHubSetupModal 三系统安装与登录教程', () => {
     fireEvent.click(screen.getByText('githubGuard.retryAutoInit'));
     await waitFor(() => expect(triggerDataRepoAutoInit).toHaveBeenLastCalledWith(true));
   });
+
+  it('skipDataRepoAutoInit=true 时仅校验 gh 登录态并通知上游，不触发数据仓库自动初始化', async () => {
+    checkGhCli.mockResolvedValue(READY);
+    const onStatusChange = vi.fn();
+
+    render(
+      <GitHubSetupModal
+        isOpen
+        onClose={vi.fn()}
+        ghStatus={NOT_LOGGED_IN}
+        onStatusChange={onStatusChange}
+        skipDataRepoAutoInit
+      />
+    );
+
+    fireEvent.click(screen.getByText('githubGuard.checkNowBtn'));
+
+    await waitFor(() => expect(checkGhCli).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(onStatusChange).toHaveBeenCalled());
+    expect(triggerDataRepoAutoInit).not.toHaveBeenCalled();
+    expect(screen.getByText('githubGuard.loginSuccess(octocat)')).toBeTruthy();
+  });
 });

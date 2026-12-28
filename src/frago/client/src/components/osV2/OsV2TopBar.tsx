@@ -144,6 +144,8 @@ export default function OsV2TopBar({
         return t('osV2.more.desktop');
       case 'vibe_teaming':
         return t('osV2.more.vibeTeaming');
+      case 'whisper':
+        return t('osV2.more.whisper');
       default:
         return 'Frago OS 2.0';
     }

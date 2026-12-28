@@ -1,8 +1,8 @@
 {
   "ontology_id": "frago-client-session-ledger",
-  "ontology_version": "2.6.0",
+  "ontology_version": "2.8.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
-  "projection_release_ref": "PM-SPEC-20261225-SESSION-AVATAR-CHANNEL-FOLD",
+  "projection_release_ref": "PM-RELEASE-20261228-SOCIAL-ASSIST-1",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -437,6 +437,125 @@
         "Client MUST group external channel conversations by backend authoritative channel_conv_key (falling back to session_id only when legacy backends omit it) and order generations descending by channel_generation; client NEVER guesses channel membership from titles.",
         "Client MUST NOT expose raw channel_rollover_reason engineering enum codes in user-facing UI strings; all rollover descriptions MUST map through localized plain-language dictionaries at display boundary.",
         "Desktop and terminal manual handoff chains MUST render the latest baton at the top as the primary row and attach superseded predecessors below, eliminating inverted indentation."
+      ]
+    },
+    {
+      "projection_id": "ServerlessGistChannelProjection",
+      "authority_source": "src/frago/ontology/frago.json#ServerlessGistChannel",
+      "projected_states": [
+        "src/frago/ontology/frago.json#ServerlessChannelState",
+        "src/frago/ontology/frago.json#ServerlessPeerSecurityPolicy"
+      ],
+      "release_ref": "PM-RELEASE-20261228-SOCIAL-ASSIST-1",
+      "mode": "read_only_snapshot",
+      "allowed_states": [
+        "awaiting_handshake",
+        "awaiting_confirmation",
+        "active",
+        "closed",
+        "revoked",
+        "expired"
+      ],
+      "allowed_local_states": [
+        "awaiting_handshake",
+        "awaiting_confirmation",
+        "pending_activation",
+        "active",
+        "closed",
+        "revoked",
+        "expired"
+      ],
+      "allowed_roles": [
+        "creator",
+        "acceptor"
+      ],
+      "allowed_policy_read": [
+        "allow",
+        "ask"
+      ],
+      "allowed_policy_change": [
+        "ask",
+        "allow",
+        "deny"
+      ],
+      "ui_allowed_policy_change": [
+        "deny",
+        "ask"
+      ],
+      "legacy_unsafe_policy_change": [
+        "allow"
+      ],
+      "allowed_message_kinds": [
+        "chat",
+        "agent_guidance",
+        "profile_card"
+      ],
+      "extended_public_fields": [
+        "friend_alias",
+        "friend_tags",
+        "friend_note",
+        "peer_profile",
+        "last_message_preview",
+        "last_message_at",
+        "message_kind",
+        "guidance_topic"
+      ],
+      "forbidden_fields": [
+        "a_eph_priv",
+        "a_eph_priv_b64",
+        "b_eph_priv",
+        "b_eph_priv_b64",
+        "github_token",
+        "hs_key",
+        "hs_key_b64",
+        "invite_token",
+        "k_a2b",
+        "k_a2b_b64",
+        "k_b2a",
+        "k_b2a_b64",
+        "private_key",
+        "secret",
+        "token"
+      ],
+      "invariants": [
+        "Client MUST project every friend/whisper channel payload through strict whitelist sanitization (projectWhisperChannelSnapshot) immediately upon receipt, stripping all forbidden secret fields and any undeclared keys.",
+        "Client NEVER persists github_token, invite_token, or any cryptographic key material to localStorage, sessionStorage, or IndexedDB; one-time invite_token lives strictly in volatile memory and is wiped once the channel leaves awaiting_handshake.",
+        "Friends inbound security policy defaults to change='deny' and UI strictly restricts selectable change policy to ['deny', 'ask']; legacy change='allow' is surfaced only as a warning banner with one-click downgrade to 'deny'; Tier-3 redlines remain unconditionally immutable.",
+        "Client NEVER guesses error branches from localized prose; HTTP error handling strictly branches on structured backend trouble codes."
+      ]
+    },
+    {
+      "projection_id": "RemoteAssistSessionProjection",
+      "authority_source": "src/frago/ontology/frago.json#TeamSyncProcess",
+      "projected_states": [
+        "src/frago/ontology/frago.json#TeamPeerRole",
+        "src/frago/ontology/frago.json#TeamPairingSecurityPolicy"
+      ],
+      "release_ref": "PM-RELEASE-20261228-SOCIAL-ASSIST-1",
+      "mode": "read_only_snapshot",
+      "allowed_assist_roles": [
+        "requester",
+        "helper"
+      ],
+      "allowed_relay_health_states": [
+        "connected",
+        "transient_retrying",
+        "expired_or_invalid",
+        "disconnected"
+      ],
+      "allowed_rule_read": [
+        "do",
+        "ask"
+      ],
+      "allowed_rule_change": [
+        "do",
+        "ask",
+        "refuse"
+      ],
+      "invariants": [
+        "Client MUST strictly consume structured relay_health, assist_role, peer_rules, and trouble fields from backend authority and NEVER regex-guess localized error prose.",
+        "Client NEVER polls relay endpoints while the Remote Assist page is inactive, document visibilityState is hidden, or relay_health is expired_or_invalid.",
+        "Client projection strips any local secret key fields from assist bindings and masks full 10-character assist codes in rendered views."
       ]
     }
   ]

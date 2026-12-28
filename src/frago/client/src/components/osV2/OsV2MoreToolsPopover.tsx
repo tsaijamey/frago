@@ -10,7 +10,7 @@
 import { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Gauge, Loader2, Monitor, Terminal, Users } from 'lucide-react';
+import { Gauge, Loader2, Monitor, ScreenShare, Terminal } from 'lucide-react';
 import type { ClaudeUsage, ClaudeUsageBucket } from '@/types/api';
 
 export interface OsV2MoreToolsPopoverProps {
@@ -127,7 +127,7 @@ export default function OsV2MoreToolsPopover({
         }}
       >
         <span className="v2-pop-item-left">
-          <Users size={15} strokeWidth={1.6} />
+          <ScreenShare size={15} strokeWidth={1.6} />
           <span>{t('osV2.more.vibeTeaming')}</span>
         </span>
       </button>

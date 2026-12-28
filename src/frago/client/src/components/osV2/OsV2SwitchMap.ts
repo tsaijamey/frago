@@ -16,7 +16,8 @@ export type OsV2SpaceId =
   | 'todo_schedule'
   | 'settings'
   | 'desktop'
-  | 'vibe_teaming';
+  | 'vibe_teaming'
+  | 'whisper';
 
 export type OsV2EmployeeLevel = 'l1' | 'l2' | 'l2_independent' | 'l3';
 export type OsV2FilesTab = 'files' | 'data_repo';
@@ -27,6 +28,8 @@ export interface OsV2NavigationState {
   employeeLevel: OsV2EmployeeLevel;
   employeeId: string | null;
   sessionId: string | null;
+  whisperChannelId?: string | null;
+  assistCode?: string | null;
   filesTab: OsV2FilesTab;
   todoScheduleTab: OsV2TodoScheduleTab;
 }
@@ -34,6 +37,8 @@ export interface OsV2NavigationState {
 export interface V1PageSnapshot {
   currentPage: PageType;
   workbenchSessionId: string | null;
+  currentWhisperChannelId?: string | null;
+  currentAssistCode?: string | null;
   currentRecipeName: string | null;
   currentRecipeAppId: string | null;
   currentTodoId: string | null;
@@ -60,7 +65,8 @@ export const DEFAULT_OS_V2_NAV_STATE: OsV2NavigationState = {
  * 将 v1 当前页面与上下文映射为 v2 初始空间与钻取状态。
  */
 export function mapV1PageToV2State(
-  snapshot: Pick<V1PageSnapshot, 'currentPage' | 'workbenchSessionId'>,
+  snapshot: Pick<V1PageSnapshot, 'currentPage' | 'workbenchSessionId'> &
+    Partial<Pick<V1PageSnapshot, 'currentWhisperChannelId' | 'currentAssistCode'>>,
   prev?: Partial<OsV2NavigationState>
 ): OsV2NavigationState {
   const base: OsV2NavigationState = {
@@ -153,6 +159,14 @@ export function mapV1PageToV2State(
       return {
         ...base,
         space: 'vibe_teaming',
+        assistCode: snapshot.currentAssistCode ?? base.assistCode ?? null,
+      };
+
+    case 'whisper':
+      return {
+        ...base,
+        space: 'whisper',
+        whisperChannelId: snapshot.currentWhisperChannelId ?? base.whisperChannelId ?? null,
       };
 
     default:
@@ -172,7 +186,8 @@ export function mapV2StateToV1Target(
   snapshot: Pick<
     V1PageSnapshot,
     'currentRecipeName' | 'currentRecipeAppId' | 'currentTodoId' | 'currentScheduleId'
-  >
+  > &
+    Partial<Pick<V1PageSnapshot, 'currentWhisperChannelId' | 'currentAssistCode'>>
 ): V1TargetRoute {
   switch (v2.space) {
     case 'employee': {
@@ -212,8 +227,15 @@ export function mapV2StateToV1Target(
     case 'desktop':
       return { page: 'desktop' };
 
-    case 'vibe_teaming':
-      return { page: 'vibe_teaming' };
+    case 'vibe_teaming': {
+      const code = snapshot.currentAssistCode ?? v2.assistCode ?? null;
+      return code ? { page: 'vibe_teaming', id: code } : { page: 'vibe_teaming' };
+    }
+
+    case 'whisper': {
+      const channelId = snapshot.currentWhisperChannelId ?? v2.whisperChannelId ?? null;
+      return channelId ? { page: 'whisper', id: channelId } : { page: 'whisper' };
+    }
 
     default:
       return { page: 'employees' };

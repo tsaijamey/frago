@@ -28,6 +28,7 @@ import { usePageStore, type PageType } from '@/stores/pageStore';
 import SessionWorkbenchPage from '@/components/sessionWorkbench/SessionWorkbenchPage';
 import DesktopPage from '@/components/desktop/DesktopPage';
 import VibeTeamingPage from '@/components/vibeTeaming/VibeTeamingPage';
+import WhisperPage from '@/components/whisper/WhisperPage';
 import EmployeesPage from '@/components/employees/EmployeesPage';
 import RecipeList from '@/components/recipes/RecipeList';
 import RecipeDetail from '@/components/recipes/RecipeDetail';
@@ -46,6 +47,7 @@ type ViewKey =
   | 'workbench'
   | 'desktop'
   | 'vibe_teaming'
+  | 'whisper'
   | 'employees'
   | 'recipes'
   | 'recipe_detail'
@@ -71,6 +73,7 @@ const VIEW_OF_PAGE: Record<PageType, ViewKey | null> = {
   session_workbench: 'workbench',
   desktop: 'desktop',
   vibe_teaming: 'vibe_teaming',
+  whisper: 'whisper',
   employees: 'employees',
   dashboard: 'workbench',
   tasks: 'workbench',
@@ -96,6 +99,7 @@ const VIEWS: Record<ViewKey, () => ReactElement> = {
   workbench: () => <SessionWorkbenchPage />,
   desktop: () => <DesktopPage />,
   vibe_teaming: () => <VibeTeamingPage />,
+  whisper: () => <WhisperPage />,
   employees: () => <EmployeesPage />,
   recipes: () => <RecipeList />,
   recipe_detail: () => <RecipeDetail />,
@@ -136,6 +140,20 @@ export default function PageHost({ onOpenInitWizard }: PageHostProps = {}) {
           return (
             <div key={key} className="page-slot" hidden={key !== view}>
               <SettingsPage onOpenInitWizard={onOpenInitWizard} />
+            </div>
+          );
+        }
+        if (key === 'vibe_teaming') {
+          return (
+            <div key={key} className="page-slot" hidden={key !== view}>
+              <VibeTeamingPage isActive={view === 'vibe_teaming'} />
+            </div>
+          );
+        }
+        if (key === 'whisper') {
+          return (
+            <div key={key} className="page-slot" hidden={key !== view}>
+              <WhisperPage isActive={view === 'whisper'} />
             </div>
           );
         }

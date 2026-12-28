@@ -20,6 +20,7 @@ export type PageType =
   | 'session_workbench'
   | 'desktop'
   | 'vibe_teaming'
+  | 'whisper'
   | 'employees'
   | 'dashboard'
   | 'tasks'
@@ -47,6 +48,10 @@ export interface PageSlice {
   currentProjectId: string | null;
   currentTodoId: string | null;
   currentScheduleId: string | null;
+  /** 好友页当前查看的通道编号（切页与双壳切换保留上下文，与 #/friends/<channel_id> 对齐）。 */
+  currentWhisperChannelId: string | null;
+  /** 远程协助当前查看的协助码（支持 #/assist/<code> 刷新还原与双壳切换保真）。 */
+  currentAssistCode: string | null;
   /** 右侧正开着的配方页面：`<配方名>`，非默认槽位时是 `<配方名>/<槽位>`。 */
   currentRecipeAppId: string | null;
   /**
@@ -84,6 +89,8 @@ export interface PageSlice {
   switchPage: (page: PageType, id?: string) => void;
   /** 地址栏变了（前进/后退/手改地址）时用这个落状态，不再写回地址。 */
   applyRoute: (page: PageType, id?: string | null) => void;
+  setCurrentWhisperChannelId: (id: string | null) => void;
+  setCurrentAssistCode: (code: string | null) => void;
   setWorkbenchSessionId: (id: string | null) => void;
   promoteSessionToToday: (sessionId: string) => void;
   setDesktopSessionId: (id: string | null, opts?: { clearExplicit?: boolean }) => void;
@@ -116,12 +123,18 @@ export function activeRouteId(
     | 'currentProjectId'
     | 'currentTodoId'
     | 'currentScheduleId'
+    | 'currentWhisperChannelId'
+    | 'currentAssistCode'
     | 'currentRecipeAppId'
   >
 ): string | null {
   switch (state.currentPage) {
     case 'session_workbench':
       return state.workbenchSessionId;
+    case 'whisper':
+      return state.currentWhisperChannelId;
+    case 'vibe_teaming':
+      return state.currentAssistCode;
     case 'task_detail':
       return state.currentTaskId;
     case 'recipe_detail':
@@ -146,6 +159,8 @@ export const usePageStore = create<PageSlice>((set, get) => ({
   // 被弹回首页，正是这一行在读地址之前的样子。
   currentPage: initial.page,
   ...idFields(initial.page, initial.id),
+  currentWhisperChannelId: initial.page === 'whisper' ? initial.id : null,
+  currentAssistCode: initial.page === 'vibe_teaming' ? initial.id : null,
   desktopSessionId: null,
   desktopExplicitSessionId: null,
   pendingDesktopUrl: null,
@@ -161,9 +176,19 @@ export const usePageStore = create<PageSlice>((set, get) => ({
       page === 'session_workbench' && id !== undefined
         ? id || null
         : get().workbenchSessionId;
+    const nextWhisperChannelId =
+      page === 'whisper' && id !== undefined
+        ? id || null
+        : get().currentWhisperChannelId;
+    const nextAssistCode =
+      page === 'vibe_teaming' && id !== undefined
+        ? id || null
+        : get().currentAssistCode;
     set((state) => ({
       currentPage: page,
       ...idFields(page, id),
+      currentWhisperChannelId: nextWhisperChannelId,
+      currentAssistCode: nextAssistCode,
       workbenchSessionId: nextWorkbenchSessionId,
       promotedTodayIds:
         page === 'session_workbench' &&
@@ -182,7 +207,11 @@ export const usePageStore = create<PageSlice>((set, get) => ({
         ? undefined
         : page === 'session_workbench'
           ? nextWorkbenchSessionId
-          : id;
+          : page === 'whisper'
+            ? nextWhisperChannelId
+            : page === 'vibe_teaming'
+              ? nextAssistCode
+              : id;
     writeLocationRoute(pathForPage(page, routeId));
   },
 
@@ -190,6 +219,10 @@ export const usePageStore = create<PageSlice>((set, get) => ({
     set((state) => ({
       currentPage: page,
       ...idFields(page, id),
+      currentWhisperChannelId:
+        page === 'whisper' ? (id ?? null) : state.currentWhisperChannelId,
+      currentAssistCode:
+        page === 'vibe_teaming' ? (id ?? null) : state.currentAssistCode,
       workbenchSessionId:
         page === 'session_workbench' ? (id ?? null) : state.workbenchSessionId,
       promotedTodayIds:
@@ -200,6 +233,20 @@ export const usePageStore = create<PageSlice>((set, get) => ({
           ? [...state.promotedTodayIds, id]
           : state.promotedTodayIds,
     }));
+  },
+
+  setCurrentWhisperChannelId: (id) => {
+    set({ currentWhisperChannelId: id });
+    if (get().currentPage === 'whisper') {
+      writeLocationRoute(pathForPage('whisper', id));
+    }
+  },
+
+  setCurrentAssistCode: (code) => {
+    set({ currentAssistCode: code });
+    if (get().currentPage === 'vibe_teaming') {
+      writeLocationRoute(pathForPage('vibe_teaming', code));
+    }
   },
 
   setWorkbenchSessionId: (id) => {

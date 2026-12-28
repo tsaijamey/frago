@@ -1,7 +1,8 @@
 /**
- * Sidebar 十入口基线测试：
- * - 固定 10 个常驻一级入口（Sessions / Desktop / Pairs / Employees / Recipes / Todos / Schedules / Data / Files / Settings）
- * - 禁止暴露任何已冻结路由（guide / workspace / skills / new / dashboard / tasks / task_detail）
+ * Sidebar 十入口基线测试（方案 A）：
+ * - 固定 10 个常驻一级入口（Sessions / Desktop / Employees / Recipes / Todos / Schedules / Data / Files / Remote Assist / Settings）
+ * - 禁止暴露已下线隐藏的「好友」（whisper）入口与任何已冻结路由（guide / workspace / skills / new / dashboard / tasks / task_detail）
+ * - 「远程协助」（vibe_teaming）收至次级工具位（位于 files 之后、settings 之前）
  * - 支持 Recipes 与 Files 下挂载已钉住子项，选中态使用中性样式类 rail-item--active
  */
 
@@ -46,22 +47,30 @@ beforeEach(() => {
   useFilePins.setState({ pins: [], activePath: null, pendingTarget: null });
 });
 
-describe('Sidebar 十入口基线', () => {
-  it('严格暴露 10 个一级入口且不含已冻结路由', () => {
-    expect(NAV_ITEMS.map((item) => item.id)).toEqual([
+describe('Sidebar 十入口基线（方案 A）', () => {
+  it('严格暴露 10 个一级入口，隐藏 whisper（好友）并将 vibe_teaming 下移至 files 与 settings 之间', () => {
+    const ids = NAV_ITEMS.map((item) => item.id);
+    expect(ids).toEqual([
       'session_workbench',
       'desktop',
-      'vibe_teaming',
       'employees',
       'recipes',
       'todos',
       'schedules',
       'data_repo',
       'files',
+      'vibe_teaming',
       'settings',
     ]);
 
-    const frozen = ['guide', 'workspace', 'skills', 'new', 'dashboard', 'tasks', 'task_detail'];
+    expect(NAV_ITEMS.some((item) => item.id === 'whisper')).toBe(false);
+    const filesIdx = ids.indexOf('files');
+    const assistIdx = ids.indexOf('vibe_teaming');
+    const settingsIdx = ids.indexOf('settings');
+    expect(assistIdx).toBe(filesIdx + 1);
+    expect(settingsIdx).toBe(assistIdx + 1);
+
+    const frozen = ['whisper', 'guide', 'workspace', 'skills', 'new', 'dashboard', 'tasks', 'task_detail'];
     for (const id of frozen) {
       expect(NAV_ITEMS.some((item) => item.id === id)).toBe(false);
     }
@@ -71,17 +80,19 @@ describe('Sidebar 十入口基线', () => {
     for (const expectedLabel of [
       'Tasks',
       'Desktop',
-      'Pairs',
       'Employees',
       'Recipes',
       'Todos',
       'Schedules',
       'Data',
       'Files',
+      'Remote Assist',
       'Settings',
     ]) {
       expect(nav.textContent).toContain(expectedLabel);
     }
+    expect(nav.textContent).not.toContain('Friends');
+    expect(nav.textContent).not.toContain('好友');
   });
 
   it('选中态只落中性 rail-item--active，Recipes 下可挂载已钉住应用子项', () => {

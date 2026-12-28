@@ -38,6 +38,12 @@ interface GitHubSetupModalProps {
   ghStatus: GhCliStatus | null;
   /** Re-runs upstream gh/data-repo checks so banners and gates update immediately. */
   onStatusChange: () => void | Promise<void>;
+  /**
+   * When true (e.g. opened from `#/whisper`), only checks `gh` CLI installation & auth
+   * status and triggers `onStatusChange` without running `~/.frago` data-repo auto-init.
+   * Defaults to `false` to preserve 100% compatibility with DataRepo / GitHubGuardBanner.
+   */
+  skipDataRepoAutoInit?: boolean;
 }
 
 export function detectClientOs(): TutorialOs {
@@ -114,6 +120,7 @@ export default function GitHubSetupModal({
   onClose,
   ghStatus,
   onStatusChange,
+  skipDataRepoAutoInit = false,
 }: GitHubSetupModalProps) {
   const { t } = useTranslation();
   const [selectedOs, setSelectedOs] = useState<TutorialOs>(() => detectClientOs());
@@ -187,7 +194,7 @@ export default function GitHubSetupModal({
           return;
         }
 
-        if (api.getApiMode() === 'http') {
+        if (!skipDataRepoAutoInit && api.getApiMode() === 'http') {
           const initStatus = await api.triggerDataRepoAutoInit(forceAutoInit);
           if (!mountedRef.current) return;
           setAutoInit(initStatus);
@@ -204,7 +211,7 @@ export default function GitHubSetupModal({
         if (mountedRef.current) setChecking(false);
       }
     },
-    [onStatusChange]
+    [onStatusChange, skipDataRepoAutoInit]
   );
 
   // Auto-recheck when the user returns to this browser window/tab after running

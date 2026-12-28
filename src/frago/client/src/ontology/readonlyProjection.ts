@@ -1957,3 +1957,491 @@ export function buildDesktopHandoffLayout<T extends ChannelSessionProjectionLike
 
   return { supersededBelowOf, supersededIds };
 }
+
+/* ==========================================================================
+   ServerlessGistChannelProjection (v2.8.0 · PM-RELEASE-20261228-SOCIAL-ASSIST-1)
+
+   只读投影与边界净化守卫（非双真源，一轻源）：
+   - 唯一权威真源为后端 src/frago/ontology/frago.json#ServerlessGistChannel；
+   - 收包即按严格白名单重建对象，物理剥离全部 15 个禁用密钥字段及任何未声明字段；
+   - 严禁硬编码面向用户的中文/英文提示文案，只返回受控枚举与结构化字段。
+   ========================================================================== */
+
+export const WHISPER_CHANNEL_STATES = [
+  'awaiting_handshake',
+  'awaiting_confirmation',
+  'active',
+  'closed',
+  'revoked',
+  'expired',
+] as const;
+export type WhisperChannelState = (typeof WHISPER_CHANNEL_STATES)[number];
+
+export const WHISPER_LOCAL_CHANNEL_STATES = [
+  'awaiting_handshake',
+  'awaiting_confirmation',
+  'pending_activation',
+  'active',
+  'closed',
+  'revoked',
+  'expired',
+] as const;
+export type WhisperLocalChannelState = (typeof WHISPER_LOCAL_CHANNEL_STATES)[number];
+
+export const WHISPER_CHANNEL_ROLES = ['creator', 'acceptor'] as const;
+export type WhisperChannelRole = (typeof WHISPER_CHANNEL_ROLES)[number];
+
+export const WHISPER_POLICY_READ_CHOICES = ['allow', 'ask'] as const;
+export type WhisperPolicyRead = (typeof WHISPER_POLICY_READ_CHOICES)[number];
+
+export const WHISPER_POLICY_CHANGE_CHOICES = ['ask', 'allow', 'deny'] as const;
+export type WhisperPolicyChange = (typeof WHISPER_POLICY_CHANGE_CHOICES)[number];
+
+export const WHISPER_UI_ALLOWED_POLICY_CHANGE = ['deny', 'ask'] as const;
+export type WhisperUiPolicyChange = (typeof WHISPER_UI_ALLOWED_POLICY_CHANGE)[number];
+
+export const WHISPER_LEGACY_UNSAFE_POLICY_CHANGE = ['allow'] as const;
+
+export const WHISPER_MESSAGE_KINDS = ['chat', 'agent_guidance', 'profile_card'] as const;
+export type WhisperMessageKind = (typeof WHISPER_MESSAGE_KINDS)[number];
+
+export const WHISPER_GUIDANCE_TOPICS = ['prompt', 'employee', 'debug', 'general'] as const;
+export type WhisperGuidanceTopic = (typeof WHISPER_GUIDANCE_TOPICS)[number];
+
+export const WHISPER_EXTENDED_PUBLIC_FIELDS = [
+  'friend_alias',
+  'friend_tags',
+  'friend_note',
+  'peer_profile',
+  'last_message_preview',
+  'last_message_at',
+  'message_kind',
+  'guidance_topic',
+] as const;
+
+export const WHISPER_FORBIDDEN_FIELDS = [
+  'a_eph_priv',
+  'a_eph_priv_b64',
+  'b_eph_priv',
+  'b_eph_priv_b64',
+  'github_token',
+  'hs_key',
+  'hs_key_b64',
+  'invite_token',
+  'k_a2b',
+  'k_a2b_b64',
+  'k_b2a',
+  'k_b2a_b64',
+  'private_key',
+  'secret',
+  'token',
+] as const;
+
+const WHISPER_CHANNEL_STATE_SET: ReadonlySet<string> = new Set(WHISPER_CHANNEL_STATES);
+const WHISPER_LOCAL_CHANNEL_STATE_SET: ReadonlySet<string> = new Set(WHISPER_LOCAL_CHANNEL_STATES);
+const WHISPER_CHANNEL_ROLE_SET: ReadonlySet<string> = new Set(WHISPER_CHANNEL_ROLES);
+const WHISPER_POLICY_READ_SET: ReadonlySet<string> = new Set(WHISPER_POLICY_READ_CHOICES);
+const WHISPER_POLICY_CHANGE_SET: ReadonlySet<string> = new Set(WHISPER_POLICY_CHANGE_CHOICES);
+const WHISPER_MESSAGE_KIND_SET: ReadonlySet<string> = new Set(WHISPER_MESSAGE_KINDS);
+
+export interface FriendProfileProjection {
+  display_name: string;
+  specialties: string[];
+  bio: string;
+  updated_at: number | null;
+}
+
+export interface WhisperChannelProjection {
+  channel_id: string;
+  role: WhisperChannelRole;
+  state: WhisperChannelState;
+  local_state: WhisperLocalChannelState;
+  own_login: string | null;
+  peer_login: string | null;
+  expected_peer: string | null;
+  own_gist_id: string | null;
+  peer_gist_id: string | null;
+  session_id: string | null;
+  sas_code: string | null;
+  expires_at: number | null;
+  last_own_seq: number;
+  last_peer_seq: number;
+  created_at: number | null;
+  updated_at: number | null;
+  friend_alias: string | null;
+  friend_tags: string[];
+  friend_note: string | null;
+  peer_profile: FriendProfileProjection | null;
+  last_message_preview: string;
+  last_message_at: number | null;
+  pending_deliveries: number;
+  delivered_count: number;
+  message_count: number;
+  unacked_cloud_frames: number;
+  peer_acked_own_seq: number;
+  unread_inbound_count: number;
+  rejected_unauthorized_count: number;
+  has_gap_warning: boolean;
+}
+
+export interface WhisperPolicyProjection {
+  read: WhisperPolicyRead;
+  change: WhisperPolicyChange;
+}
+
+export interface WhisperSecurityAlertProjection {
+  event_type: 'handshake_rejected_unauthorized' | 'sequence_gap_detected' | 'frame_rejected';
+  occurred_at: number;
+  comment_author?: string | null;
+  reason?: string | null;
+  error_code?: string | null;
+  expected_seq?: number | null;
+  observed_seq?: number | null;
+  seq?: number | null;
+}
+
+export interface WhisperMessageProjection {
+  direction: 'inbound' | 'outbound';
+  seq: number;
+  sender_role: 'human' | 'agent';
+  sender_login: string;
+  text: string;
+  message_kind: WhisperMessageKind;
+  guidance_topic: string;
+  sent_at: number;
+  recorded_at: number;
+}
+
+function asWhisperInt(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) ? value : fallback;
+}
+
+function asWhisperNonNegInt(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
+function asWhisperNullablePositiveInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function sanitizeTagList(raw: unknown, maxItems = 6, maxLen = 32): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim().slice(0, maxLen);
+    if (cleaned && !out.includes(cleaned)) {
+      out.push(cleaned);
+    }
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+export function emptyFriendProfile(): FriendProfileProjection {
+  return {
+    display_name: '',
+    specialties: [],
+    bio: '',
+    updated_at: null,
+  };
+}
+
+export function projectFriendProfile(
+  raw: unknown,
+  options?: { allowEmpty?: boolean }
+): FriendProfileProjection | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return options?.allowEmpty ? emptyFriendProfile() : null;
+  }
+  const r = raw as Record<string, unknown>;
+  const displayName = (asTrimmedStringOrNull(r.display_name) ?? '').slice(0, 64);
+  const specialties = sanitizeTagList(r.specialties, 6, 32);
+  const bio = (asTrimmedStringOrNull(r.bio) ?? '').slice(0, 280);
+  const updatedAt = asWhisperNullablePositiveInt(r.updated_at);
+  if (!options?.allowEmpty && !displayName && specialties.length === 0 && !bio) {
+    return null;
+  }
+  return {
+    display_name: displayName,
+    specialties,
+    bio,
+    updated_at: updatedAt,
+  };
+}
+
+export function isWhisperTerminalState(state: string | null | undefined): boolean {
+  return state === 'closed' || state === 'revoked' || state === 'expired';
+}
+
+export function isWhisperChannelState(value: unknown): value is WhisperChannelState {
+  return typeof value === 'string' && WHISPER_CHANNEL_STATE_SET.has(value);
+}
+
+export function isWhisperLocalChannelState(value: unknown): value is WhisperLocalChannelState {
+  return typeof value === 'string' && WHISPER_LOCAL_CHANNEL_STATE_SET.has(value);
+}
+
+export function isLegacyUnsafeWhisperChange(
+  policy: Pick<WhisperPolicyProjection, 'change'> | null | undefined
+): boolean {
+  return policy?.change === 'allow';
+}
+
+/**
+ * 严格白名单投影与边界净化器：
+ * - 逐字段按 SERVERLESS_CHANNEL_PUBLIC_FIELDS + 安全 UI 计数重建新对象；
+ * - 任何禁用密钥字段（hs_key_b64 / k_a2b_b64 / k_b2a_b64 / a_eph_priv_b64 / github_token / invite_token 等）
+ *   与未声明字段在入口处彻底丢弃，绝不进入前端状态树。
+ */
+export function projectWhisperChannelSnapshot(raw: unknown): WhisperChannelProjection | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const r = raw as Record<string, unknown>;
+  const channelId = asTrimmedStringOrNull(r.channel_id);
+  if (!channelId) return null;
+
+  const rawLocal = typeof r.local_state === 'string' ? r.local_state.trim().toLowerCase() : '';
+  const rawState = typeof r.state === 'string' ? r.state.trim().toLowerCase() : '';
+
+  const localState: WhisperLocalChannelState | null = WHISPER_LOCAL_CHANNEL_STATE_SET.has(rawLocal)
+    ? (rawLocal as WhisperLocalChannelState)
+    : WHISPER_LOCAL_CHANNEL_STATE_SET.has(rawState)
+      ? (rawState as WhisperLocalChannelState)
+      : null;
+  if (!localState) return null;
+
+  const canonicalCandidate =
+    rawState || (localState === 'pending_activation' ? 'awaiting_confirmation' : localState);
+  const canonicalState: WhisperChannelState | null = WHISPER_CHANNEL_STATE_SET.has(canonicalCandidate)
+    ? (canonicalCandidate as WhisperChannelState)
+    : localState === 'pending_activation'
+      ? 'awaiting_confirmation'
+      : WHISPER_CHANNEL_STATE_SET.has(localState)
+        ? (localState as WhisperChannelState)
+        : null;
+  if (!canonicalState) return null;
+
+  const rawRole = typeof r.role === 'string' ? r.role.trim().toLowerCase() : '';
+  if (!WHISPER_CHANNEL_ROLE_SET.has(rawRole)) return null;
+
+  return {
+    channel_id: channelId,
+    role: rawRole as WhisperChannelRole,
+    state: canonicalState,
+    local_state: localState,
+    own_login: asTrimmedStringOrNull(r.own_login ?? r.local_login),
+    peer_login: asTrimmedStringOrNull(r.peer_login),
+    expected_peer: asTrimmedStringOrNull(r.expected_peer ?? r.expected_peer_login),
+    own_gist_id: asTrimmedStringOrNull(r.own_gist_id),
+    peer_gist_id: asTrimmedStringOrNull(r.peer_gist_id),
+    session_id: asTrimmedStringOrNull(r.session_id),
+    sas_code: asTrimmedStringOrNull(r.sas_code),
+    expires_at: asWhisperNullablePositiveInt(r.expires_at),
+    last_own_seq: asWhisperInt(r.last_own_seq, -1),
+    last_peer_seq: asWhisperInt(r.last_peer_seq, -1),
+    created_at: asWhisperNullablePositiveInt(r.created_at),
+    updated_at: asWhisperNullablePositiveInt(r.updated_at),
+    friend_alias: asTrimmedStringOrNull(r.friend_alias),
+    friend_tags: sanitizeTagList(r.friend_tags, 6, 32),
+    friend_note: asTrimmedStringOrNull(r.friend_note),
+    peer_profile: projectFriendProfile(r.peer_profile),
+    last_message_preview:
+      typeof r.last_message_preview === 'string' ? r.last_message_preview.slice(0, 160) : '',
+    last_message_at: asWhisperNullablePositiveInt(r.last_message_at),
+    pending_deliveries: asWhisperNonNegInt(r.pending_deliveries, 0),
+    delivered_count: asWhisperNonNegInt(r.delivered_count, 0),
+    message_count: asWhisperNonNegInt(r.message_count, 0),
+    unacked_cloud_frames: asWhisperNonNegInt(r.unacked_cloud_frames, 0),
+    peer_acked_own_seq: asWhisperInt(r.peer_acked_own_seq, -1),
+    unread_inbound_count: asWhisperNonNegInt(r.unread_inbound_count, 0),
+    rejected_unauthorized_count: asWhisperNonNegInt(r.rejected_unauthorized_count, 0),
+    has_gap_warning: r.has_gap_warning === true,
+  };
+}
+
+export function projectWhisperPolicySnapshot(raw: unknown): WhisperPolicyProjection {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { read: 'allow', change: 'deny' };
+  }
+  const r = raw as Record<string, unknown>;
+  const rawRead = typeof r.read === 'string' ? r.read.trim().toLowerCase() : '';
+  const rawChange = typeof r.change === 'string' ? r.change.trim().toLowerCase() : '';
+  return {
+    read: WHISPER_POLICY_READ_SET.has(rawRead) ? (rawRead as WhisperPolicyRead) : 'allow',
+    change: WHISPER_POLICY_CHANGE_SET.has(rawChange) ? (rawChange as WhisperPolicyChange) : 'deny',
+  };
+}
+
+const WHISPER_ALERT_TYPE_SET: ReadonlySet<string> = new Set([
+  'handshake_rejected_unauthorized',
+  'sequence_gap_detected',
+  'frame_rejected',
+]);
+
+export function projectWhisperSecurityAlert(raw: unknown): WhisperSecurityAlertProjection | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const eventType = typeof r.event_type === 'string' ? r.event_type.trim() : '';
+  if (!WHISPER_ALERT_TYPE_SET.has(eventType)) return null;
+  return {
+    event_type: eventType as WhisperSecurityAlertProjection['event_type'],
+    occurred_at: asWhisperNonNegInt(r.occurred_at, 0),
+    comment_author: asTrimmedStringOrNull(r.comment_author),
+    reason: typeof r.reason === 'string' ? sanitizeDiagnosticText(r.reason, 240) : null,
+    error_code: asTrimmedStringOrNull(r.error_code),
+    expected_seq: asNullableInt(r.expected_seq),
+    observed_seq: asNullableInt(r.observed_seq),
+    seq: asNullableInt(r.seq),
+  };
+}
+
+export function projectWhisperMessage(raw: unknown): WhisperMessageProjection | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const dir = typeof r.direction === 'string' ? r.direction.trim().toLowerCase() : '';
+  if (dir !== 'inbound' && dir !== 'outbound') return null;
+  const seq = asWhisperNonNegInt(r.seq, -1);
+  if (seq < 0) return null;
+  const role =
+    typeof r.sender_role === 'string' && r.sender_role.trim().toLowerCase() === 'agent'
+      ? 'agent'
+      : 'human';
+  const rawKind = typeof r.message_kind === 'string' ? r.message_kind.trim().toLowerCase() : '';
+  const messageKind: WhisperMessageKind = WHISPER_MESSAGE_KIND_SET.has(rawKind)
+    ? (rawKind as WhisperMessageKind)
+    : 'chat';
+  const guidanceTopic = typeof r.guidance_topic === 'string' ? r.guidance_topic.trim().toLowerCase() : '';
+  return {
+    direction: dir,
+    seq,
+    sender_role: role,
+    sender_login: asTrimmedStringOrNull(r.sender_login) ?? '',
+    text: typeof r.text === 'string' ? r.text : '',
+    message_kind: messageKind,
+    guidance_topic: guidanceTopic,
+    sent_at: asWhisperNonNegInt(r.sent_at, 0),
+    recorded_at: asWhisperNonNegInt(r.recorded_at, 0),
+  };
+}
+
+/**
+ * 活跃通道列表优先级分档（纯数字，不含 UI 文案）：
+ * 待你核对确认 / 有越权抢注告警 > 有未读来信 > 等待对方加入 / 等待对方确认 > 已连通
+ */
+export function getWhisperChannelPriorityTier(ch: WhisperChannelProjection): number {
+  if (ch.local_state === 'awaiting_confirmation' || ch.rejected_unauthorized_count > 0) return 4;
+  if (ch.unread_inbound_count > 0) return 3;
+  if (ch.local_state === 'awaiting_handshake' || ch.local_state === 'pending_activation') return 2;
+  return 1;
+}
+
+/* ==========================================================================
+   RemoteAssistSessionProjection (v2.8.0 · PM-RELEASE-20261228-SOCIAL-ASSIST-1)
+
+   只读投影后端权威本体 `TeamSyncProcess` / `TeamPeerRole` / `TeamPairingSecurityPolicy`：
+   - 严格消费结构化 `relay_health`、`assist_role`、`peer_rules` 与 `trouble`，绝不靠正则猜报错文案；
+   - 兼容老服务端缺少 `assist_role` 或 `relay_health` 字段时的无损映射；
+   - 严禁硬编码面向用户的中文/英文 UI 文案，且剥离任何本地密钥字段。
+   ========================================================================== */
+
+export const REMOTE_ASSIST_ROLES = ['requester', 'helper'] as const;
+export type RemoteAssistRole = (typeof REMOTE_ASSIST_ROLES)[number];
+
+export const RELAY_LINK_HEALTH_STATES = [
+  'connected',
+  'transient_retrying',
+  'expired_or_invalid',
+  'disconnected',
+] as const;
+export type RelayLinkHealthState = (typeof RELAY_LINK_HEALTH_STATES)[number];
+
+export const REMOTE_ASSIST_RULE_READ_CHOICES = ['do', 'ask'] as const;
+export type RemoteAssistRuleRead = (typeof REMOTE_ASSIST_RULE_READ_CHOICES)[number];
+
+export const REMOTE_ASSIST_RULE_CHANGE_CHOICES = ['do', 'ask', 'refuse'] as const;
+export type RemoteAssistRuleChange = (typeof REMOTE_ASSIST_RULE_CHANGE_CHOICES)[number];
+
+const REMOTE_ASSIST_ROLE_SET: ReadonlySet<string> = new Set(REMOTE_ASSIST_ROLES);
+const RELAY_LINK_HEALTH_SET: ReadonlySet<string> = new Set(RELAY_LINK_HEALTH_STATES);
+
+export interface RemoteAssistBindingProjection {
+  code: string;
+  session_id: string;
+  side: 'A' | 'B';
+  assist_role: RemoteAssistRole;
+  active: boolean;
+  pushed_seq: number;
+  relay_health: RelayLinkHealthState;
+  consecutive_not_found: number;
+  next_sync_after: number | null;
+  push_trouble: string;
+  push_trouble_transient: boolean;
+}
+
+export function resolveAssistRole(assistRole: unknown, side?: unknown): RemoteAssistRole {
+  if (typeof assistRole === 'string') {
+    const cleaned = assistRole.trim().toLowerCase();
+    if (REMOTE_ASSIST_ROLE_SET.has(cleaned)) {
+      return cleaned as RemoteAssistRole;
+    }
+  }
+  const s = typeof side === 'string' ? side.trim().toLowerCase() : '';
+  if (s === 'a' || s === 'owner' || s === 'requester') return 'requester';
+  return 'helper';
+}
+
+export function isRelayHealthExpired(health: unknown): boolean {
+  return typeof health === 'string' && health.trim().toLowerCase() === 'expired_or_invalid';
+}
+
+export function projectRemoteAssistBinding(raw: unknown): RemoteAssistBindingProjection | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const r = raw as Record<string, unknown>;
+  const code = asTrimmedStringOrNull(r.code);
+  if (!code) return null;
+
+  const active = r.active !== false;
+  const rawSide = typeof r.side === 'string' ? r.side.trim().toLowerCase() : '';
+  const assistRole = resolveAssistRole(r.assist_role, r.side);
+  const side: 'A' | 'B' =
+    rawSide === 'b' || rawSide === 'guest' || rawSide === 'helper'
+      ? 'B'
+      : rawSide === 'a' || rawSide === 'owner' || rawSide === 'requester'
+        ? 'A'
+        : assistRole === 'requester'
+          ? 'A'
+          : 'B';
+
+  const rawHealth =
+    typeof r.relay_health === 'string' ? r.relay_health.trim().toLowerCase() : '';
+  const relayHealth: RelayLinkHealthState = RELAY_LINK_HEALTH_SET.has(rawHealth)
+    ? (rawHealth as RelayLinkHealthState)
+    : active
+      ? 'connected'
+      : 'disconnected';
+
+  const rawNextSync = r.next_sync_after;
+  const nextSyncAfter =
+    typeof rawNextSync === 'number' && Number.isFinite(rawNextSync) && rawNextSync > 0
+      ? rawNextSync
+      : null;
+
+  return {
+    code: code.toUpperCase(),
+    session_id: asTrimmedStringOrNull(r.session_id) ?? '',
+    side,
+    assist_role: assistRole,
+    active,
+    pushed_seq: asWhisperInt(r.pushed_seq, 0),
+    relay_health: relayHealth,
+    consecutive_not_found: asWhisperNonNegInt(r.consecutive_not_found, 0),
+    next_sync_after: nextSyncAfter,
+    push_trouble:
+      typeof r.push_trouble === 'string' ? sanitizeDiagnosticText(r.push_trouble, 300) : '',
+    push_trouble_transient: r.push_trouble_transient === true,
+  };
+}

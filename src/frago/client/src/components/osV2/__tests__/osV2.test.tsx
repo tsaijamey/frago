@@ -39,6 +39,7 @@ import {
   sortEmployeesForL1,
 } from '../osV2Logic';
 import OsV2Dock from '../OsV2Dock';
+import OsV2MoreToolsPopover from '../OsV2MoreToolsPopover';
 import OsV2EmployeeSpace from '../OsV2EmployeeSpace';
 import OsV2EmployeeMultiTaskCanvas from '../OsV2EmployeeMultiTaskCanvas';
 import OsV2TaskFocusCanvas from '../OsV2TaskFocusCanvas';
@@ -1436,5 +1437,82 @@ describe('PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1 · 待拍板真源统一与
 
     expect(siblingsCard.querySelector('.v2-dot.amber')).toBeNull();
     expect(siblingsCard.querySelectorAll('.v2-dot.green')).toHaveLength(2);
+  });
+
+  it('好友与远程协助：v1 ↔ v2 双向切壳无损保留通道 ID / 协助码且两空间严格独立', () => {
+    const v2FromFriends = mapV1PageToV2State({
+      currentPage: 'whisper',
+      workbenchSessionId: null,
+      currentWhisperChannelId: 'ch_whisper_99',
+    });
+    expect(v2FromFriends.space).toBe('whisper');
+    expect(v2FromFriends.whisperChannelId).toBe('ch_whisper_99');
+
+    const backToV1Friends = mapV2StateToV1Target(v2FromFriends, {
+      currentRecipeName: null,
+      currentRecipeAppId: null,
+      currentTodoId: null,
+      currentScheduleId: null,
+      currentWhisperChannelId: 'ch_whisper_99',
+    });
+    expect(backToV1Friends).toEqual({ page: 'whisper', id: 'ch_whisper_99' });
+
+    const backWithoutId = mapV2StateToV1Target(
+      { ...DEFAULT_OS_V2_NAV_STATE, space: 'whisper', whisperChannelId: null },
+      {
+        currentRecipeName: null,
+        currentRecipeAppId: null,
+        currentTodoId: null,
+        currentScheduleId: null,
+      }
+    );
+    expect(backWithoutId).toEqual({ page: 'whisper' });
+
+    const v2FromAssist = mapV1PageToV2State({
+      currentPage: 'vibe_teaming',
+      workbenchSessionId: null,
+      currentAssistCode: 'W4K9R7T2P8',
+    });
+    expect(v2FromAssist.space).toBe('vibe_teaming');
+    expect(v2FromAssist.assistCode).toBe('W4K9R7T2P8');
+
+    const backToV1Assist = mapV2StateToV1Target(v2FromAssist, {
+      currentRecipeName: null,
+      currentRecipeAppId: null,
+      currentTodoId: null,
+      currentScheduleId: null,
+      currentAssistCode: 'W4K9R7T2P8',
+    });
+    expect(backToV1Assist).toEqual({ page: 'vibe_teaming', id: 'W4K9R7T2P8' });
+  });
+
+  it('方案 A：OS 2.0 扩展空间「更多工具」浮层隐藏 v2-more-whisper（好友），保留虚拟桌面与远程协助', () => {
+    const onClose = vi.fn();
+    const onOpenDesktop = vi.fn();
+    const onOpenVibeTeaming = vi.fn();
+
+    render(
+      <OsV2MoreToolsPopover
+        open
+        anchorRect={null}
+        onClose={onClose}
+        onOpenDesktop={onOpenDesktop}
+        onOpenVibeTeaming={onOpenVibeTeaming}
+        onOpenEnvironment={vi.fn()}
+        onOpenTmux={vi.fn()}
+        envAttentionCount={0}
+        envUpgrading={false}
+        tmuxTotal={0}
+        tmuxMemoryMb={0}
+        claudeUsage={null}
+      />
+    );
+
+    const popover = screen.getByTestId('v2-more-tools-popover');
+    expect(screen.getByTestId('v2-more-desktop')).toBeTruthy();
+    expect(screen.getByTestId('v2-more-vibe-teaming')).toBeTruthy();
+    expect(screen.queryByTestId('v2-more-whisper')).toBeNull();
+    expect(popover.textContent).not.toContain('好友');
+    expect(popover.textContent).not.toContain('Friends');
   });
 });

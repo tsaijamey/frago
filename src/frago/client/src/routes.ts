@@ -26,9 +26,11 @@ const PAGE_SEGMENT: Record<PageType, string> = {
   live: 'live',
   session_workbench: 'sessions',
   desktop: 'desktop',
-  vibe_teaming: 'pairs',
-  // 员工页自成一段，与结对（`/pairs`）分开：结对是两个人的会话并排，员工是这台机器上的
-  // 岗位编制与领地。`/teams` 那一段早被结对占着当旧名字用，两边 NEVER 混用。
+  // 远程协助：手把手帮对方操作 Frago（主路由 /assist，兼容旧地址 /pairs、/teams、/teaming）。
+  vibe_teaming: 'assist',
+  // 好友：无服务器私密加密直连，交流请教与代理指导（主路由 /friends，兼容旧地址 /whisper）。
+  whisper: 'friends',
+  // 员工页自成一段，与远程协助（`/assist`）分开：员工是这台机器上的岗位编制与领地。
   employees: 'employees',
   dashboard: 'dashboard',
   tasks: 'tasks',
@@ -55,6 +57,9 @@ const PAGE_SEGMENT: Record<PageType, string> = {
 /** 某一段后面再跟一个编号时，落到哪一页。 */
 const DETAIL_PAGE: Record<string, PageType> = {
   sessions: 'session_workbench',
+  friends: 'whisper',
+  whisper: 'whisper',
+  assist: 'vibe_teaming',
   tasks: 'task_detail',
   recipes: 'recipe_detail',
   app: 'recipe_app',
@@ -98,11 +103,19 @@ const LIST_PAGE: Record<string, PageType> = (() => {
   // 反向查表时详情页会与清单页争同一段。清单页赢：`/recipes` 该是清单，不是一个
   // 缺了编号的详情。`sessions` 清单与单场会话详情共用 `session_workbench`，两头都认。
   for (const [page, segment] of Object.entries(PAGE_SEGMENT) as [PageType, string][]) {
-    if (DETAIL_PAGE[segment] === page && segment !== 'sessions') continue;
+    if (
+      DETAIL_PAGE[segment] === page &&
+      segment !== 'sessions' &&
+      segment !== 'friends' &&
+      segment !== 'assist'
+    ) {
+      continue;
+    }
     table[segment] = page;
   }
-  // 改过名的段。侧栏这一项改叫 Pairs 之后地址跟着改成 `/pairs`，但聊天记录、书签里
-  // 还躺着旧地址 `/teams` 与 `/teaming`——认它们，落到同一页，再由 `useHashRoute` 把地址栏改写成新名字。
+  // 改过名的旧段全量无损兼容：由 `useHashRoute` 自动规范化写回新地址 `/friends` 与 `/assist`。
+  table.whisper = 'whisper';
+  table.pairs = 'vibe_teaming';
   table.teams = 'vibe_teaming';
   table.teaming = 'vibe_teaming';
   return table;

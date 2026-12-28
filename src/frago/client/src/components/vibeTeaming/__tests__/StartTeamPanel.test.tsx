@@ -112,7 +112,7 @@ describe('发起时的等待', () => {
     expect(screen.getByText(/已等 5 秒/)).toBeTruthy();
   });
 
-  it('慢的那一家把预计时间说出来，快的那一家说当场就有', () => {
+  it('慢的那一家把预计时间说出来，快的那一家说当场就能就绪', () => {
     const { rerender } = render(
       <WaitingView
         phase="awaitingId"
@@ -122,7 +122,7 @@ describe('发起时的等待', () => {
         onCancel={() => {}}
       />,
     );
-    expect(screen.getByText(/通常 3–15 秒/)).toBeTruthy();
+    expect(screen.getByText(/通常需要 3–15 秒/)).toBeTruthy();
 
     rerender(
       <WaitingView
@@ -133,10 +133,10 @@ describe('发起时的等待', () => {
         onCancel={() => {}}
       />,
     );
-    expect(screen.getByText(/当场就有/)).toBeTruthy();
+    expect(screen.getByText(/当场就能就绪/)).toBeTruthy();
   });
 
-  it('说清为什么不能先把码给出去', () => {
+  it('说清为什么会话就绪后再生成协助码', () => {
     render(
       <WaitingView
         phase="awaitingId"
@@ -146,7 +146,7 @@ describe('发起时的等待', () => {
         onCancel={() => {}}
       />,
     );
-    expect(screen.getByText(/还不存在的会话/)).toBeTruthy();
+    expect(screen.getByText(/会话就绪后再生成协助码/)).toBeTruthy();
   });
 
   it('随时能不等了', () => {

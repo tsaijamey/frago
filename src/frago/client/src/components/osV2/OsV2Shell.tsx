@@ -58,6 +58,7 @@ import EmployeeAvatarModal from '@/components/employees/EmployeeAvatarModal';
 import EmployeeInteractiveModal from '@/components/employees/EmployeeInteractiveModal';
 import DesktopPage from '@/components/desktop/DesktopPage';
 import VibeTeamingPage from '@/components/vibeTeaming/VibeTeamingPage';
+import WhisperPage from '@/components/whisper/WhisperPage';
 
 import OsV2TopBar from './OsV2TopBar';
 import OsV2MoreToolsPopover from './OsV2MoreToolsPopover';
@@ -103,12 +104,19 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
 
   const currentPage = usePageStore((s) => s.currentPage);
   const workbenchSessionId = usePageStore((s) => s.workbenchSessionId);
+  const currentWhisperChannelId = usePageStore((s) => s.currentWhisperChannelId);
+  const currentAssistCode = usePageStore((s) => s.currentAssistCode);
   const promotedTodayIds = usePageStore((s) => s.promotedTodayIds);
   const switchPage = usePageStore((s) => s.switchPage);
   const promoteSessionToToday = usePageStore((s) => s.promoteSessionToToday);
 
   const [nav, setNav] = useState<OsV2NavigationState>(() =>
-    mapV1PageToV2State({ currentPage, workbenchSessionId })
+    mapV1PageToV2State({
+      currentPage,
+      workbenchSessionId,
+      currentWhisperChannelId,
+      currentAssistCode,
+    })
   );
   const navRef = useRef(nav);
   navRef.current = nav;
@@ -121,19 +129,42 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     }
   }, [nav.space, recipesMounted]);
 
+  // 隔空私语空间同样保活挂载，切出后保留未发草稿与前端内存态一次性密文 Map
+  const [whisperMounted, setWhisperMounted] = useState(() => nav.space === 'whisper');
+  useEffect(() => {
+    if (nav.space === 'whisper' && !whisperMounted) {
+      setWhisperMounted(true);
+    }
+  }, [nav.space, whisperMounted]);
+
   // P0-1: 精确记录本外壳最近一次主动写入的目标路由，仅匹配时跳过一次并清空，杜绝布尔 ref 粘滞
-  const lastSyncedRouteRef = useRef<{ page: string; sessionId: string | null } | null>(null);
+  const lastSyncedRouteRef = useRef<{
+    page: string;
+    sessionId: string | null;
+    whisperChannelId: string | null;
+    assistCode: string | null;
+  } | null>(null);
 
   useEffect(() => {
     const synced = lastSyncedRouteRef.current;
     if (synced) {
       lastSyncedRouteRef.current = null;
-      if (synced.page === currentPage && synced.sessionId === workbenchSessionId) {
+      if (
+        synced.page === currentPage &&
+        synced.sessionId === workbenchSessionId &&
+        synced.whisperChannelId === currentWhisperChannelId &&
+        synced.assistCode === currentAssistCode
+      ) {
         return;
       }
     }
-    setNav((prev) => mapV1PageToV2State({ currentPage, workbenchSessionId }, prev));
-  }, [currentPage, workbenchSessionId]);
+    setNav((prev) =>
+      mapV1PageToV2State(
+        { currentPage, workbenchSessionId, currentWhisperChannelId, currentAssistCode },
+        prev
+      )
+    );
+  }, [currentPage, workbenchSessionId, currentWhisperChannelId, currentAssistCode]);
 
   // P1-3: 透传当前 sessionId 并联动 promotedTodayIds，确保 24h 外历史会话进 L3 时可补拉完整元数据
   const pickedTodaySet = useMemo(() => new Set(promotedTodayIds), [promotedTodayIds]);
@@ -442,10 +473,28 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         page === 'session_workbench' && id !== undefined
           ? id || null
           : state.workbenchSessionId;
-      if (state.currentPage === page && state.workbenchSessionId === nextSessionId) {
+      const nextWhisperChannelId =
+        page === 'whisper' && id !== undefined
+          ? id || null
+          : state.currentWhisperChannelId;
+      const nextAssistCode =
+        page === 'vibe_teaming' && id !== undefined
+          ? id || null
+          : state.currentAssistCode;
+      if (
+        state.currentPage === page &&
+        state.workbenchSessionId === nextSessionId &&
+        state.currentWhisperChannelId === nextWhisperChannelId &&
+        state.currentAssistCode === nextAssistCode
+      ) {
         return;
       }
-      lastSyncedRouteRef.current = { page, sessionId: nextSessionId };
+      lastSyncedRouteRef.current = {
+        page,
+        sessionId: nextSessionId,
+        whisperChannelId: nextWhisperChannelId,
+        assistCode: nextAssistCode,
+      };
       switchPage(page, id);
     },
     [switchPage]
@@ -491,8 +540,9 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
   }, [syncV1PageSilently]);
 
   const handleOpenVibeTeaming = useCallback(() => {
-    setNav((prev) => ({ ...prev, space: 'vibe_teaming' }));
-    syncV1PageSilently('vibe_teaming');
+    const code = usePageStore.getState().currentAssistCode;
+    setNav((prev) => ({ ...prev, space: 'vibe_teaming', assistCode: code }));
+    syncV1PageSilently('vibe_teaming', code ?? undefined);
   }, [syncV1PageSilently]);
 
   const handleBackToL1 = useCallback(() => {
@@ -1057,6 +1107,8 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       currentRecipeAppId: pageSnap.currentRecipeAppId,
       currentTodoId: pageSnap.currentTodoId,
       currentScheduleId: pageSnap.currentScheduleId,
+      currentWhisperChannelId: pageSnap.currentWhisperChannelId,
+      currentAssistCode: pageSnap.currentAssistCode,
     });
     if (!target.preserveSettingsHash) {
       pageSnap.switchPage(target.page, target.id);
@@ -1087,7 +1139,8 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     nav.space === 'todo_schedule' ||
     nav.space === 'settings' ||
     nav.space === 'desktop' ||
-    nav.space === 'vibe_teaming';
+    nav.space === 'vibe_teaming' ||
+    nav.space === 'whisper';
 
   const activeModalEmployee = modalQueue.activeItem
     ? employeeById.get(modalQueue.activeItem.employeeId) ?? null
@@ -1435,7 +1488,19 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         {nav.space === 'vibe_teaming' ? (
           <div className="v2-container--full" data-testid="v2-vibe-teaming-space">
             <div className="v2-space-host">
-              <VibeTeamingPage />
+              <VibeTeamingPage isActive={nav.space === 'vibe_teaming'} />
+            </div>
+          </div>
+        ) : null}
+
+        {whisperMounted ? (
+          <div
+            className="v2-container--full"
+            data-testid="v2-whisper-space"
+            style={{ display: nav.space === 'whisper' ? 'flex' : 'none' }}
+          >
+            <div className="v2-space-host">
+              <WhisperPage isActive={nav.space === 'whisper'} />
             </div>
           </div>
         ) : null}

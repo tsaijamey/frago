@@ -71,19 +71,51 @@ describe('parsePath', () => {
     expect(parsePath('#/根本没有这一页')).toEqual({ page: HOME_PAGE, id: null });
   });
 
-  it('结对页叫 /pairs；旧地址 /teams 与 /teaming 还认得，落到同一页', () => {
-    expect(pathForPage('vibe_teaming')).toBe('/pairs');
+  it('远程协助页主路由为 /assist 与 /assist/<code>；旧地址 /pairs、/teams、/teaming 全部无损兼容', () => {
+    expect(pathForPage('vibe_teaming')).toBe('/assist');
+    expect(pathForPage('vibe_teaming', 'W4K9R7T2P8')).toBe('/assist/W4K9R7T2P8');
+    expect(parsePath('#/assist')).toEqual({ page: 'vibe_teaming', id: null });
+    expect(parsePath('#/assist/W4K9R7T2P8')).toEqual({
+      page: 'vibe_teaming',
+      id: 'W4K9R7T2P8',
+    });
+    expect(parsePath('/assist/W4K9R7T2P8')).toEqual({
+      page: 'vibe_teaming',
+      id: 'W4K9R7T2P8',
+    });
     expect(parsePath('#/pairs')).toEqual({ page: 'vibe_teaming', id: null });
     expect(parsePath('#/teams')).toEqual({ page: 'vibe_teaming', id: null });
     expect(parsePath('#/teaming')).toEqual({ page: 'vibe_teaming', id: null });
   });
 
-  it('员工页有自己的 /employees；结对那几段旧名字仍然只落结对页', () => {
-    // 员工与结对是两件事，地址 NEVER 混用：`/teams` 那一段是结对的旧名字，
-    // 员工页另起一段，刷新与分享才各归各位。
+  it('员工页有自己的 /employees；远程协助的旧别名仍然只落远程协助页', () => {
     expect(pathForPage('employees')).toBe('/employees');
     expect(parsePath('#/employees')).toEqual({ page: 'employees', id: null });
     expect(parsePath('#/teams')).toEqual({ page: 'vibe_teaming', id: null });
+  });
+
+  it('好友主路由 /friends 与深链 /friends/<channel_id> 严格隔离于 /assist，且无损兼容旧 /whisper', () => {
+    expect(pathForPage('whisper')).toBe('/friends');
+    expect(pathForPage('whisper', 'ch_a1b2c3d4')).toBe('/friends/ch_a1b2c3d4');
+    expect(parsePath('#/friends')).toEqual({ page: 'whisper', id: null });
+    expect(parsePath('#/friends/ch_a1b2c3d4')).toEqual({
+      page: 'whisper',
+      id: 'ch_a1b2c3d4',
+    });
+    expect(parsePath('/friends/ch_a1b2c3d4')).toEqual({
+      page: 'whisper',
+      id: 'ch_a1b2c3d4',
+    });
+    expect(parsePath('#/whisper')).toEqual({ page: 'whisper', id: null });
+    expect(parsePath('#/whisper/ch_a1b2c3d4')).toEqual({
+      page: 'whisper',
+      id: 'ch_a1b2c3d4',
+    });
+    expect(parsePath('/whisper/ch_a1b2c3d4')).toEqual({
+      page: 'whisper',
+      id: 'ch_a1b2c3d4',
+    });
+    expect(parsePath('#/assist')).toEqual({ page: 'vibe_teaming', id: null });
   });
 
   it('没有详情页的那一段，多出来的一截不当编号', () => {
@@ -120,6 +152,10 @@ describe('写出去再读回来', () => {
     ['session_workbench', null],
     ['session_workbench', 'ac80fa5f-03dc-407a-b464-7c29ef5f456e'],
     ['desktop', null],
+    ['whisper', null],
+    ['whisper', 'ch_a1b2c3d4'],
+    ['vibe_teaming', null],
+    ['vibe_teaming', 'W4K9R7T2P8'],
     ['employees', null],
     ['recipes', null],
     ['recipe_detail', 'my-recipe'],

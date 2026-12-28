@@ -12,11 +12,36 @@ import {
   ACTIVE_DISPATCH_RUN_STATES,
   CHANNEL_ROLLOVER_KINDS,
   DISPATCH_EXECUTION_OUTCOMES,
+  WHISPER_CHANNEL_ROLES,
+  WHISPER_CHANNEL_STATES,
+  WHISPER_EXTENDED_PUBLIC_FIELDS,
+  WHISPER_FORBIDDEN_FIELDS,
+  WHISPER_LEGACY_UNSAFE_POLICY_CHANGE,
+  WHISPER_LOCAL_CHANNEL_STATES,
+  WHISPER_MESSAGE_KINDS,
+  WHISPER_POLICY_CHANGE_CHOICES,
+  WHISPER_POLICY_READ_CHOICES,
+  WHISPER_UI_ALLOWED_POLICY_CHANGE,
+  REMOTE_ASSIST_ROLES,
+  RELAY_LINK_HEALTH_STATES,
+  REMOTE_ASSIST_RULE_READ_CHOICES,
+  REMOTE_ASSIST_RULE_CHANGE_CHOICES,
   buildDesktopHandoffLayout,
+  getWhisperChannelPriorityTier,
   groupChannelConversations,
   isChannelSessionProjection,
+  isLegacyUnsafeWhisperChange,
+  isRelayHealthExpired,
+  isWhisperTerminalState,
   normalizeChannelRolloverKind,
   normalizeChannelRolloverReason,
+  projectFriendProfile,
+  projectRemoteAssistBinding,
+  projectWhisperChannelSnapshot,
+  projectWhisperMessage,
+  projectWhisperPolicySnapshot,
+  projectWhisperSecurityAlert,
+  resolveAssistRole,
   DISPATCH_KINDS,
   DISPATCH_MODES,
   DISPATCH_MODEL_SOURCES,
@@ -149,10 +174,10 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.6.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位/会话启动 17 字段/路由状态灯/派遣过程/消息通道换代守卫通过自省', () => {
-    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.6.0');
+  it('v2.8.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表含 ServerlessGistChannelProjection 与 RemoteAssistSessionProjection 并通过全部自省与零密钥剥离验证', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.8.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
-      'PM-SPEC-20261225-SESSION-AVATAR-CHANNEL-FOLD',
+      'PM-RELEASE-20261228-SOCIAL-ASSIST-1',
     );
     expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('dispatch_rev');
     expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
@@ -165,7 +190,291 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       'ModelRoutingLampProjection',
       'DispatchRunProjection',
       'ChannelSessionRolloverProjection',
+      'ServerlessGistChannelProjection',
+      'RemoteAssistSessionProjection',
     ]);
+
+    const whisperProjSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'ServerlessGistChannelProjection',
+    ) as
+      | {
+          authority_source?: string;
+          release_ref?: string;
+          allowed_states?: string[];
+          allowed_local_states?: string[];
+          allowed_roles?: string[];
+          allowed_policy_read?: string[];
+          allowed_policy_change?: string[];
+          ui_allowed_policy_change?: string[];
+          legacy_unsafe_policy_change?: string[];
+          allowed_message_kinds?: string[];
+          extended_public_fields?: string[];
+          forbidden_fields?: string[];
+        }
+      | undefined;
+    expect(whisperProjSchema?.authority_source).toBe(
+      'src/frago/ontology/frago.json#ServerlessGistChannel',
+    );
+    expect(whisperProjSchema?.release_ref).toBe('PM-RELEASE-20261228-SOCIAL-ASSIST-1');
+    expect(whisperProjSchema?.allowed_states).toEqual([...WHISPER_CHANNEL_STATES]);
+    expect(whisperProjSchema?.allowed_local_states).toEqual([...WHISPER_LOCAL_CHANNEL_STATES]);
+    expect(whisperProjSchema?.allowed_roles).toEqual([...WHISPER_CHANNEL_ROLES]);
+    expect(whisperProjSchema?.allowed_policy_read).toEqual([...WHISPER_POLICY_READ_CHOICES]);
+    expect(whisperProjSchema?.allowed_policy_change).toEqual([...WHISPER_POLICY_CHANGE_CHOICES]);
+    expect(whisperProjSchema?.ui_allowed_policy_change).toEqual([...WHISPER_UI_ALLOWED_POLICY_CHANGE]);
+    expect(whisperProjSchema?.legacy_unsafe_policy_change).toEqual([
+      ...WHISPER_LEGACY_UNSAFE_POLICY_CHANGE,
+    ]);
+    expect(whisperProjSchema?.allowed_message_kinds).toEqual([...WHISPER_MESSAGE_KINDS]);
+    expect(whisperProjSchema?.extended_public_fields).toEqual([...WHISPER_EXTENDED_PUBLIC_FIELDS]);
+    expect(whisperProjSchema?.forbidden_fields).toEqual([...WHISPER_FORBIDDEN_FIELDS]);
+
+    const assistProjSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'RemoteAssistSessionProjection',
+    ) as
+      | {
+          authority_source?: string;
+          release_ref?: string;
+          allowed_assist_roles?: string[];
+          allowed_relay_health_states?: string[];
+          allowed_rule_read?: string[];
+          allowed_rule_change?: string[];
+        }
+      | undefined;
+    expect(assistProjSchema?.authority_source).toBe(
+      'src/frago/ontology/frago.json#TeamSyncProcess',
+    );
+    expect(assistProjSchema?.release_ref).toBe('PM-RELEASE-20261228-SOCIAL-ASSIST-1');
+    expect(assistProjSchema?.allowed_assist_roles).toEqual([...REMOTE_ASSIST_ROLES]);
+    expect(assistProjSchema?.allowed_relay_health_states).toEqual([...RELAY_LINK_HEALTH_STATES]);
+    expect(assistProjSchema?.allowed_rule_read).toEqual([...REMOTE_ASSIST_RULE_READ_CHOICES]);
+    expect(assistProjSchema?.allowed_rule_change).toEqual([...REMOTE_ASSIST_RULE_CHANGE_CHOICES]);
+
+    // 正向投影 + 好友扩展公开字段 + 恶意注入全部禁用密钥字段与未知字段时被彻底剥离
+    const poisoned = {
+      channel_id: 'ch_abc123',
+      role: 'creator',
+      state: 'awaiting_confirmation',
+      local_state: 'awaiting_confirmation',
+      own_login: 'alice',
+      peer_login: 'bob',
+      expected_peer: '',
+      own_gist_id: 'g_own_1',
+      peer_gist_id: 'g_peer_2',
+      session_id: 'sess-1',
+      sas_code: '482917',
+      expires_at: 1798500000,
+      last_own_seq: 3,
+      last_peer_seq: 2,
+      created_at: 1798400000,
+      updated_at: 1798401000,
+      friend_alias: '老陈 · 提示词顾问',
+      friend_tags: ['提示词工程', '员工设计', '提示词工程'],
+      friend_note: '擅长拆解复杂职责',
+      peer_profile: {
+        display_name: 'Alex',
+        specialties: ['提示词工程', '排障诊断'],
+        bio: '专注代理设计',
+        github_token: 'ghp_SHOULD_STRIP_FROM_PROFILE',
+      },
+      last_message_preview: '看懂了，给你发一张代理指导建议卡',
+      last_message_at: 1798401100,
+      pending_deliveries: 0,
+      delivered_count: 2,
+      message_count: 5,
+      unacked_cloud_frames: 1,
+      peer_acked_own_seq: 2,
+      unread_inbound_count: 1,
+      rejected_unauthorized_count: 2,
+      has_gap_warning: true,
+      // 恶意注入的全部禁用密钥字段
+      github_token: 'ghp_LEAKED_TOKEN_123456',
+      token: 'ghp_LEAKED_ALIAS_TOKEN',
+      hs_key: 'RAW_HS_KEY',
+      hs_key_b64: 'SE9TVF9IU19LRVk=',
+      a_eph_priv: 'RAW_A_PRIV',
+      a_eph_priv_b64: 'QV9FUEhfUFJJVg==',
+      b_eph_priv: 'RAW_B_PRIV',
+      b_eph_priv_b64: 'Ql9FUEhfUFJJVg==',
+      k_a2b: 'RAW_KA2B',
+      k_a2b_b64: 'S19BMkJfU0VDUkVU',
+      k_b2a: 'RAW_KB2A',
+      k_b2a_b64: 'S19CMkFfU0VDUkVU',
+      invite_token: 'fgw1_SHOULD_BE_STRIPPED',
+      secret: 'SUPER_SECRET',
+      private_key: 'PEM_PRIVATE_KEY',
+      extra_unlisted_field: 'should_not_pass',
+    };
+    const projectedWhisper = projectWhisperChannelSnapshot(poisoned);
+    expect(projectedWhisper).not.toBeNull();
+    expect(projectedWhisper?.channel_id).toBe('ch_abc123');
+    expect(projectedWhisper?.sas_code).toBe('482917');
+    expect(projectedWhisper?.friend_alias).toBe('老陈 · 提示词顾问');
+    expect(projectedWhisper?.friend_tags).toEqual(['提示词工程', '员工设计']);
+    expect(projectedWhisper?.friend_note).toBe('擅长拆解复杂职责');
+    expect(projectedWhisper?.peer_profile).toEqual({
+      display_name: 'Alex',
+      specialties: ['提示词工程', '排障诊断'],
+      bio: '专注代理设计',
+      updated_at: null,
+    });
+    expect(projectedWhisper?.last_message_preview).toBe('看懂了，给你发一张代理指导建议卡');
+    expect(projectedWhisper?.last_message_at).toBe(1798401100);
+    expect(projectedWhisper?.rejected_unauthorized_count).toBe(2);
+    expect(projectedWhisper?.has_gap_warning).toBe(true);
+    for (const forbidden of WHISPER_FORBIDDEN_FIELDS) {
+      expect(projectedWhisper).not.toHaveProperty(forbidden);
+    }
+    expect(projectedWhisper).not.toHaveProperty('extra_unlisted_field');
+    const serialized = JSON.stringify(projectedWhisper);
+    for (const leaked of [
+      'ghp_LEAKED',
+      'ghp_SHOULD_STRIP',
+      'SE9TVF9IU19LRVk',
+      'QV9FUEhfUFJJVg',
+      'S19BMkJfU0VDUkVU',
+      'S19CMkFfU0VDUkVU',
+      'fgw1_SHOULD_BE_STRIPPED',
+      'SUPER_SECRET',
+      'PEM_PRIVATE_KEY',
+    ]) {
+      expect(serialized).not.toContain(leaked);
+    }
+
+    // FriendProfileProjection 净化校验
+    expect(projectFriendProfile(null)).toBeNull();
+    expect(projectFriendProfile({ display_name: '', specialties: [], bio: '' })).toBeNull();
+    expect(
+      projectFriendProfile({ display_name: '', specialties: [], bio: '' }, { allowEmpty: true }),
+    ).toEqual({ display_name: '', specialties: [], bio: '', updated_at: null });
+
+    // 负向校验：缺 channel_id、非法状态或非法角色一律拒收返回 null
+    expect(projectWhisperChannelSnapshot(null)).toBeNull();
+    expect(projectWhisperChannelSnapshot({ role: 'creator', state: 'active' })).toBeNull();
+    expect(
+      projectWhisperChannelSnapshot({ channel_id: 'ch_1', role: 'hacker', state: 'active' }),
+    ).toBeNull();
+    expect(
+      projectWhisperChannelSnapshot({ channel_id: 'ch_1', role: 'creator', state: 'bogus_state' }),
+    ).toBeNull();
+
+    // acceptor pending_activation 规范化与低权策略/旧版高危判定/消息/告警净化
+    const acceptorProj = projectWhisperChannelSnapshot({
+      channel_id: 'ch_acc',
+      role: 'acceptor',
+      state: 'awaiting_confirmation',
+      local_state: 'pending_activation',
+      peer_login: 'alice',
+      sas_code: '619405',
+    });
+    expect(acceptorProj?.state).toBe('awaiting_confirmation');
+    expect(acceptorProj?.local_state).toBe('pending_activation');
+    expect(isWhisperTerminalState('closed')).toBe(true);
+    expect(isWhisperTerminalState('revoked')).toBe(true);
+    expect(isWhisperTerminalState('expired')).toBe(true);
+    expect(isWhisperTerminalState('active')).toBe(false);
+    expect(getWhisperChannelPriorityTier(projectedWhisper!)).toBe(4);
+    expect(projectWhisperPolicySnapshot({ read: 'ask', change: 'deny' })).toEqual({
+      read: 'ask',
+      change: 'deny',
+    });
+    // 缺省或非法 change 强制收敛为安全默认 deny
+    expect(projectWhisperPolicySnapshot({ read: 'invalid', change: 'invalid' })).toEqual({
+      read: 'allow',
+      change: 'deny',
+    });
+    expect(isLegacyUnsafeWhisperChange({ change: 'allow' })).toBe(true);
+    expect(isLegacyUnsafeWhisperChange({ change: 'deny' })).toBe(false);
+    expect(isLegacyUnsafeWhisperChange({ change: 'ask' })).toBe(false);
+
+    const alertProj = projectWhisperSecurityAlert({
+      event_type: 'handshake_rejected_unauthorized',
+      occurred_at: 1798401000,
+      comment_author: 'mallory',
+      reason: 'blocked token ghp_secret123456789012',
+    });
+    expect(alertProj?.comment_author).toBe('mallory');
+    expect(alertProj?.reason).not.toContain('ghp_secret123456789012');
+    expect(
+      projectWhisperMessage({
+        direction: 'outbound',
+        seq: 1,
+        sender_role: 'human',
+        sender_login: 'alice',
+        text: 'hello',
+        message_kind: 'agent_guidance',
+        guidance_topic: 'prompt',
+        sent_at: 1798401000,
+        recorded_at: 1798401000,
+        k_a2b_b64: 'SHOULD_STRIP',
+      }),
+    ).toEqual({
+      direction: 'outbound',
+      seq: 1,
+      sender_role: 'human',
+      sender_login: 'alice',
+      text: 'hello',
+      message_kind: 'agent_guidance',
+      guidance_topic: 'prompt',
+      sent_at: 1798401000,
+      recorded_at: 1798401000,
+    });
+
+    // RemoteAssistSessionProjection 纯函数验证（角色兼容、健康态投影、密钥剥离）
+    expect(resolveAssistRole('requester', 'B')).toBe('requester');
+    expect(resolveAssistRole('helper', 'A')).toBe('helper');
+    expect(resolveAssistRole(undefined, 'A')).toBe('requester');
+    expect(resolveAssistRole(undefined, 'owner')).toBe('requester');
+    expect(resolveAssistRole(undefined, 'B')).toBe('helper');
+    expect(resolveAssistRole(undefined, 'guest')).toBe('helper');
+    expect(isRelayHealthExpired('expired_or_invalid')).toBe(true);
+    expect(isRelayHealthExpired('transient_retrying')).toBe(false);
+    expect(isRelayHealthExpired('connected')).toBe(false);
+
+    const projectedAssist = projectRemoteAssistBinding({
+      code: 'w4k9r7t2p8',
+      session_id: 'sess-assist-1',
+      side: 'owner',
+      active: true,
+      pushed_seq: 12,
+      relay_health: 'transient_retrying',
+      consecutive_not_found: 0,
+      next_sync_after: 1798500030,
+      push_trouble: 'retry with Bearer sk-secret-123456789012',
+      push_trouble_transient: true,
+      secret: 'LOCAL_SECRET_NEVER_PROJECT',
+    });
+    expect(projectedAssist).toEqual({
+      code: 'W4K9R7T2P8',
+      session_id: 'sess-assist-1',
+      side: 'A',
+      assist_role: 'requester',
+      active: true,
+      pushed_seq: 12,
+      relay_health: 'transient_retrying',
+      consecutive_not_found: 0,
+      next_sync_after: 1798500030,
+      push_trouble: expect.not.stringContaining('sk-secret-123456789012'),
+      push_trouble_transient: true,
+    });
+    expect(projectedAssist).not.toHaveProperty('secret');
+
+    // 老服务端缺 assist_role 和 relay_health 时无损兼容
+    expect(
+      projectRemoteAssistBinding({
+        code: 'ABCD234567',
+        session_id: 's-legacy',
+        side: 'B',
+        active: true,
+        pushed_seq: 3,
+      }),
+    ).toMatchObject({
+      code: 'ABCD234567',
+      side: 'B',
+      assist_role: 'helper',
+      relay_health: 'connected',
+    });
+    expect(projectRemoteAssistBinding({ code: '' })).toBeNull();
 
     const routingProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
       (p) => p.projection_id === 'ModelRoutingLampProjection',

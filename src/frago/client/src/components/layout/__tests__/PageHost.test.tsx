@@ -36,6 +36,21 @@ vi.mock('@/components/settings/SettingsPage', async () => {
   return { default: FakeSettings };
 });
 
+vi.mock('@/components/whisper/WhisperPage', async () => {
+  const { useState } = await import('react');
+  function FakeWhisper() {
+    const [draft, setDraft] = useState('');
+    return (
+      <textarea
+        data-testid="fake-whisper-draft"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+      />
+    );
+  }
+  return { default: FakeWhisper };
+});
+
 /** 切到某一页。切页本身走的是页外的状态（地址栏那条路），得让 React 把这一轮走完。 */
 function goto(page: PageType) {
   act(() => {
@@ -155,5 +170,31 @@ describe('PageHost 切页保留', () => {
     expect(isNavItemActive('employees', 'employees')).toBe(true);
     expect(isNavItemActive('employees', 'vibe_teaming')).toBe(false);
     expect(isNavItemActive('vibe_teaming', 'employees')).toBe(false);
+  });
+
+  it('主侧栏不含好友入口、远程协助位于 files 与 settings 之间，休眠 whisper 路由直达时仍保活不卸载', () => {
+    const friendsIdx = NAV_ITEMS.findIndex((i) => i.id === 'whisper');
+    const filesIdx = NAV_ITEMS.findIndex((i) => i.id === 'files');
+    const assistIdx = NAV_ITEMS.findIndex((i) => i.id === 'vibe_teaming');
+    const settingsIdx = NAV_ITEMS.findIndex((i) => i.id === 'settings');
+    expect(friendsIdx).toBe(-1);
+    expect(assistIdx).toBe(filesIdx + 1);
+    expect(settingsIdx).toBe(assistIdx + 1);
+    expect(isNavItemActive('whisper', 'whisper')).toBe(true);
+    expect(isNavItemActive('whisper', 'vibe_teaming')).toBe(false);
+    expect(isNavItemActive('vibe_teaming', 'whisper')).toBe(false);
+
+    render(<PageHost />);
+    goto('whisper');
+    const draftEl = screen.getByTestId('fake-whisper-draft') as HTMLTextAreaElement;
+    fireEvent.change(draftEl, { target: { value: '草稿与待发密文保活' } });
+
+    goto('session_workbench');
+    expect(document.body.contains(draftEl)).toBe(true);
+    expect(slotOf(draftEl).hasAttribute('hidden')).toBe(true);
+
+    goto('whisper');
+    expect(slotOf(draftEl).hasAttribute('hidden')).toBe(false);
+    expect(draftEl.value).toBe('草稿与待发密文保活');
   });
 });
