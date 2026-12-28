@@ -221,7 +221,9 @@ function ScheduleRow({
   );
 }
 
-export default function SchedulePage() {
+export default function SchedulePage({
+  compactInV2 = false,
+}: { compactInV2?: boolean } = {}) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
   const currentScheduleId = usePageStore((s) => s.currentScheduleId);
@@ -431,6 +433,8 @@ export default function SchedulePage() {
   return (
     <div className="td-page tdp sc-page">
       <PageHeader
+        compact={compactInV2}
+        compactLabel={compactInV2 ? t('osV2.spaces.scheduleList') : undefined}
         title={t('schedules.title')}
         meta={headerMeta}
         secondary={

@@ -628,12 +628,12 @@ describe('RecordStream 中栏', () => {
       record({ id: 'e', seq: 4, kind: 'call.envelope', payload: { duration_ms: 100 } }),
     ];
 
-    it('每一档带真实条数——筛掉的东西必须在条数上看得见（Inspect 折叠组含 Hooks/Tools/System 合计条数）', () => {
+    it('每一档带真实条数——筛掉的东西必须在条数上看得见（透视折叠组含 Hooks/Tools/System 合计条数）', () => {
       render(<RecordStream {...streamProps({ records: mixed })} />);
       expect(screen.getByTestId('lens-all').textContent).toContain('5');
       expect(screen.getByTestId('lens-talk').textContent).toContain('2');
       const inspectToggle = screen.getByTestId('lens-inspect-toggle');
-      expect(inspectToggle.textContent).toContain('Inspect');
+      expect(inspectToggle.textContent).toContain('透视');
       expect(inspectToggle.textContent).toContain('3');
       fireEvent.click(inspectToggle);
       expect(screen.getByTestId('lens-hook').textContent).toContain('1');

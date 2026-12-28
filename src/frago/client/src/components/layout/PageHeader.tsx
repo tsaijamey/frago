@@ -34,12 +34,29 @@ interface PageHeaderProps {
   secondary?: ReactNode;
   /** 至多一个主动作。 */
   primary?: PrimaryAction;
+  /** OS 2.0 空间内嵌收敛态：隐藏与顶栏左胶囊重复的大标题行，仅保留短副栏与操作。 */
+  compact?: boolean;
+  /** 在 compact 态下仍需显示的 12px 轻列头（如双栏待办/定时）。 */
+  compactLabel?: string;
 }
 
-export default function PageHeader({ title, meta, secondary, primary }: PageHeaderProps) {
+export default function PageHeader({
+  title,
+  meta,
+  secondary,
+  primary,
+  compact = false,
+  compactLabel,
+}: PageHeaderProps) {
   return (
-    <header className="page-header">
-      <h1 className="page-header-title">{title}</h1>
+    <header className={`page-header${compact ? ' page-header--v2-compact' : ''}`}>
+      {compact ? (
+        compactLabel ? (
+          <span className="page-header-compact-label">{compactLabel}</span>
+        ) : null
+      ) : (
+        <h1 className="page-header-title">{title}</h1>
+      )}
       {meta ? <span className="page-header-meta">{meta}</span> : null}
       {secondary || primary ? (
         <div className="page-header-actions">

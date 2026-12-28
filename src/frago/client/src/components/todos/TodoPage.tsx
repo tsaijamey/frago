@@ -155,7 +155,7 @@ function TodoRow({ todo, selected, attentionKind, onClick, onQuickFix }: TodoRow
   );
 }
 
-export default function TodoPage() {
+export default function TodoPage({ compactInV2 = false }: { compactInV2?: boolean } = {}) {
   const { t } = useTranslation();
   const currentTodoId = usePageStore((s) => s.currentTodoId);
   const switchPage = usePageStore((s) => s.switchPage);
@@ -288,6 +288,8 @@ export default function TodoPage() {
       {/* 主次从右往左排：刷新会自己跑，只留图标；分类是偶尔的管理动作；添一件是这页的主动作，最右最实。
           计数数的是全部未完成（待办 + 进行中），不跟着下面的筛选走。 */}
       <PageHeader
+        compact={compactInV2}
+        compactLabel={compactInV2 ? t('osV2.spaces.todoList') : undefined}
         title={t('todos.title')}
         meta={body ? t('todos.headerMeta', { count: openCount }) : undefined}
         secondary={

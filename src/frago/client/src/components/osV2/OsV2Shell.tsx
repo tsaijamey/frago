@@ -14,8 +14,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useAppStore } from '@/stores/appStore';
 import { usePageStore } from '@/stores/pageStore';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { useUIStore } from '@/stores/uiStore';
 import { useUiVersionStore } from '@/stores/uiVersionStore';
+import { readEmployeeMru, touchEmployeeMru } from '@/utils/employeeMru';
+import {
+  markSessionViewedLocal,
+  mergeSessionViewedAtMaps,
+  readSessionViewedAtMap,
+} from '@/utils/sessionViewedAt';
 import {
   useEmployeeList,
   type EmployeeActiveTask,
@@ -35,7 +42,6 @@ import {
 import { useDisabledHarnesses, type PendingLaunch } from '@/hooks/useAgentClients';
 import { isHarnessDisabled } from '@/ontology/readonlyProjection';
 import type { NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
-import { extractLaunchPromptPreview } from '@/utils/launchCopy';
 import { useClaudeUsage } from '@/hooks/useClaudeUsage';
 import { useTmuxSessionCount } from '@/hooks/useTmuxSessions';
 import { countAttention, useEnvironment, useEnvironmentUpgrade } from '@/hooks/useEnvironment';
@@ -63,6 +69,7 @@ import WhisperPage from '@/components/whisper/WhisperPage';
 import OsV2TopBar from './OsV2TopBar';
 import OsV2MoreToolsPopover from './OsV2MoreToolsPopover';
 import OsV2Dock from './OsV2Dock';
+import OsV2CrewSightlineRail from './OsV2CrewSightlineRail';
 import OsV2EmployeeSpace from './OsV2EmployeeSpace';
 import OsV2EmployeeMultiTaskCanvas from './OsV2EmployeeMultiTaskCanvas';
 import { fetchWorkbenchSessionMeta } from '@/api/client';
@@ -81,13 +88,40 @@ import {
   type OsV2TodoScheduleTab,
 } from './OsV2SwitchMap';
 import {
+  buildCrewSightlineProjection,
+  classifyEmployeeBucket,
   cleanV2SessionTitle,
   computeOsV2PulseSummary,
+  getSessionDeliveryTs,
   partitionSessionsByOwnership,
   sortEmployeesForL1,
 } from './osV2Logic';
 
 const REFRESH_MS = 30_000;
+const CREW_RAIL_WIDE_BREAKPOINT = 1680;
+const CREW_RAIL_PREF_STORAGE_KEY = 'frago-os2-crew-rail-mode';
+
+type CrewRailPref = 'auto' | 'wide' | 'compact';
+
+function readCrewRailPref(): CrewRailPref {
+  if (typeof window === 'undefined') return 'auto';
+  try {
+    const raw = window.localStorage.getItem(CREW_RAIL_PREF_STORAGE_KEY);
+    if (raw === 'wide' || raw === 'compact' || raw === 'auto') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'auto';
+}
+
+function writeCrewRailPref(pref: CrewRailPref): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CREW_RAIL_PREF_STORAGE_KEY, pref);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface OsV2ShellProps {
   onOpenInitWizard?: () => void;
@@ -104,16 +138,65 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
 
   const currentPage = usePageStore((s) => s.currentPage);
   const workbenchSessionId = usePageStore((s) => s.workbenchSessionId);
+  const currentEmployeeId = usePageStore((s) => s.currentEmployeeId);
   const currentWhisperChannelId = usePageStore((s) => s.currentWhisperChannelId);
   const currentAssistCode = usePageStore((s) => s.currentAssistCode);
   const promotedTodayIds = usePageStore((s) => s.promotedTodayIds);
   const switchPage = usePageStore((s) => s.switchPage);
   const promoteSessionToToday = usePageStore((s) => s.promoteSessionToToday);
 
+  // 统一 1680px 响应式断点（L2 与 L3 1:1 共享）+ 手动展开/收起本地持久化
+  const [isWideViewport, setIsWideViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= CREW_RAIL_WIDE_BREAKPOINT : true
+  );
+  const [crewRailPref, setCrewRailPref] = useState<CrewRailPref>(() => readCrewRailPref());
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setIsWideViewport(window.innerWidth >= CREW_RAIL_WIDE_BREAKPOINT);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const crewRailCompact =
+    crewRailPref === 'compact' ? true : crewRailPref === 'wide' ? false : !isWideViewport;
+  const crewRailWideForced = !isWideViewport && !crewRailCompact;
+
+  const handleToggleCrewRailCompact = useCallback(() => {
+    const nextCompact = !crewRailCompact;
+    const defaultCompact = !isWideViewport;
+    const nextPref: CrewRailPref =
+      nextCompact === defaultCompact ? 'auto' : nextCompact ? 'compact' : 'wide';
+    setCrewRailPref(nextPref);
+    writeCrewRailPref(nextPref);
+  }, [crewRailCompact, isWideViewport]);
+
+  // BrowserLedgerStore 作用域本地阅读水位线（用于派生未读青点，点进 L3 自动推进消点）
+  const [localViewedAt, setLocalViewedAt] = useState<Record<string, number>>(() =>
+    readSessionViewedAtMap()
+  );
+  const ledgerSessionsById = useSessionLedgerStore((s) => s.sessionsById);
+  const viewedAtBySessionId = useMemo(
+    () => mergeSessionViewedAtMaps(localViewedAt, ledgerSessionsById),
+    [localViewedAt, ledgerSessionsById]
+  );
+
+  // 内存最近访问员工栈（联合 employeeMru.ts 持久化）与每员工最后会话记忆
+  const [recentEmployeeStack, setRecentEmployeeStack] = useState<string[]>(() => {
+    const mru = readEmployeeMru();
+    return Object.entries(mru)
+      .sort((a, b) => b[1] - a[1])
+      .map(([id]) => id)
+      .slice(0, 12);
+  });
+  const lastFocusEmpIdRef = useRef<string | null>(null);
+  const lastSessionByEmployeeRef = useRef<Record<string, string>>({});
+
   const [nav, setNav] = useState<OsV2NavigationState>(() =>
     mapV1PageToV2State({
       currentPage,
       workbenchSessionId,
+      currentEmployeeId,
       currentWhisperChannelId,
       currentAssistCode,
     })
@@ -141,6 +224,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
   const lastSyncedRouteRef = useRef<{
     page: string;
     sessionId: string | null;
+    employeeId: string | null;
     whisperChannelId: string | null;
     assistCode: string | null;
   } | null>(null);
@@ -152,6 +236,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       if (
         synced.page === currentPage &&
         synced.sessionId === workbenchSessionId &&
+        synced.employeeId === currentEmployeeId &&
         synced.whisperChannelId === currentWhisperChannelId &&
         synced.assistCode === currentAssistCode
       ) {
@@ -160,11 +245,23 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     }
     setNav((prev) =>
       mapV1PageToV2State(
-        { currentPage, workbenchSessionId, currentWhisperChannelId, currentAssistCode },
+        {
+          currentPage,
+          workbenchSessionId,
+          currentEmployeeId,
+          currentWhisperChannelId,
+          currentAssistCode,
+        },
         prev
       )
     );
-  }, [currentPage, workbenchSessionId, currentWhisperChannelId, currentAssistCode]);
+  }, [
+    currentPage,
+    workbenchSessionId,
+    currentEmployeeId,
+    currentWhisperChannelId,
+    currentAssistCode,
+  ]);
 
   // P1-3: 透传当前 sessionId 并联动 promotedTodayIds，确保 24h 外历史会话进 L3 时可补拉完整元数据
   const pickedTodaySet = useMemo(() => new Set(promotedTodayIds), [promotedTodayIds]);
@@ -189,6 +286,19 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
   }, [reloadEmployees, reloadWorkbench, refreshDecisionInbox]);
 
   useAutoRefresh(reloadAll, { intervalMs: REFRESH_MS });
+
+  // 模块二实时性提速（30s -> ~1s，零后端改动）：订阅 sessionLedgerStore.decisionInboxVersion 做 500ms 防抖刷新
+  const decisionInboxVersion = useSessionLedgerStore((s) => s.decisionInboxVersion);
+  const prevDecisionInboxVersionRef = useRef(decisionInboxVersion);
+  useEffect(() => {
+    if (decisionInboxVersion === prevDecisionInboxVersionRef.current) return;
+    prevDecisionInboxVersionRef.current = decisionInboxVersion;
+    const timer = window.setTimeout(() => {
+      reloadEmployees();
+      reloadWorkbench();
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [decisionInboxVersion, reloadEmployees, reloadWorkbench]);
 
   // 更多工具数据（环境检查、tmux、Claude 用量——后端禁用时静默跳过并清零小红点）
   const disabledHarnesses = useDisabledHarnesses();
@@ -311,8 +421,26 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
   }, [activeModalQueueItems]);
 
   const sortedEmployees = useMemo(
-    () => sortEmployeesForL1(projectedEmployees, sessionsByEmployee, pendingDecisionEmployeeIds),
-    [projectedEmployees, sessionsByEmployee, pendingDecisionEmployeeIds]
+    () =>
+      sortEmployeesForL1(
+        projectedEmployees,
+        sessionsByEmployee,
+        pendingDecisionEmployeeIds,
+        viewedAtBySessionId
+      ),
+    [projectedEmployees, sessionsByEmployee, pendingDecisionEmployeeIds, viewedAtBySessionId]
+  );
+
+  // 班底视野轨统一只读信号投影（抬头总数严格等于 待拍板 + 运转中 + 今日交付 之和）
+  const crewSightline = useMemo(
+    () =>
+      buildCrewSightlineProjection(
+        sortedEmployees,
+        sessionsByEmployee,
+        pendingDecisionEmployeeIds,
+        viewedAtBySessionId
+      ),
+    [sortedEmployees, sessionsByEmployee, pendingDecisionEmployeeIds, viewedAtBySessionId]
   );
 
   // 单一真源脉冲统计：顶栏脉搏、状态筛选条、分区抬头、卡片徽标与 Dock 100% 口径对齐
@@ -425,6 +553,67 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     return id ? employeeById.get(id) ?? null : null;
   }, [nav.employeeLevel, nav.employeeId, resolvedL3OwnerEmpId, employeeById]);
 
+  const activeEmployeeDot = useMemo<'amber' | 'green' | 'receipt' | null>(() => {
+    if (!activeEmployee) return null;
+    const empSessions = sessionsByEmployee.get(activeEmployee.member_post_id) ?? [];
+    const bucket = classifyEmployeeBucket(
+      activeEmployee,
+      empSessions,
+      pendingDecisionEmployeeIds
+    );
+    if (bucket === 'decision') return 'amber';
+    if (bucket === 'running') return 'green';
+    if (bucket === 'today') return 'receipt';
+    return null;
+  }, [activeEmployee, sessionsByEmployee, pendingDecisionEmployeeIds]);
+
+  // 维护内存最近访问员工栈（联合 employeeMru.ts）与每员工最后会话记忆，支撑「1 步无损回 A」
+  const focusEmployeeId =
+    nav.space === 'employee' && (nav.employeeLevel === 'l2' || nav.employeeLevel === 'l3')
+      ? activeEmployee?.member_post_id ?? null
+      : null;
+
+  useEffect(() => {
+    if (focusEmployeeId && nav.employeeLevel === 'l3' && nav.sessionId) {
+      lastSessionByEmployeeRef.current[focusEmployeeId] = nav.sessionId;
+    }
+  }, [focusEmployeeId, nav.employeeLevel, nav.sessionId]);
+
+  useEffect(() => {
+    if (!focusEmployeeId) return;
+    const prevId = lastFocusEmpIdRef.current;
+    if (prevId && prevId !== focusEmployeeId) {
+      setRecentEmployeeStack((stack) => [
+        prevId,
+        ...stack.filter((id) => id !== prevId && id !== focusEmployeeId),
+      ].slice(0, 12));
+    }
+    lastFocusEmpIdRef.current = focusEmployeeId;
+    touchEmployeeMru(focusEmployeeId);
+  }, [focusEmployeeId]);
+
+  const previousEmployee = useMemo<EmployeePost | null>(() => {
+    for (const id of recentEmployeeStack) {
+      if (id === focusEmployeeId) continue;
+      const found = employeeById.get(id);
+      if (found) return found;
+    }
+    return null;
+  }, [recentEmployeeStack, focusEmployeeId, employeeById]);
+
+  // 进入 L3 即推进 BrowserLedgerStore 本地阅读水位线，未读交付青点自动消点
+  useEffect(() => {
+    if (nav.space !== 'employee' || nav.employeeLevel !== 'l3' || !nav.sessionId) return;
+    const sid = nav.sessionId;
+    const deliveryTs = activeSession ? getSessionDeliveryTs(activeSession) : 0;
+    const stamp = Math.max(Date.now(), deliveryTs + 1);
+    setLocalViewedAt((prev) => {
+      if ((prev[sid] ?? 0) >= stamp) return prev;
+      return markSessionViewedLocal(sid, stamp);
+    });
+    useSessionLedgerStore.getState().setActiveSession(sid);
+  }, [nav.space, nav.employeeLevel, nav.sessionId, activeSession]);
+
   const l3SiblingSessions = useMemo(() => {
     if (activeEmployee) {
       return sessionsByEmployee.get(activeEmployee.member_post_id) ?? [];
@@ -473,6 +662,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         page === 'session_workbench' && id !== undefined
           ? id || null
           : state.workbenchSessionId;
+      const nextEmployeeId = page === 'employees' ? id || null : null;
       const nextWhisperChannelId =
         page === 'whisper' && id !== undefined
           ? id || null
@@ -484,6 +674,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       if (
         state.currentPage === page &&
         state.workbenchSessionId === nextSessionId &&
+        state.currentEmployeeId === nextEmployeeId &&
         state.currentWhisperChannelId === nextWhisperChannelId &&
         state.currentAssistCode === nextAssistCode
       ) {
@@ -492,6 +683,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       lastSyncedRouteRef.current = {
         page,
         sessionId: nextSessionId,
+        employeeId: nextEmployeeId,
         whisperChannelId: nextWhisperChannelId,
         assistCode: nextAssistCode,
       };
@@ -505,12 +697,24 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     (space: 'employee' | 'recipes' | 'files_data' | 'todo_schedule') => {
       const cur = navRef.current;
       if (space === 'employee') {
+        const returnToHall = cur.space === 'employee';
         setNav((prev) => ({
           ...prev,
           space: 'employee',
-          employeeLevel: prev.space === 'employee' ? 'l1' : prev.employeeLevel,
+          employeeLevel: returnToHall ? 'l1' : prev.employeeLevel,
+          sessionId: returnToHall ? null : prev.sessionId,
         }));
-        syncV1PageSilently('employees');
+        if (returnToHall || cur.employeeLevel === 'l1') {
+          syncV1PageSilently('employees');
+        } else if (cur.employeeLevel === 'l2' && cur.employeeId) {
+          syncV1PageSilently('employees', cur.employeeId);
+        } else if (cur.employeeLevel === 'l2_independent') {
+          syncV1PageSilently('employees', '__independent__');
+        } else if (cur.employeeLevel === 'l3' && cur.sessionId) {
+          syncV1PageSilently('session_workbench', cur.sessionId);
+        } else {
+          syncV1PageSilently('employees');
+        }
       } else if (space === 'recipes') {
         setNav((prev) => ({ ...prev, space: 'recipes' }));
         syncV1PageSilently('recipes');
@@ -564,7 +768,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         employeeId,
         sessionId: null,
       }));
-      syncV1PageSilently('employees');
+      syncV1PageSilently('employees', employeeId);
     },
     [syncV1PageSilently]
   );
@@ -577,7 +781,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       employeeId: null,
       sessionId: null,
     }));
-    syncV1PageSilently('employees');
+    syncV1PageSilently('employees', '__independent__');
   }, [syncV1PageSilently]);
 
   const handleOpenSessionL3 = useCallback(
@@ -594,6 +798,9 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       if (sessionSnapshot) {
         setCachedSelectedSession(sessionSnapshot);
       }
+      const deliveryTs = sessionSnapshot ? getSessionDeliveryTs(sessionSnapshot) : 0;
+      const viewStamp = Math.max(Date.now(), deliveryTs + 1);
+      setLocalViewedAt(markSessionViewedLocal(sessionId, viewStamp));
       promoteSessionToToday(sessionId);
       setNav((prev) => ({
         ...prev,
@@ -606,6 +813,28 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     },
     [promoteSessionToToday, syncV1PageSilently]
   );
+
+  // 1 步无损回切上一位看过员工（L3 优先回到刚才那场会话，L2 直接回到该员工看板）
+  const handleReturnToPreviousEmployee = useCallback(() => {
+    if (!previousEmployee) return;
+    const prevId = previousEmployee.member_post_id;
+    const rememberedSid = lastSessionByEmployeeRef.current[prevId];
+    if (navRef.current.employeeLevel === 'l3' && rememberedSid) {
+      const snap =
+        sessionById.get(rememberedSid) ??
+        fetchedSessionMetaById[rememberedSid] ??
+        null;
+      handleOpenSessionL3(rememberedSid, prevId, snap);
+      return;
+    }
+    handleSelectEmployeeL2(prevId);
+  }, [
+    previousEmployee,
+    sessionById,
+    fetchedSessionMetaById,
+    handleOpenSessionL3,
+    handleSelectEmployeeL2,
+  ]);
 
   // OS 2.0 跨岗员工/无岗位后台执行器子会话直达：记录父会话回程上下文 + 滚动位置，并在缺失列表元数据时即时构造兜底快照 + 单条补拉
   const handleJumpToChildSessionFromL3 = useCallback(
@@ -1198,14 +1427,27 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     [allLaunches, nav, isViewingLaunchTarget, mutedBannerByHandle]
   );
 
-  const resolvedTopBarSessionTitle = useMemo(() => {
-    if (activeSession) return cleanV2SessionTitle(activeSession);
-    if (activeL3PendingLaunch) {
-      const preview = extractLaunchPromptPreview(activeL3PendingLaunch.text, 64);
-      if (preview) return preview;
-    }
-    return nav.sessionId;
-  }, [activeSession, activeL3PendingLaunch, nav.sessionId]);
+  const renderCrewRail = (mode: 'l2' | 'l3') => (
+    <OsV2CrewSightlineRail
+      projection={crewSightline}
+      allEmployees={sortedEmployees}
+      sessionsByEmployee={sessionsByEmployee}
+      pendingDecisionEmployeeIds={pendingDecisionEmployeeIds}
+      viewedAtBySessionId={viewedAtBySessionId}
+      activeEmployeeId={activeEmployee?.member_post_id ?? null}
+      activeEmployeeTitle={activeEmployee?.title ?? null}
+      previousEmployee={previousEmployee}
+      independentCount={independentSessions.length}
+      isIndependentView={nav.employeeLevel === 'l2_independent' || (nav.employeeLevel === 'l3' && !activeEmployee)}
+      compact={crewRailCompact}
+      mode={mode}
+      onToggleCompact={handleToggleCrewRailCompact}
+      onReturnToPrevious={handleReturnToPreviousEmployee}
+      onSelectEmployeeBoard={handleSelectEmployeeL2}
+      onSelectSession={(sid, empId, snap) => handleOpenSessionL3(sid, empId, snap)}
+      onOpenIndependent={handleOpenIndependentL2}
+    />
+  );
 
   return (
     <div
@@ -1220,9 +1462,10 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       {/* 顶部悬浮胶囊栏 */}
       <OsV2TopBar
         nav={nav}
-        sortedEmployees={sortedEmployees}
         activeEmployee={activeEmployee}
-        activeSessionTitle={resolvedTopBarSessionTitle}
+        activeEmployeeDot={activeEmployeeDot}
+        previousEmployee={previousEmployee}
+        showTopReturnChip={crewRailCompact}
         activeEmployeeCount={activeEmployeeCount}
         runningTaskCount={runningTaskCount}
         pendingDecisionCount={pendingDecisionCount}
@@ -1235,7 +1478,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         onOpenDecisionQueue={handleOpenDecisionQueue}
         onBackToL1={handleBackToL1}
         onBackToL2={handleBackToL2FromL3}
-        onSelectEmployeeL2={handleSelectEmployeeL2}
+        onReturnToPreviousEmployee={handleReturnToPreviousEmployee}
         moreToolsOpen={moreToolsOpen}
         onToggleMoreTools={(rect) => {
           setMoreToolsRect(rect);
@@ -1278,11 +1521,13 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             sortedEmployees={sortedEmployees}
             sessionsByEmployee={sessionsByEmployee}
             pendingDecisionEmployeeIds={pendingDecisionEmployeeIds}
+            viewedAtBySessionId={viewedAtBySessionId}
             independentCount={independentSessions.length}
             loading={empLoading}
             error={empError}
             onSelectEmployee={handleSelectEmployeeL2}
             onSelectTask={handleOpenActiveTaskFromL1}
+            onSelectSession={(sid, empId, snap) => handleOpenSessionL3(sid, empId, snap)}
             onOpenIndependent={handleOpenIndependentL2}
             onCreateEmployee={() => setCreatingEmployee(true)}
             onEditEmployee={(emp) => setDetailFor(emp)}
@@ -1297,6 +1542,11 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             employee={activeEmployee}
             workbenchSessions={sessionsByEmployee.get(activeEmployee.member_post_id) ?? []}
             launchSlots={activeL2LaunchSlots}
+            viewedAtBySessionId={viewedAtBySessionId}
+            modalQueueItems={activeModalQueueItems}
+            crewRail={renderCrewRail('l2')}
+            crewRailCompact={crewRailCompact}
+            crewRailWideForced={crewRailWideForced}
             onSelectSession={(sid, snap) =>
               handleOpenSessionL3(sid, activeEmployee.member_post_id, snap)
             }
@@ -1316,6 +1566,10 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             onEditEmployee={(emp) => setDetailFor(emp)}
             onChangeAvatar={(emp) => setAvatarFor(emp)}
             onSessionsChanged={reloadAll}
+            onDecisionSubmitted={(sid) => {
+              modalQueue.clearBySessionId(sid);
+              reloadAll();
+            }}
           />
         ) : null}
 
@@ -1325,6 +1579,11 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             employee={null}
             workbenchSessions={independentSessions}
             launchSlots={activeL2LaunchSlots}
+            viewedAtBySessionId={viewedAtBySessionId}
+            modalQueueItems={activeModalQueueItems}
+            crewRail={renderCrewRail('l2')}
+            crewRailCompact={crewRailCompact}
+            crewRailWideForced={crewRailWideForced}
             onSelectSession={(sid, snap) => handleOpenSessionL3(sid, null, snap)}
             onBeginLaunch={handleBeginLaunch}
             onOpenLaunchedSession={handleOpenLaunchedSession}
@@ -1339,6 +1598,10 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
               setLaunchRetryRequest((cur) => (cur?.seq === seq ? null : cur));
             }}
             onSessionsChanged={reloadAll}
+            onDecisionSubmitted={(sid) => {
+              modalQueue.clearBySessionId(sid);
+              reloadAll();
+            }}
           />
         ) : null}
 
@@ -1350,6 +1613,9 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             session={activeSession}
             siblingSessions={l3SiblingSessions}
             isIndependent={!activeEmployee}
+            employeeTitle={activeEmployee?.title ?? null}
+            crewRail={renderCrewRail('l3')}
+            crewRailCompact={crewRailCompact}
             pendingLaunch={activeL3PendingLaunch}
             onRetryLaunch={
               activeL3PendingLaunch
@@ -1515,6 +1781,8 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         pendingDecisionCount={pendingDecisionCount}
         runningTaskCount={runningTaskCount}
         runningEmployeeCount={activeEmployeeCount}
+        totalEmployeeCount={sortedEmployees.length}
+        isEmployeeSubView={nav.space === 'employee' && nav.employeeLevel !== 'l1'}
         onSelectSpace={handleSelectDockSpace}
       />
 

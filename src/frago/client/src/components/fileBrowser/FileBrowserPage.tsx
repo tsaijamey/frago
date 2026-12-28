@@ -105,7 +105,9 @@ interface SelectedFile {
   modified: string;
 }
 
-export default function FileBrowserPage() {
+export default function FileBrowserPage({
+  compactInV2 = false,
+}: { compactInV2?: boolean } = {}) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
 
@@ -540,6 +542,7 @@ export default function FileBrowserPage() {
   return (
     <>
       <PageHeader
+        compact={compactInV2}
         title={t('files.title')}
         meta={listing ? t('files.counting', { n: visibleEntries.length }) : undefined}
         secondary={
@@ -563,17 +566,27 @@ export default function FileBrowserPage() {
             )}
             <button
               type="button"
-              className={`page-header-btn ${showHidden ? 'page-header-btn--pressed' : ''}`}
+              className={`page-header-btn ${compactInV2 ? 'page-header-btn--icon ' : ''}${
+                showHidden ? 'page-header-btn--pressed' : ''
+              }`}
               onClick={() => setShowHidden((v) => !v)}
               aria-pressed={showHidden}
+              title={t('files.showHidden', {
+                defaultValue: isZh ? '显示隐藏文件' : 'Show hidden',
+              })}
+              aria-label={t('files.showHidden', {
+                defaultValue: isZh ? '显示隐藏文件' : 'Show hidden',
+              })}
               data-testid="files-show-hidden"
             >
-              {showHidden ? <Eye size={13} strokeWidth={1.5} /> : <EyeOff size={13} strokeWidth={1.5} />}
-              <span>
-                {t('files.showHidden', {
-                  defaultValue: isZh ? '显示隐藏文件' : 'Show hidden',
-                })}
-              </span>
+              {showHidden ? <Eye size={14} strokeWidth={1.5} /> : <EyeOff size={14} strokeWidth={1.5} />}
+              {compactInV2 ? null : (
+                <span>
+                  {t('files.showHidden', {
+                    defaultValue: isZh ? '显示隐藏文件' : 'Show hidden',
+                  })}
+                </span>
+              )}
             </button>
             <button
               type="button"

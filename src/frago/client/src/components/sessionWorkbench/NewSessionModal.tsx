@@ -233,6 +233,8 @@ interface NewSessionModalProps {
   onOpenEmployeeDetail?: (post: EmployeePost) => void;
   /** 启动失败后点「编辑重发」回填的原始草稿与附件。 */
   initialDraft?: NewSessionDraft | null;
+  /** OS 2.0 精简弹窗模式：顶栏编辑岗位/关闭与附件按钮去字纯图标，隐藏底层 session id 认领科普。 */
+  compactInV2?: boolean;
 }
 
 interface DirChoice {
@@ -247,6 +249,7 @@ export default function NewSessionModal({
   lockedEmployee = null,
   onOpenEmployeeDetail,
   initialDraft = null,
+  compactInV2 = false,
 }: NewSessionModalProps) {
   const { t } = useTranslation();
   const isLocked = Boolean(lockedEmployee);
@@ -1049,22 +1052,29 @@ export default function NewSessionModal({
             {onOpenEmployeeDetail ? (
               <button
                 type="button"
-                className="emp-launch-settings"
+                className={compactInV2 ? 'emp-launch-settings is-icon-only' : 'emp-launch-settings'}
                 data-testid="emp-focus-new-detail-btn"
                 title={t('employees.sessions.editPost')}
+                aria-label={t('employees.sessions.editPost')}
                 onClick={() => onOpenEmployeeDetail(lockedEmployee)}
               >
-                <SlidersHorizontal size={13} strokeWidth={1.7} />
-                <span>{t('workbench.launch.detailSettings')}</span>
+                <SlidersHorizontal size={14} strokeWidth={1.7} />
+                {compactInV2 ? null : <span>{t('workbench.launch.detailSettings')}</span>}
               </button>
             ) : null}
             <button
               type="button"
               data-testid="emp-focus-new-cancel-btn"
+              title={t('workbench.newSession.cancel')}
+              aria-label={t('workbench.newSession.cancel')}
               onClick={onClose}
-              className="h-7 shrink-0 rounded-[7px] px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
+              className={
+                compactInV2
+                  ? 'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary'
+                  : 'h-7 shrink-0 rounded-[7px] px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary'
+              }
             >
-              {t('workbench.newSession.cancel')}
+              {compactInV2 ? <X size={15} strokeWidth={1.8} /> : t('workbench.newSession.cancel')}
             </button>
           </div>
         </header>
@@ -1730,6 +1740,7 @@ export default function NewSessionModal({
               />
             }
             attachButtonLabel={t('workbench.newSession.attach')}
+            attachIconOnly={compactInV2}
             rightActionsSlot={
               <span className="mr-1 font-mono text-[11px] text-text-dim">{modKey}↵</span>
             }
@@ -1872,8 +1883,8 @@ export default function NewSessionModal({
             </p>
           ) : null}
 
-          {/* 编号需认领的内核给一句轻提示 */}
-          {chosen?.id_origin === 'claimed' ? (
+          {/* 编号需认领的内核给一句轻提示（OS 2.0 精简态隐藏内部 session id 科普） */}
+          {!compactInV2 && chosen?.id_origin === 'claimed' ? (
             <p className="flex items-center gap-1.5 text-[11.5px] leading-[1.45] text-text-muted">
               <Info size={12.5} className="shrink-0 text-text-dim" />
               <span>{t('workbench.newSession.claimedHint', { name: chosen.display_name })}</span>

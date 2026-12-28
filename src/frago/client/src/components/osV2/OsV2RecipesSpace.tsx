@@ -92,7 +92,7 @@ export default function OsV2RecipesSpace() {
         </div>
         {!inApp ? (
           <div style={{ display: 'flex', flex: 1, minHeight: 0, flexDirection: 'column', overflow: 'hidden' }}>
-            {inDetail ? <RecipeDetail /> : <RecipeList />}
+            {inDetail ? <RecipeDetail /> : <RecipeList compactInV2 />}
           </div>
         ) : null}
       </div>

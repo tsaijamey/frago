@@ -315,7 +315,12 @@ beforeEach(() => {
   localStorage.clear();
   window.history.replaceState(null, '', '/#/employees');
   useUiVersionStore.setState({ uiVersion: DEFAULT_UI_VERSION, v2BgPreset: 'aurora' });
-  usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null, promotedTodayIds: [] });
+  usePageStore.setState({
+    currentPage: 'employees',
+    currentEmployeeId: null,
+    workbenchSessionId: null,
+    promotedTodayIds: [],
+  });
   useSessionLedgerStore.setState({ sessionsById: {} });
   document.documentElement.setAttribute('data-ui-version', DEFAULT_UI_VERSION);
   document.documentElement.setAttribute('data-v2-bg', 'aurora');
@@ -514,8 +519,18 @@ describe('osV2Logic: C-1 mutually exclusive L1 buckets, P1-3 L2 adaptive columns
     );
 
     const counts = computeL1BucketCounts(employees, sessionsByEmployee, pendingSet);
-    expect(counts).toEqual({ all: 4, decision: 1, running: 1, recent: 1, zero: 1 });
-    expect(counts.decision + counts.running + counts.recent + counts.zero).toBe(counts.all);
+    expect(counts).toEqual({
+      all: 4,
+      decision: 1,
+      running: 1,
+      today: 0,
+      earlier: 1,
+      recent: 1,
+      zero: 1,
+    });
+    expect(counts.decision + counts.running + counts.today + counts.earlier + counts.zero).toBe(
+      counts.all
+    );
 
     const sorted = sortEmployeesForL1(employees, sessionsByEmployee, pendingSet);
     expect(sorted.map((e) => e.member_post_id)).toEqual(['pm', 'dev', 'qa', 'newbie']);
@@ -896,7 +911,7 @@ describe('PM-RELEASE-20261220-OS2-EMP-CARDS-A1 · 方案 A「动态工位条」�
       },
     });
 
-    expect(classifyEmployeeBucket(staleEmp, [], new Set())).toBe('recent');
+    expect(classifyEmployeeBucket(staleEmp, [], new Set())).toBe('earlier');
 
     // 即便旧契约缺省 work_summary，也不再拿 active_session_ids.length > 0 当 running
     const legacyStaleEmp = makeEmployee({
@@ -905,7 +920,7 @@ describe('PM-RELEASE-20261220-OS2-EMP-CARDS-A1 · 方案 A「动态工位条」�
       active_session_ids: ['stale-only'],
       session_counts: { active: 0, total: 3 },
     });
-    expect(classifyEmployeeBucket(legacyStaleEmp, [], new Set())).toBe('recent');
+    expect(classifyEmployeeBucket(legacyStaleEmp, [], new Set())).toBe('earlier');
   });
 
   it('全来源归属修复：保留显式 employee_id 的跨岗派单与定时巡检，同时折叠无岗位临时后台子 Worker', () => {
@@ -1103,7 +1118,15 @@ describe('PM-RELEASE-20261220-OS2-EMP-CARDS-A1 · 方案 A「动态工位条」�
     const pulse = computeOsV2PulseSummary(allEmps, new Map(), new Set());
     expect(pulse.activeEmployees).toBe(2);
     expect(pulse.activeTasks).toBe(5);
-    expect(pulse.counts).toEqual({ all: 4, decision: 0, running: 2, recent: 1, zero: 1 });
+    expect(pulse.counts).toEqual({
+      all: 4,
+      decision: 0,
+      running: 2,
+      today: 0,
+      earlier: 1,
+      recent: 1,
+      zero: 1,
+    });
 
     mockEmployeesState.employees = allEmps;
     mockWorkbenchSessionsState.sessions = [
@@ -1117,21 +1140,26 @@ describe('PM-RELEASE-20261220-OS2-EMP-CARDS-A1 · 方案 A「动态工位条」�
         work_source_label: '来自 大助理',
       }),
     ];
-    usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null });
+    usePageStore.setState({
+      currentPage: 'employees',
+      currentEmployeeId: null,
+      workbenchSessionId: null,
+    });
 
     render(<OsV2Shell />);
 
-    // 1. 顶栏脉搏、状态筛栏、分区抬头、卡片徽标与 Dock 五处数字 100% 对齐
-    expect(screen.getByTestId('v2-pulse-running-employees').textContent).toBe('2 位运转中');
-    expect(screen.getByTestId('v2-pulse-running').textContent).toBe('5 项在办');
+    // 1. 顶栏脉搏、6 档状态筛栏、分区抬头、卡片徽标与 Dock 五处数字 100% 对齐
+    expect(screen.getByTestId('v2-pulse-running-employees').textContent).toBe('2 位');
+    expect(screen.getByTestId('v2-pulse-running').textContent).toBe('5 项');
     expect(screen.getByTestId('v2-dock-running-badge').textContent).toBe('2');
     expect(screen.getByTestId('v2-l1-count-all').textContent).toBe('4');
     expect(screen.getByTestId('v2-l1-count-decision').textContent).toBe('0');
     expect(screen.getByTestId('v2-l1-count-running').textContent).toBe('2');
-    expect(screen.getByTestId('v2-l1-count-recent').textContent).toBe('1');
+    expect(screen.getByTestId('v2-l1-count-today').textContent).toBe('0');
+    expect(screen.getByTestId('v2-l1-count-earlier').textContent).toBe('1');
     expect(screen.getByTestId('v2-l1-count-zero').textContent).toBe('1');
 
-    // 2. 真运转置顶分区 vs 下方待命静默分区
+    // 2. 真运转置顶分区 vs 下方待命静默分区（静默名片区零 Idle 噪音）
     const activeSection = screen.getByTestId('v2-l1-active-section');
     const standbySection = screen.getByTestId('v2-l1-standby-section');
     expect(activeSection.querySelector('[data-testid="v2-emp-card-paper-pi"]')).toBeTruthy();
@@ -1139,13 +1167,13 @@ describe('PM-RELEASE-20261220-OS2-EMP-CARDS-A1 · 方案 A「动态工位条」�
     expect(standbySection.querySelector('[data-testid="v2-emp-card-paper-writer"]')).toBeTruthy();
     expect(standbySection.querySelector('[data-testid="v2-emp-card-fresh-emp"]')).toBeTruthy();
 
-    // 3. 动态工位条：大助理 3 条在办最多显 2 条 +「+1 项」收口；微标均为纯普通人语言
+    // 3. 动态工位条：大助理 3 条在办最多显 2 条 +「+1 项」收口；默认基线「你安排的」静默去噪，非默认来源清晰可见
     expect(screen.getByTestId('v2-emp-task-sid-pi-main').textContent).toContain('来自 大助理');
-    expect(screen.getByTestId('v2-emp-task-sid-pi-main').textContent).toContain('+2 协同中');
+    expect(screen.getByTestId('v2-emp-task-sid-pi-main').textContent).toContain('+2 协同');
     expect(screen.getByTestId('v2-emp-task-sid-pi-sched').textContent).toContain('定时巡检');
     expect(screen.getByTestId('v2-emp-task-sid-pa-1').textContent).toContain('飞书群');
-    expect(screen.getByTestId('v2-emp-task-sid-pa-2').textContent).toContain('你安排的');
-    expect(screen.getByTestId('v2-emp-task-sid-pa-2').textContent).toContain('+1 后台在跑');
+    expect(screen.getByTestId('v2-emp-task-sid-pa-2').textContent).not.toContain('你安排的');
+    expect(screen.getByTestId('v2-emp-task-sid-pa-2').textContent).toContain('+1 后台');
     expect(screen.queryByTestId('v2-emp-task-sid-pa-3')).toBeNull();
     expect(screen.getByTestId('v2-emp-task-more-personal-assistant').textContent).toContain('+1 项');
     expect(activeSection.textContent).not.toMatch(/origin=worker|local_ops/i);
@@ -1296,14 +1324,14 @@ describe('PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1 · 待拍板真源统一与
     expect(screen.getByTestId('v2-l1-count-decision').textContent).toBe('0');
     expect(screen.getByTestId('v2-emp-card-frago-pm').getAttribute('data-bucket')).toBe('running');
 
-    // 进入 L2 看板：单列展开为 running（is-running），待拍板列已收敛为空列灰标
+    // 进入新版主从 L2 看板：乐观运转态归入左主舞台「运转中」区，待拍板区彻底隐藏（零 Running 0 / Needs Decision 0 灰标）
     fireEvent.click(screen.getByTestId('v2-emp-card-frago-pm'));
-    expect(screen.getByTestId('v2-l2-grid-expanded')).toBeTruthy();
-    expect(screen.getByTestId('v2-l2-empty-chip-decision')).toBeTruthy();
-    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).toContain('is-running');
-    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).not.toContain('is-decision');
+    expect(screen.getByTestId('v2-l2-master-detail')).toBeTruthy();
+    expect(screen.queryByTestId('v2-l2-decision-section')).toBeNull();
+    expect(screen.getByTestId('v2-l2-running-section')).toBeTruthy();
+    expect(screen.getByTestId('v2-l2-task-sid-pm-card')).toBeTruthy();
 
-    // 3. 后端新快照到达（last_active_at >= submitTs，本轮已完成且无未答卡）-> 乐观态无条件撤回，L2 收敛为 completed
+    // 3. 后端新快照到达（last_active_at >= submitTs，本轮已完成且无未答卡）-> 乐观态无条件撤回，L2 归入「今日已交付」纸片
     const freshTs = submitTs + 1_000;
     mockWorkbenchSessionsState.sessions = [
       {
@@ -1317,13 +1345,12 @@ describe('PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1 · 待拍板真源统一与
       },
     ];
     rerender(<OsV2Shell />);
-    expect(screen.getByTestId('v2-l2-grid-expanded')).toBeTruthy();
-    expect(screen.getByTestId('v2-l2-empty-chip-decision')).toBeTruthy();
-    expect(screen.getByTestId('v2-l2-empty-chip-running')).toBeTruthy();
-    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).not.toContain('is-running');
-    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).not.toContain('is-decision');
+    expect(screen.queryByTestId('v2-l2-decision-section')).toBeNull();
+    expect(screen.queryByTestId('v2-l2-running-section')).toBeNull();
+    expect(screen.getByTestId('v2-l2-today-section')).toBeTruthy();
+    expect(screen.getByTestId('v2-l2-today-task-sid-pm-card')).toBeTruthy();
 
-    // 4. 提交失败场景：无条件撤回，恢复为待拍板真源
+    // 4. 提交失败场景：无条件撤回，恢复为左主舞台就地展开的待拍板真源
     useSessionLedgerStore.setState({ sessionsById: {} });
     mockWorkbenchSessionsState.sessions = [pmSession];
     rerender(<OsV2Shell />);
@@ -1339,7 +1366,8 @@ describe('PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1 · 待拍板真源统一与
         updatedAt: failSubmitTs,
       });
     });
-    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).toContain('is-running');
+    expect(screen.getByTestId('v2-l2-running-section')).toBeTruthy();
+    expect(screen.queryByTestId('v2-l2-decision-section')).toBeNull();
     act(() => {
       useSessionLedgerStore
         .getState()
@@ -1348,7 +1376,8 @@ describe('PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1 · 待拍板真源统一与
           nowMs: failSubmitTs + 100,
         });
     });
-    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).toContain('is-decision');
+    expect(screen.getByTestId('v2-l2-decision-section')).toBeTruthy();
+    expect(screen.getByTestId('v2-l2-decision-card-sid-pm-card')).toBeTruthy();
   });
 
   it('P1：交互大浮窗裁决回调（onDecided）同步触发 reloadEmployees() 与 workbenchState.reload()', () => {

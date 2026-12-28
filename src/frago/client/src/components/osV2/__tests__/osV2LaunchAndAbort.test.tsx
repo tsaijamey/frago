@@ -443,10 +443,13 @@ describe('PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1 · 核心交付验证', 
     );
     expect(screen.getByTestId('v2-l2-abnormal-toggle').textContent).toContain('2');
 
-    // 右侧「已完成」仅含真正完成的任务，零混入异常
-    const completedCol = screen.getByTestId('v2-l2-col-completed');
-    expect(within(completedCol).queryByText(/官网配方核查/)).toBeNull();
-    expect(within(completedCol).getByText('真正已完成的任务')).toBeTruthy();
+    // 今日已交付与右历史清单仅含真正完成的任务，零混入异常
+    const todaySection = screen.getByTestId('v2-l2-today-section');
+    expect(within(todaySection).queryByText(/官网配方核查/)).toBeNull();
+    expect(within(todaySection).getByText('真正已完成的任务')).toBeTruthy();
+    const historyRail = screen.getByTestId('v2-l2-history-rail');
+    expect(within(historyRail).queryByText(/官网配方核查/)).toBeNull();
+    expect(within(historyRail).queryByText(/48h 前历史失败任务/)).toBeNull();
 
     // 点击展开其余异常
     fireEvent.click(screen.getByTestId('v2-l2-abnormal-toggle'));

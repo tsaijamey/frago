@@ -1,19 +1,22 @@
 /**
- * OsV2TopBar — Frago OS 2.0 顶部悬浮胶囊栏。
+ * OsV2TopBar — Frago OS 2.0 顶部悬浮胶囊栏（PM-RELEASE-20261228-OS2-MENU-CREW-L2-1）。
  *
- * 严格落实蓝队 #2 条件：
- * - C-1: 顶栏脉搏明确标注任务粒度（N 任务运转中 · M 项待拍板）；
- * - C-4: L2 员工快切条限制单项 max-width: 132px + title；视口 <=1360px 收敛为 3 位 + `全部 (N) ▾` 可搜索下拉；
- * - P1-6 & P1-8: 全 L1/L2/L3 与全部空间右上角严格统一 `[更多工具]` `[切换 1.0]` `[深浅主题]` `[设置]`。
+ * 严格落实「三档图标认知标尺」与跨员工操作视野规范：
+ * - 第一档全球通识纯图标强制去字（配语义 title + aria-label）：`···`（含橙告警点）、`☀/☾`、`⚙`、L2/L3 左上 `←`；
+ * - 第二档图标 + 极短锚词：`◫ 1.0`、全局搜索 `搜索… ⌘K`；
+ * - L2/L3 顶栏左统一为 `←` + `[头像 · 当前员工名 · 状态/看板]`，彻底删除 L2 旧截断快切胶囊与 `All (N) ▾`，
+ *   彻底删除 L3 面包屑末段与主卡抬头重复的会话标题；
+ * - 当左班底视野轨处于 64px 头像微轨态且存在上一位看过员工时，顶栏左自动补显 `↩ 返回 <上一员工>` 胶囊；
+ *   宽屏 228px 全展轨态下自动隐藏该胶囊，避免与轨顶回程锚重复。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
-  ChevronDown,
+  CornerUpLeft,
   LayoutPanelLeft,
+  MessageSquare,
   Moon,
   MoreHorizontal,
   Search,
@@ -23,13 +26,16 @@ import {
 import type { EmployeePost } from '@/hooks/useEmployees';
 import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import type { OsV2NavigationState } from './OsV2SwitchMap';
-import { computeQuickSwitcherEmployees } from './osV2Logic';
 
 export interface OsV2TopBarProps {
   nav: OsV2NavigationState;
-  sortedEmployees: EmployeePost[];
   activeEmployee: EmployeePost | null;
-  activeSessionTitle: string | null;
+  /** 当前员工在顶栏左徽标里的实时状态点色（amber / green / receipt / null）。 */
+  activeEmployeeDot?: 'amber' | 'green' | 'receipt' | null;
+  /** 最近看过、可一键无损回切的上一位员工（不含当前正在看的员工）。 */
+  previousEmployee?: EmployeePost | null;
+  /** 左侧班底视野轨当前是否为紧凑微轨态（true 时顶栏自动补显 `↩ 返回 <上一员工>`）。 */
+  showTopReturnChip?: boolean;
   activeEmployeeCount?: number;
   runningTaskCount: number;
   pendingDecisionCount: number;
@@ -42,29 +48,17 @@ export interface OsV2TopBarProps {
   onOpenDecisionQueue: () => void;
   onBackToL1: () => void;
   onBackToL2: () => void;
-  onSelectEmployeeL2: (employeeId: string) => void;
+  onReturnToPreviousEmployee?: () => void;
   moreToolsOpen: boolean;
   onToggleMoreTools: (rect: DOMRect) => void;
 }
 
-function useNarrowViewport(breakpoint = 1360): boolean {
-  const [narrow, setNarrow] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= breakpoint : false
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onResize = () => setNarrow(window.innerWidth <= breakpoint);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [breakpoint]);
-  return narrow;
-}
-
 export default function OsV2TopBar({
   nav,
-  sortedEmployees,
   activeEmployee,
-  activeSessionTitle,
+  activeEmployeeDot = null,
+  previousEmployee = null,
+  showTopReturnChip = false,
   activeEmployeeCount,
   runningTaskCount,
   pendingDecisionCount,
@@ -77,58 +71,12 @@ export default function OsV2TopBar({
   onOpenDecisionQueue,
   onBackToL1,
   onBackToL2,
-  onSelectEmployeeL2,
+  onReturnToPreviousEmployee,
   moreToolsOpen,
   onToggleMoreTools,
 }: OsV2TopBarProps) {
   const { t } = useTranslation();
-  const isNarrow = useNarrowViewport(1360);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
-  const allPickerBtnRef = useRef<HTMLButtonElement | null>(null);
-  const allPickerPopRef = useRef<HTMLDivElement | null>(null);
-
-  const [allPickerOpen, setAllPickerOpen] = useState(false);
-  const [pickerQuery, setPickerQuery] = useState('');
-
-  useEffect(() => {
-    if (!allPickerOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (
-        allPickerPopRef.current &&
-        !allPickerPopRef.current.contains(e.target as Node) &&
-        allPickerBtnRef.current &&
-        !allPickerBtnRef.current.contains(e.target as Node)
-      ) {
-        setAllPickerOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAllPickerOpen(false);
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [allPickerOpen]);
-
-  // C-4: <= 1360px 时直显快切收敛至 3 位，其余全部在「全部 (N) ▾」可搜索下拉
-  const quickEmployees = useMemo(
-    () => computeQuickSwitcherEmployees(sortedEmployees, nav.employeeId, isNarrow ? 3 : 4),
-    [sortedEmployees, nav.employeeId, isNarrow]
-  );
-
-  const filteredPickerEmployees = useMemo(() => {
-    const q = pickerQuery.trim().toLowerCase();
-    if (!q) return sortedEmployees;
-    return sortedEmployees.filter(
-      (e) =>
-        e.title.toLowerCase().includes(q) ||
-        e.member_post_id.toLowerCase().includes(q) ||
-        (e.description || '').toLowerCase().includes(q)
-    );
-  }, [sortedEmployees, pickerQuery]);
 
   const spaceLabel = useMemo(() => {
     switch (nav.space) {
@@ -147,9 +95,37 @@ export default function OsV2TopBar({
       case 'whisper':
         return t('osV2.more.whisper');
       default:
-        return 'Frago OS 2.0';
+        return t('osV2.brandShort');
     }
   }, [nav.space, t]);
+
+  const renderTopReturnChip = () => {
+    if (!showTopReturnChip || !previousEmployee || !onReturnToPreviousEmployee) {
+      return null;
+    }
+    return (
+      <button
+        type="button"
+        className="v2-top-return-chip"
+        data-testid="v2-top-return-btn"
+        title={t('osV2.topReturnTooltip', { name: previousEmployee.title })}
+        onClick={onReturnToPreviousEmployee}
+      >
+        <CornerUpLeft size={12.5} strokeWidth={1.8} aria-hidden="true" />
+        <span className="v2-top-return-av">
+          <EmployeeAvatar
+            employeeId={previousEmployee.member_post_id}
+            avatar={previousEmployee.avatar_resolved}
+            size={18}
+            ariaLabel={previousEmployee.title}
+          />
+        </span>
+        <span className="v2-top-return-label">
+          {t('osV2.topReturnTo', { name: previousEmployee.title })}
+        </span>
+      </button>
+    );
+  };
 
   const renderLeftContext = () => {
     if (nav.space === 'employee' && nav.employeeLevel === 'l2') {
@@ -157,95 +133,117 @@ export default function OsV2TopBar({
         <>
           <button
             type="button"
-            className="v2-pill"
+            className="v2-pill v2-pill-icon"
             data-testid="v2-l2-back-btn"
+            title={t('osV2.backToHall')}
+            aria-label={t('osV2.backToHall')}
             onClick={onBackToL1}
           >
-            <ArrowLeft size={14} strokeWidth={1.7} />
-            <span>{t('osV2.l2.allEmployees')}</span>
+            <ArrowLeft size={15} strokeWidth={1.8} />
           </button>
 
-          <div className="v2-quick-switcher" data-testid="v2-l2-quick-switcher">
-            {quickEmployees.map((emp) => {
-              const isCurrent = emp.member_post_id === nav.employeeId;
-              return (
-                <button
-                  key={emp.member_post_id}
-                  type="button"
-                  className={`v2-qs-item ${isCurrent ? 'active' : ''}`}
-                  data-testid={`v2-qs-item-${emp.member_post_id}`}
-                  title={emp.title}
-                  onClick={() => onSelectEmployeeL2(emp.member_post_id)}
-                >
-                  <span className="v2-qs-item-label">{emp.title}</span>
-                </button>
-              );
-            })}
-
-            <button
-              ref={allPickerBtnRef}
-              type="button"
-              className="v2-qs-item v2-qs-all"
-              data-testid="v2-qs-all-btn"
-              onClick={() => {
-                setPickerQuery('');
-                setAllPickerOpen((v) => !v);
-              }}
+          {activeEmployee ? (
+            <div
+              className="v2-emp-crumb is-static"
+              data-testid="v2-l2-employee-crumb"
+              title={activeEmployee.title}
             >
-              <span>{t('osV2.l2.allPicker', { n: sortedEmployees.length })}</span>
-              <ChevronDown size={13} strokeWidth={1.7} />
-            </button>
-          </div>
+              <span className="v2-emp-crumb-av">
+                <EmployeeAvatar
+                  employeeId={activeEmployee.member_post_id}
+                  avatar={activeEmployee.avatar_resolved}
+                  size={22}
+                  ariaLabel={activeEmployee.title}
+                />
+              </span>
+              <span className="v2-emp-crumb-name">{activeEmployee.title}</span>
+              {activeEmployeeDot ? (
+                <span className={`v2-dot ${activeEmployeeDot}`} aria-hidden="true" />
+              ) : null}
+            </div>
+          ) : null}
+
+          {renderTopReturnChip()}
         </>
       );
     }
 
     if (nav.space === 'employee' && nav.employeeLevel === 'l2_independent') {
       return (
-        <div className="v2-crumb-bar" data-testid="v2-indep-crumb">
-          <button type="button" className="v2-crumb-btn" onClick={onBackToL1}>
-            <ArrowLeft size={13} strokeWidth={1.7} />
-            <span>{t('osV2.l2.allEmployees')}</span>
+        <>
+          <button
+            type="button"
+            className="v2-pill v2-pill-icon"
+            data-testid="v2-l2-back-btn"
+            title={t('osV2.backToHall')}
+            aria-label={t('osV2.backToHall')}
+            onClick={onBackToL1}
+          >
+            <ArrowLeft size={15} strokeWidth={1.8} />
           </button>
-          <span className="v2-crumb-sep">/</span>
-          <span className="v2-crumb-current">{t('osV2.l2.independentTitle')}</span>
-        </div>
+          <div className="v2-emp-crumb is-static" data-testid="v2-indep-crumb">
+            <MessageSquare size={14} strokeWidth={1.7} />
+            <span className="v2-emp-crumb-name">{t('osV2.l2.independentTitle')}</span>
+          </div>
+          {renderTopReturnChip()}
+        </>
       );
     }
 
     if (nav.space === 'employee' && nav.employeeLevel === 'l3') {
-      const parentLabel = activeEmployee
-        ? activeEmployee.title
-        : t('osV2.l3.independentCrumb');
       return (
-        <div className="v2-crumb-bar" data-testid="v2-l3-breadcrumb">
+        <>
           <button
             type="button"
-            className="v2-crumb-btn"
+            className="v2-pill v2-pill-icon"
             data-testid="v2-l3-crumb-l1"
+            title={t('osV2.backToHall')}
+            aria-label={t('osV2.backToHall')}
             onClick={onBackToL1}
           >
-            <ArrowLeft size={13} strokeWidth={1.7} />
-            <span>{t('osV2.l2.allEmployees')}</span>
+            <ArrowLeft size={15} strokeWidth={1.8} />
           </button>
-          <span className="v2-crumb-sep">/</span>
+
           <button
             type="button"
-            className="v2-crumb-btn"
+            className="v2-emp-crumb"
             data-testid="v2-l3-crumb-l2"
+            title={
+              activeEmployee
+                ? `${activeEmployee.title} · ${t('osV2.backToBoard')}`
+                : t('osV2.l3.independentCrumb')
+            }
             onClick={onBackToL2}
           >
-            <span>{parentLabel}</span>
+            {activeEmployee ? (
+              <span className="v2-emp-crumb-av">
+                <EmployeeAvatar
+                  employeeId={activeEmployee.member_post_id}
+                  avatar={activeEmployee.avatar_resolved}
+                  size={22}
+                  ariaLabel={activeEmployee.title}
+                />
+              </span>
+            ) : (
+              <MessageSquare size={14} strokeWidth={1.7} />
+            )}
+            <span className="v2-emp-crumb-name">
+              {activeEmployee ? activeEmployee.title : t('osV2.l3.independentCrumb')}
+            </span>
+            {activeEmployee ? (
+              <>
+                <span className="v2-dot muted" style={{ width: 3.5, height: 3.5 }} aria-hidden="true" />
+                <span className="v2-emp-crumb-meta">{t('osV2.backToBoard')}</span>
+              </>
+            ) : null}
           </button>
-          <span className="v2-crumb-sep">/</span>
-          <span className="v2-crumb-current" title={activeSessionTitle ?? ''}>
-            {activeSessionTitle || nav.sessionId}
-          </span>
-        </div>
+
+          {renderTopReturnChip()}
+        </>
       );
     }
 
-    // L1 或其他空间：品牌脉搏胶囊
+    // L1 或其他一级空间：轻品牌脉搏胶囊
     const hasPulseActivity =
       (activeEmployeeCount ?? 0) > 0 || runningTaskCount > 0 || pendingDecisionCount > 0;
     return (
@@ -268,10 +266,7 @@ export default function OsV2TopBar({
                       </span>
                     </span>
                     <span className="v2-pulse-sep">·</span>
-                    <span
-                      className="v2-pulse-sub"
-                      data-testid="v2-pulse-running"
-                    >
+                    <span className="v2-pulse-sub" data-testid="v2-pulse-running">
                       {t('osV2.pulse.activeTasks', { n: runningTaskCount })}
                     </span>
                   </>
@@ -307,17 +302,17 @@ export default function OsV2TopBar({
     );
   };
 
-  const pickerAnchorRect = allPickerBtnRef.current?.getBoundingClientRect() ?? null;
-
   return (
     <header className="v2-topbar" data-testid="v2-topbar">
       <div className="v2-top-left">{renderLeftContext()}</div>
 
-      <div className="v2-top-center">
+      <div className="v2-top-right">
         <button
           type="button"
           className="v2-pill v2-search-trigger"
           data-testid="v2-search-trigger"
+          title={`${t('osV2.searchPlaceholder')} (⌘K)`}
+          aria-label={t('osV2.searchPlaceholder')}
           onClick={onOpenSearch}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -326,38 +321,39 @@ export default function OsV2TopBar({
           </span>
           <span className="v2-kbd">⌘K</span>
         </button>
-      </div>
 
-      {/* P1-6 & P1-8: 全层级严格统一的右上角工具簇 */}
-      <div className="v2-top-right">
+        {/* 三档标尺：··· 纯图标 + 橙告警点 */}
         <button
           ref={moreBtnRef}
           type="button"
-          className={`v2-pill ${moreToolsOpen ? 'is-active' : ''}`}
-          style={{ position: 'relative' }}
+          className={`v2-pill v2-pill-icon ${moreToolsOpen ? 'is-active' : ''}`}
           data-testid="v2-more-tools-btn"
+          title={t('osV2.moreTools')}
+          aria-label={t('osV2.moreTools')}
           aria-expanded={moreToolsOpen}
           onClick={() => {
             const rect = moreBtnRef.current?.getBoundingClientRect();
             if (rect) onToggleMoreTools(rect);
           }}
         >
-          <MoreHorizontal size={15} strokeWidth={1.7} />
-          <span>{t('osV2.moreTools')}</span>
+          <MoreHorizontal size={16} strokeWidth={1.8} />
           {hasMoreToolsAlert ? <span className="v2-alert-dot" data-testid="v2-more-alert-dot" /> : null}
         </button>
 
+        {/* 第二档专有短锚词：◫ 1.0 */}
         <button
           type="button"
-          className="v2-pill"
+          className="v2-pill v2-switch-v1-btn"
           data-testid="switch-to-v1-btn"
           title={t('osV2.switchToV1Tooltip')}
+          aria-label={t('osV2.switchToV1Tooltip')}
           onClick={onSwitchToV1}
         >
           <LayoutPanelLeft size={14} strokeWidth={1.6} />
           <span>{t('osV2.switchToV1')}</span>
         </button>
 
+        {/* 第一档纯图标：☀/☾ */}
         <button
           type="button"
           className="v2-pill v2-pill-icon"
@@ -373,88 +369,18 @@ export default function OsV2TopBar({
           )}
         </button>
 
+        {/* 第一档纯图标：⚙ */}
         <button
           type="button"
-          className={`v2-pill ${nav.space === 'settings' ? 'is-active' : ''}`}
+          className={`v2-pill v2-pill-icon ${nav.space === 'settings' ? 'is-active' : ''}`}
           data-testid="v2-settings-btn"
+          title={t('osV2.settings')}
+          aria-label={t('osV2.settings')}
           onClick={onOpenSettings}
         >
           <Settings size={15} strokeWidth={1.6} />
-          <span>{t('osV2.settings')}</span>
         </button>
       </div>
-
-      {/* L2 全部员工可搜索下拉 */}
-      {allPickerOpen && pickerAnchorRect
-        ? createPortal(
-            <div
-              ref={allPickerPopRef}
-              className="v2-popover"
-              style={{
-                top: pickerAnchorRect.bottom + 8,
-                left: Math.max(16, Math.min(pickerAnchorRect.left, window.innerWidth - 320)),
-              }}
-              data-testid="v2-qs-all-popover"
-            >
-              <div style={{ padding: '2px 4px 8px' }}>
-                <input
-                  type="text"
-                  value={pickerQuery}
-                  onChange={(e) => setPickerQuery(e.target.value)}
-                  placeholder={t('osV2.l2.pickerSearch')}
-                  data-testid="v2-qs-all-search"
-                  autoFocus
-                  style={{
-                    width: '100%',
-                    height: 32,
-                    padding: '0 10px',
-                    borderRadius: 9,
-                    border: '1px solid var(--border-strong)',
-                    background: 'var(--bg-secondary)',
-                    color: 'var(--text-primary)',
-                    fontSize: 12.5,
-                    outline: 'none',
-                  }}
-                />
-              </div>
-              <div style={{ maxHeight: 320, overflowY: 'auto' }}>
-                {filteredPickerEmployees.map((emp) => (
-                  <button
-                    key={emp.member_post_id}
-                    type="button"
-                    className="v2-pop-item"
-                    onClick={() => {
-                      setAllPickerOpen(false);
-                      onSelectEmployeeL2(emp.member_post_id);
-                    }}
-                  >
-                    <span className="v2-pop-item-left">
-                      <EmployeeAvatar
-                        employeeId={emp.member_post_id}
-                        avatar={emp.avatar_resolved}
-                        size={22}
-                        ariaLabel={emp.title}
-                      />
-                      <span
-                        style={{
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {emp.title}
-                      </span>
-                    </span>
-                    {emp.member_post_id === nav.employeeId ? (
-                      <span className="v2-dot green" />
-                    ) : null}
-                  </button>
-                ))}
-              </div>
-            </div>,
-            document.body
-          )
-        : null}
     </header>
   );
 }

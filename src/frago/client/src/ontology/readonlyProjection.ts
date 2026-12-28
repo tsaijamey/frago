@@ -520,6 +520,22 @@ export interface EmployeeActiveTaskProjection {
   last_active_at: number;
 }
 
+export interface EmployeeTodayCompletedTaskProjection {
+  session_id: string;
+  title: string;
+  digest_done?: string | null;
+  summary?: string | null;
+  work_source?: EmployeeWorkSource;
+  work_source_label?: string | null;
+  caller_employee_id?: string | null;
+  caller_employee_title?: string | null;
+  channel_label?: string | null;
+  schedule_name?: string | null;
+  clone_label?: string | null;
+  last_reply_at?: number | null;
+  last_active_at?: number | null;
+}
+
 export interface EmployeeWorkSummaryProjection {
   activity_state: EmployeeActivityState;
   active_task_count: number;
@@ -529,6 +545,10 @@ export interface EmployeeWorkSummaryProjection {
   running_collab_count: number;
   active_source_counts: EmployeeWorkSourceCounts;
   active_tasks: EmployeeActiveTaskProjection[];
+  /** 预留后端自然日权威字段钩子（PM-RELEASE-20261228-OS2-MENU-CREW-L2-1）：后端补齐后前端优先直接只读投影。 */
+  today_date?: string | null;
+  today_delivered_count?: number;
+  today_completed_tasks?: EmployeeTodayCompletedTaskProjection[];
 }
 
 export interface EmployeesGlobalSummaryProjection {
@@ -2444,4 +2464,68 @@ export function projectRemoteAssistBinding(raw: unknown): RemoteAssistBindingPro
       typeof r.push_trouble === 'string' ? sanitizeDiagnosticText(r.push_trouble, 300) : '',
     push_trouble_transient: r.push_trouble_transient === true,
   };
+}
+
+/* ============================================================================
+ * RecipeDetailLoadErrorClassification (PM-RELEASE-20261228-RECIPE-INTRO-FIX-FE)
+ *
+ * 配方详情加载失败纯函数归类器：
+ * - 不扩张 +R 刚性实体（Recipe 唯一权威真源仍在后端）；
+ * - 严禁硬编码任何面向用户的中文/英文文案，只输出结构化受控枚举，
+ *   全部展示文案统一在展示边界通过双语词表映射。
+ * ============================================================================ */
+
+export const RECIPE_DETAIL_LOAD_ERROR_KINDS = [
+  'not_found',
+  'timeout',
+  'server_unreachable',
+  'load_failed',
+] as const;
+export type RecipeDetailLoadErrorKind = (typeof RECIPE_DETAIL_LOAD_ERROR_KINDS)[number];
+
+export interface RecipeDetailLoadErrorInput {
+  status?: number | null;
+  isTimeout?: boolean;
+  isNetworkError?: boolean;
+}
+
+const RECIPE_SERVER_UNREACHABLE_STATUSES = new Set([502, 503, 504]);
+
+/**
+ * 将结构化 HTTP 状态码、超时标记与网络不可达标记归类为受控错误枚举：
+ * - 显式超时或 HTTP 408 -> 'timeout'
+ * - HTTP 404 -> 'not_found'
+ * - HTTP 502 / 503 / 504 或网络不可达 -> 'server_unreachable'
+ * - 其余服务端/解析失败（如 HTTP 500）-> 'load_failed'
+ */
+export function classifyRecipeDetailLoadError(
+  input: RecipeDetailLoadErrorInput
+): RecipeDetailLoadErrorKind {
+  if (input.isTimeout === true) {
+    return 'timeout';
+  }
+  const status =
+    typeof input.status === 'number' && Number.isInteger(input.status) ? input.status : null;
+  if (status === 404) {
+    return 'not_found';
+  }
+  if (status === 408) {
+    return 'timeout';
+  }
+  if (status !== null && RECIPE_SERVER_UNREACHABLE_STATUSES.has(status)) {
+    return 'server_unreachable';
+  }
+  if (input.isNetworkError === true) {
+    return 'server_unreachable';
+  }
+  return 'load_failed';
+}
+
+/**
+ * 判断该加载失败态在后端重连后是否应自动发起重试（配方不存在无需随重连盲试）。
+ */
+export function isRecoverableRecipeDetailLoadError(
+  kind: RecipeDetailLoadErrorKind | null
+): boolean {
+  return kind === 'timeout' || kind === 'server_unreachable' || kind === 'load_failed';
 }

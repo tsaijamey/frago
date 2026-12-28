@@ -16,7 +16,7 @@ export default function OsV2SettingsSpace({ onOpenInitWizard }: OsV2SettingsSpac
   return (
     <div className="v2-container--full" data-testid="v2-settings-space">
       <div className="v2-space-host">
-        <SettingsPage onOpenInitWizard={onOpenInitWizard} />
+        <SettingsPage onOpenInitWizard={onOpenInitWizard} compactInV2 />
       </div>
     </div>
   );

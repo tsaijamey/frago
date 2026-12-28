@@ -27,6 +27,7 @@ import {
   matchesEmployeeSourceCountsFilter,
   matchesTaskSourceFilter,
   type EmployeeSourceFilterBucket,
+  type EmployeeTodayCompletedTaskProjection,
 } from '@/ontology/runtime';
 import {
   isSessionWaitingDecision,
@@ -36,7 +37,11 @@ import { sessionLifecycleOf } from '@/components/sessionWorkbench/SessionItem';
 import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
 
-export type L1EmployeeBucket = 'decision' | 'running' | 'recent' | 'zero';
+/**
+ * L1 五档严格互斥主桶（配合 `all` 构成 6 档单行闭环筛选）：
+ * decision > running > today（今日已交付） > earlier（更早待命） > zero（未用）
+ */
+export type L1EmployeeBucket = 'decision' | 'running' | 'today' | 'earlier' | 'zero';
 export type L1EmployeeFilter = 'all' | L1EmployeeBucket;
 export type L1SourceFilter = EmployeeSourceFilterBucket;
 
@@ -44,8 +49,75 @@ export interface L1BucketCounts {
   all: number;
   decision: number;
   running: number;
+  today: number;
+  earlier: number;
+  /** 兼容字段：等于 today + earlier（非运转/非待拍板的历史有会话员工）。 */
   recent: number;
   zero: number;
+}
+
+export interface TodayDeliveredItem {
+  session_id: string;
+  title: string;
+  summary: string;
+  deliveryTs: number;
+  unread: boolean;
+  work_source: EmployeeWorkSource;
+  work_source_label: string;
+  caller_employee_title?: string | null;
+  channel_label?: string | null;
+  schedule_name?: string | null;
+  clone_label?: string | null;
+  session?: WorkbenchSession | null;
+}
+
+export interface CrewSightlineEntry {
+  employee: EmployeePost;
+  group: 'decision' | 'running' | 'today';
+  pendingDecisionCount: number;
+  activeTaskCount: number;
+  todayDeliveredCount: number;
+  unreadTodayCount: number;
+  totalSessions: number;
+  /** 轨内副标题单行预览（当前最优先任务标题或今日最新交付标题）。 */
+  subtitle: string;
+  /** 最新活跃或交付时间戳（毫秒）。 */
+  latestTs: number;
+  /** 1 步直达的优先任务会话 ID（若有）。 */
+  primarySessionId: string | null;
+  primarySession?: WorkbenchSession | null;
+  activeTasks: EmployeeActiveTask[];
+  todayDelivered: TodayDeliveredItem[];
+}
+
+export interface CrewSightlineProjection {
+  awaiting: CrewSightlineEntry[];
+  running: CrewSightlineEntry[];
+  todayDelivered: CrewSightlineEntry[];
+  /** 口径严格一致：恒等于 awaiting.length + running.length + todayDelivered.length。 */
+  totalSignalCount: number;
+}
+
+export interface L2HistoryGroup {
+  key: string;
+  kind: 'yesterday' | 'date' | 'earlier';
+  /** 如 `12-27`、`12-26`，`earlier` 时为空字符串。 */
+  dateLabel: string;
+  sessions: WorkbenchSession[];
+}
+
+export interface L2MasterDetailPartition {
+  decision: WorkbenchSession[];
+  running: WorkbenchSession[];
+  /** 异常与中断会话（tool_aborted / error，独立保留，绝不混入今日交付或历史）。 */
+  abnormal: WorkbenchSession[];
+  /** 今日 00:00 后已完成的交付（按未读青点优先 + 当天钟点倒序）。 */
+  todayDelivered: TodayDeliveredItem[];
+  /** 昨天与更早的历史清单（按时间倒序）。 */
+  history: WorkbenchSession[];
+  /** 历史清单按日期轻分组（昨天 / 近 3 天具体日期 / 更早）。 */
+  historyGroups: L2HistoryGroup[];
+  hasAnyVisible: boolean;
 }
 
 export interface OsV2PulseSummary {
@@ -104,6 +176,166 @@ export function cleanV2TextTitle(rawTitle: string | null | undefined, fallback: 
 
 export function cleanV2SessionTitle(s: WorkbenchSession): string {
   return cleanV2TextTitle(s.title, s.session_id);
+}
+
+/** 浏览器本地自然日 00:00:00.000 时间戳（毫秒）。 */
+export function localStartOfDayMs(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** 将时间戳格式化为 `HH:mm`（当天钟点）。 */
+export function formatClockHm(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+/** 将时间戳格式化为 `MM-DD`。 */
+export function formatMonthDay(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const d = new Date(ts);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}-${dd}`;
+}
+
+/** 单场会话交付时间戳：优先使用最新回复时间，再回落活跃与创建时间。 */
+export function getSessionDeliveryTs(s: WorkbenchSession): number {
+  const raw = s.last_reply_at ?? s.last_active_at ?? s.created_at ?? 0;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
+}
+
+/** 判断某场会话是否为「今日已完成交付」（排除运行中、待拍板与异常中断）。 */
+export function isSessionDeliveredToday(
+  s: WorkbenchSession,
+  nowMs = Date.now()
+): boolean {
+  const life = sessionLifecycleOf(s);
+  if (life.key === 'running' || life.key === 'error' || life.key === 'waiting') {
+    return false;
+  }
+  if (isSessionWaitingDecision(s)) return false;
+  const ts = getSessionDeliveryTs(s);
+  return ts >= localStartOfDayMs(nowMs);
+}
+
+/**
+ * 派单/交付未读青点纯函数判定：
+ * 仅消费浏览器端本地 `viewedAtBySessionId`（BrowserLedgerStore 作用域），绝不污染服务端业务真源。
+ */
+export function isTodayDeliveryUnread(
+  sessionId: string,
+  deliveryTs: number,
+  viewedAtBySessionId?: Readonly<Record<string, number>>
+): boolean {
+  if (!sessionId || !Number.isFinite(deliveryTs) || deliveryTs <= 0) return false;
+  const viewed = viewedAtBySessionId?.[sessionId] ?? 0;
+  return viewed < deliveryTs;
+}
+
+/**
+ * 零第二真源「今日已交付」只读投影：
+ * - 若后端未来下发权威 `work_summary.today_completed_tasks`，优先直接投影消费；
+ * - 现行后端尚未下发时，基于近 24h `sessionsByEmployee` 按本机自然日 00:00 做只读轻投影；
+ * - 严格按「未读青点优先 + 当天钟点倒序」排序。
+ */
+export function getEmployeeTodayDeliveredTasks(
+  emp: EmployeePost | null,
+  sessions: readonly WorkbenchSession[],
+  viewedAtBySessionId?: Readonly<Record<string, number>>,
+  nowMs = Date.now()
+): TodayDeliveredItem[] {
+  const sessionById = new Map<string, WorkbenchSession>();
+  for (const s of sessions) {
+    sessionById.set(s.session_id, s);
+  }
+
+  const authoritativeTasks: EmployeeTodayCompletedTaskProjection[] | undefined =
+    emp?.work_summary?.today_completed_tasks;
+
+  const items: TodayDeliveredItem[] = [];
+
+  if (Array.isArray(authoritativeTasks)) {
+    for (const task of authoritativeTasks) {
+      const matched = sessionById.get(task.session_id) ?? null;
+      const deliveryTs =
+        (typeof task.last_reply_at === 'number' && task.last_reply_at > 0
+          ? task.last_reply_at
+          : typeof task.last_active_at === 'number' && task.last_active_at > 0
+            ? task.last_active_at
+            : matched
+              ? getSessionDeliveryTs(matched)
+              : 0) || 0;
+      const workSource: EmployeeWorkSource = isEmployeeWorkSource(task.work_source)
+        ? task.work_source
+        : matched
+          ? inferFallbackWorkSource(matched)
+          : 'human';
+      const summary = (
+        task.digest_done ||
+        task.summary ||
+        matched?.digest_done ||
+        ''
+      ).trim();
+      items.push({
+        session_id: task.session_id,
+        title: cleanV2TextTitle(task.title, task.session_id),
+        summary,
+        deliveryTs,
+        unread: isTodayDeliveryUnread(task.session_id, deliveryTs, viewedAtBySessionId),
+        work_source: workSource,
+        work_source_label: (task.work_source_label || matched?.work_source_label || '').trim(),
+        caller_employee_title:
+          task.caller_employee_title ?? matched?.caller_employee_title ?? null,
+        channel_label: task.channel_label ?? matched?.channel_label ?? null,
+        schedule_name: task.schedule_name ?? matched?.schedule_name ?? null,
+        clone_label: task.clone_label ?? matched?.clone_label ?? null,
+        session: matched,
+      });
+    }
+  } else {
+    for (const s of sessions) {
+      if (!isSessionDeliveredToday(s, nowMs)) continue;
+      const deliveryTs = getSessionDeliveryTs(s);
+      const workSource = inferFallbackWorkSource(s);
+      items.push({
+        session_id: s.session_id,
+        title: cleanV2SessionTitle(s),
+        summary: (s.digest_done || '').trim(),
+        deliveryTs,
+        unread: isTodayDeliveryUnread(s.session_id, deliveryTs, viewedAtBySessionId),
+        work_source: workSource,
+        work_source_label: (s.work_source_label || '').trim(),
+        caller_employee_title: s.caller_employee_title ?? null,
+        channel_label: s.channel_label ?? null,
+        schedule_name: s.schedule_name ?? null,
+        clone_label: s.clone_label ?? null,
+        session: s,
+      });
+    }
+  }
+
+  items.sort((a, b) => {
+    if (a.unread !== b.unread) return a.unread ? -1 : 1;
+    return b.deliveryTs - a.deliveryTs;
+  });
+
+  return items;
+}
+
+export function getEmployeeTodayDeliveredCount(
+  emp: EmployeePost | null,
+  sessions: readonly WorkbenchSession[],
+  nowMs = Date.now()
+): number {
+  if (typeof emp?.work_summary?.today_delivered_count === 'number') {
+    return Math.max(0, emp.work_summary.today_delivered_count);
+  }
+  return getEmployeeTodayDeliveredTasks(emp, sessions, undefined, nowMs).length;
 }
 
 function inferFallbackWorkSource(s: WorkbenchSession): EmployeeWorkSource {
@@ -287,44 +519,40 @@ export function getEmployeeActivityState(
   });
 }
 
-function activityStateToL1Bucket(state: EmployeeActivityState): L1EmployeeBucket {
-  switch (state) {
-    case 'awaiting_decision':
-      return 'decision';
-    case 'running':
-      return 'running';
-    case 'recent_active':
-      return 'recent';
-    default:
-      return 'zero';
-  }
-}
-
 /**
- * C-1: 严格互斥归桶。每个员工只属于一个主桶：
- * decision > running > recent > zero
+ * C-1 + PM-RELEASE-20261228-OS2-MENU-CREW-L2-1:
+ * 严格互斥归桶（5 档主桶 + `all` = 6 档闭环，五桶之和恒等于员工总数）：
+ * decision > running > today（今日已交付） > earlier（更早待命） > zero（未用）
  */
 export function classifyEmployeeBucket(
   emp: EmployeePost,
   sessions: WorkbenchSession[],
-  pendingDecisionEmployeeIds: Set<string>
+  pendingDecisionEmployeeIds: Set<string>,
+  nowMs = Date.now()
 ): L1EmployeeBucket {
-  return activityStateToL1Bucket(
-    getEmployeeActivityState(emp, sessions, pendingDecisionEmployeeIds)
-  );
+  const state = getEmployeeActivityState(emp, sessions, pendingDecisionEmployeeIds);
+  if (state === 'awaiting_decision') return 'decision';
+  if (state === 'running') return 'running';
+  if (getEmployeeTodayDeliveredCount(emp, sessions, nowMs) > 0) return 'today';
+  if (state === 'recent_active') return 'earlier';
+  return 'zero';
 }
 
 /**
  * 轻量来源筛选匹配（基于后端本体 `EmployeeWorkSourceState.filter_buckets` 投影）。
+ * 在有今日已交付任务时也纳入来源筛选命中，避免「今日干过活」页切来源为空。
  */
 export function matchesEmployeeSourceFilter(
   emp: EmployeePost,
   sessions: WorkbenchSession[],
-  sourceFilter: L1SourceFilter
+  sourceFilter: L1SourceFilter,
+  nowMs = Date.now()
 ): boolean {
   if (sourceFilter === 'all') return true;
   const counts = getEmployeeActiveSourceCounts(emp, sessions);
-  return matchesEmployeeSourceCountsFilter(counts, sourceFilter);
+  if (matchesEmployeeSourceCountsFilter(counts, sourceFilter)) return true;
+  const todayItems = getEmployeeTodayDeliveredTasks(emp, sessions, undefined, nowMs);
+  return todayItems.some((item) => matchesTaskSourceFilter(item.work_source, sourceFilter));
 }
 
 /**
@@ -350,17 +578,20 @@ export function orderActiveTasksForSourceFilter(
 }
 
 /**
- * C-1: 计算 L1 互斥计数，保证 decision + running + recent + zero === all。
+ * C-1 + 6 档闭环: 计算 L1 互斥计数，严格保证 decision + running + today + earlier + zero === all。
  */
 export function computeL1BucketCounts(
   employees: EmployeePost[],
   sessionsByEmployee: Map<string, WorkbenchSession[]>,
-  pendingDecisionEmployeeIds: Set<string>
+  pendingDecisionEmployeeIds: Set<string>,
+  nowMs = Date.now()
 ): L1BucketCounts {
   const counts: L1BucketCounts = {
     all: employees.length,
     decision: 0,
     running: 0,
+    today: 0,
+    earlier: 0,
     recent: 0,
     zero: 0,
   };
@@ -368,10 +599,12 @@ export function computeL1BucketCounts(
     const bucket = classifyEmployeeBucket(
       emp,
       sessionsByEmployee.get(emp.member_post_id) ?? [],
-      pendingDecisionEmployeeIds
+      pendingDecisionEmployeeIds,
+      nowMs
     );
     counts[bucket] += 1;
   }
+  counts.recent = counts.today + counts.earlier;
   return counts;
 }
 
@@ -429,24 +662,40 @@ export function computeOsV2PulseSummary(
 const BUCKET_RANK: Record<L1EmployeeBucket, number> = {
   decision: 0,
   running: 1,
-  recent: 2,
-  zero: 3,
+  today: 2,
+  earlier: 3,
+  zero: 4,
 };
 
 /**
- * 默认排序：待拍板 → 运转中 → 最近活跃倒序 → 零会话沉底（同桶按最近活跃倒序、标题字母序）。
+ * 默认排序：待拍板 → 运转中 → 今日已交付（未读优先 + 最新交付倒序） → 更早待命倒序 → 未用沉底。
  */
 export function sortEmployeesForL1(
   employees: EmployeePost[],
   sessionsByEmployee: Map<string, WorkbenchSession[]>,
-  pendingDecisionEmployeeIds: Set<string>
+  pendingDecisionEmployeeIds: Set<string>,
+  viewedAtBySessionId?: Readonly<Record<string, number>>,
+  nowMs = Date.now()
 ): EmployeePost[] {
   return [...employees].sort((a, b) => {
     const aSessions = sessionsByEmployee.get(a.member_post_id) ?? [];
     const bSessions = sessionsByEmployee.get(b.member_post_id) ?? [];
-    const aRank = BUCKET_RANK[classifyEmployeeBucket(a, aSessions, pendingDecisionEmployeeIds)];
-    const bRank = BUCKET_RANK[classifyEmployeeBucket(b, bSessions, pendingDecisionEmployeeIds)];
+    const aBucket = classifyEmployeeBucket(a, aSessions, pendingDecisionEmployeeIds, nowMs);
+    const bBucket = classifyEmployeeBucket(b, bSessions, pendingDecisionEmployeeIds, nowMs);
+    const aRank = BUCKET_RANK[aBucket];
+    const bRank = BUCKET_RANK[bBucket];
     if (aRank !== bRank) return aRank - bRank;
+
+    if (aBucket === 'today' && bBucket === 'today') {
+      const aToday = getEmployeeTodayDeliveredTasks(a, aSessions, viewedAtBySessionId, nowMs);
+      const bToday = getEmployeeTodayDeliveredTasks(b, bSessions, viewedAtBySessionId, nowMs);
+      const aUnread = aToday.some((x) => x.unread) ? 1 : 0;
+      const bUnread = bToday.some((x) => x.unread) ? 1 : 0;
+      if (aUnread !== bUnread) return bUnread - aUnread;
+      const aLatestToday = aToday[0]?.deliveryTs ?? 0;
+      const bLatestToday = bToday[0]?.deliveryTs ?? 0;
+      if (aLatestToday !== bLatestToday) return bLatestToday - aLatestToday;
+    }
 
     const aTs = getEmployeeLatestActivityMs(a, aSessions);
     const bTs = getEmployeeLatestActivityMs(b, bSessions);
@@ -454,6 +703,233 @@ export function sortEmployeesForL1(
 
     return a.title.localeCompare(b.title);
   });
+}
+
+/**
+ * 班底视野轨只读信号投影（模块二 · 零第二真源）：
+ * - 按「待拍板 → 运转中 → 今日交付」严格互斥分组；
+ * - 抬头总数 `totalSignalCount` 恒等于三组之和，杜绝口径矛盾。
+ */
+export function buildCrewSightlineProjection(
+  sortedEmployees: readonly EmployeePost[],
+  sessionsByEmployee: Map<string, WorkbenchSession[]>,
+  pendingDecisionEmployeeIds: Set<string>,
+  viewedAtBySessionId?: Readonly<Record<string, number>>,
+  nowMs = Date.now()
+): CrewSightlineProjection {
+  const awaiting: CrewSightlineEntry[] = [];
+  const running: CrewSightlineEntry[] = [];
+  const todayDelivered: CrewSightlineEntry[] = [];
+
+  for (const emp of sortedEmployees) {
+    const empSessions = sessionsByEmployee.get(emp.member_post_id) ?? [];
+    const bucket = classifyEmployeeBucket(emp, empSessions, pendingDecisionEmployeeIds, nowMs);
+    if (bucket !== 'decision' && bucket !== 'running' && bucket !== 'today') {
+      continue;
+    }
+
+    const activeTasks = getEmployeeActiveTasks(emp, empSessions);
+    const todayTasks = getEmployeeTodayDeliveredTasks(
+      emp,
+      empSessions,
+      viewedAtBySessionId,
+      nowMs
+    );
+    const pendingDecisionCount = getEmployeePendingDecisionCount(
+      emp,
+      empSessions,
+      pendingDecisionEmployeeIds
+    );
+    const activeTaskCount = getEmployeeActiveSessions(emp, empSessions);
+    const totalSessions = getEmployeeTotalSessions(emp, empSessions);
+    const unreadTodayCount = todayTasks.filter((t) => t.unread).length;
+
+    const sessionById = new Map<string, WorkbenchSession>();
+    for (const s of empSessions) sessionById.set(s.session_id, s);
+
+    const primaryTask =
+      bucket === 'decision'
+        ? activeTasks.find((t) => t.need_decision) ?? activeTasks[0] ?? null
+        : bucket === 'running'
+          ? activeTasks[0] ?? null
+          : null;
+
+    const primaryToday = todayTasks[0] ?? null;
+    const primarySessionId = primaryTask?.session_id ?? primaryToday?.session_id ?? null;
+    const primarySession = primarySessionId
+      ? sessionById.get(primarySessionId) ?? primaryToday?.session ?? null
+      : null;
+
+    const subtitle = primaryTask
+      ? cleanV2TextTitle(primaryTask.title, primaryTask.session_id)
+      : primaryToday
+        ? primaryToday.title
+        : (emp.description || emp.work_scope || '').trim();
+
+    const latestTs =
+      bucket === 'today'
+        ? primaryToday?.deliveryTs ?? getEmployeeLatestActivityMs(emp, empSessions)
+        : Math.max(
+            primaryTask?.last_active_at ?? 0,
+            getEmployeeLatestActivityMs(emp, empSessions)
+          );
+
+    const entry: CrewSightlineEntry = {
+      employee: emp,
+      group: bucket,
+      pendingDecisionCount,
+      activeTaskCount,
+      todayDeliveredCount: Math.max(
+        todayTasks.length,
+        typeof emp.work_summary?.today_delivered_count === 'number'
+          ? emp.work_summary.today_delivered_count
+          : 0
+      ),
+      unreadTodayCount,
+      totalSessions,
+      subtitle,
+      latestTs,
+      primarySessionId,
+      primarySession,
+      activeTasks,
+      todayDelivered: todayTasks,
+    };
+
+    if (bucket === 'decision') awaiting.push(entry);
+    else if (bucket === 'running') running.push(entry);
+    else todayDelivered.push(entry);
+  }
+
+  return {
+    awaiting,
+    running,
+    todayDelivered,
+    totalSignalCount: awaiting.length + running.length + todayDelivered.length,
+  };
+}
+
+/**
+ * 新版主从架构 L2 单员工看板分流纯函数（PM-RELEASE-20261228-OS2-MENU-CREW-L2-1 模块三）：
+ * - 左主舞台（眼下与今天）：待拍板（就地展开） + 运转中（0 条彻底隐藏） + 异常与中断（条件独立） + 今日已交付（未读优先 + 钟点倒序）；
+ * - 右历史轻清单（昨天与更早）：按本地日期轻分组（昨天 / 近 3 天日期 / 更早），绝不混入待拍板、运转中与异常。
+ */
+export function partitionL2MasterDetail(
+  sessions: readonly WorkbenchSession[],
+  options?: {
+    activeLaunchCount?: number;
+    viewedAtBySessionId?: Readonly<Record<string, number>>;
+    nowMs?: number;
+  }
+): L2MasterDetailPartition {
+  const nowMs = options?.nowMs ?? Date.now();
+  const todayStart = localStartOfDayMs(nowMs);
+  const yesterdayStart = todayStart - 24 * 60 * 60 * 1000;
+  const threeDaysAgoStart = todayStart - 3 * 24 * 60 * 60 * 1000;
+
+  const decision: WorkbenchSession[] = [];
+  const running: WorkbenchSession[] = [];
+  const abnormal: WorkbenchSession[] = [];
+  const todayCompletedRaw: WorkbenchSession[] = [];
+  const history: WorkbenchSession[] = [];
+
+  for (const s of sessions) {
+    const life = sessionLifecycleOf(s);
+    if (isSessionWaitingDecision(s) && life.key !== 'running' && life.key !== 'error') {
+      decision.push(s);
+    } else if (life.key === 'running') {
+      running.push(s);
+    } else if (life.key === 'error') {
+      abnormal.push(s);
+    } else if (life.key === 'waiting') {
+      decision.push(s);
+    } else {
+      const deliveryTs = getSessionDeliveryTs(s);
+      if (deliveryTs >= todayStart) {
+        todayCompletedRaw.push(s);
+      } else {
+        history.push(s);
+      }
+    }
+  }
+
+  decision.sort((a, b) => activityTs(b) - activityTs(a));
+  running.sort((a, b) => activityTs(b) - activityTs(a));
+  abnormal.sort((a, b) => activityTs(b) - activityTs(a));
+  history.sort((a, b) => getSessionDeliveryTs(b) - getSessionDeliveryTs(a));
+
+  const todayDelivered: TodayDeliveredItem[] = todayCompletedRaw
+    .map((s) => {
+      const deliveryTs = getSessionDeliveryTs(s);
+      return {
+        session_id: s.session_id,
+        title: cleanV2SessionTitle(s),
+        summary: (s.digest_done || '').trim(),
+        deliveryTs,
+        unread: isTodayDeliveryUnread(s.session_id, deliveryTs, options?.viewedAtBySessionId),
+        work_source: inferFallbackWorkSource(s),
+        work_source_label: (s.work_source_label || '').trim(),
+        caller_employee_title: s.caller_employee_title ?? null,
+        channel_label: s.channel_label ?? null,
+        schedule_name: s.schedule_name ?? null,
+        clone_label: s.clone_label ?? null,
+        session: s,
+      };
+    })
+    .sort((a, b) => {
+      if (a.unread !== b.unread) return a.unread ? -1 : 1;
+      return b.deliveryTs - a.deliveryTs;
+    });
+
+  // 按日期轻分组：昨天 / 近 3 天内具体日期 (MM-DD) / 更早
+  const groupOrder: L2HistoryGroup[] = [];
+  const groupMap = new Map<string, L2HistoryGroup>();
+
+  for (const s of history) {
+    const ts = getSessionDeliveryTs(s);
+    let key: string;
+    let kind: L2HistoryGroup['kind'];
+    let dateLabel: string;
+
+    if (ts >= yesterdayStart && ts < todayStart) {
+      key = 'yesterday';
+      kind = 'yesterday';
+      dateLabel = formatMonthDay(ts);
+    } else if (ts >= threeDaysAgoStart && ts > 0) {
+      dateLabel = formatMonthDay(ts);
+      key = `date-${dateLabel}`;
+      kind = 'date';
+    } else {
+      key = 'earlier';
+      kind = 'earlier';
+      dateLabel = '';
+    }
+
+    let grp = groupMap.get(key);
+    if (!grp) {
+      grp = { key, kind, dateLabel, sessions: [] };
+      groupMap.set(key, grp);
+      groupOrder.push(grp);
+    }
+    grp.sessions.push(s);
+  }
+
+  const hasAnyVisible =
+    decision.length > 0 ||
+    running.length > 0 ||
+    abnormal.length > 0 ||
+    todayDelivered.length > 0 ||
+    history.length > 0 ||
+    (options?.activeLaunchCount ?? 0) > 0;
+
+  return {
+    decision,
+    running,
+    abnormal,
+    todayDelivered,
+    history,
+    historyGroups: groupOrder,
+    hasAnyVisible,
+  };
 }
 
 /**

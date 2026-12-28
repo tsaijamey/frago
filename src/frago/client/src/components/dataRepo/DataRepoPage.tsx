@@ -248,7 +248,9 @@ function AutoInitBanner({
   return null;
 }
 
-export default function DataRepoPage() {
+export default function DataRepoPage({
+  compactInV2 = false,
+}: { compactInV2?: boolean } = {}) {
   const { t, i18n } = useTranslation();
   const switchPage = useAppStore((state) => state.switchPage);
 
@@ -423,6 +425,7 @@ export default function DataRepoPage() {
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
       <PageHeader
+        compact={compactInV2}
         title={t('dataRepo.title')}
         meta={
           status?.remote_url ? (

@@ -98,7 +98,7 @@ export default function OsV2FilesDataSpace({
               overflow: 'hidden',
             }}
           >
-            <FileBrowserPage />
+            <FileBrowserPage compactInV2 />
           </div>
         ) : null}
         {mountedTabs.includes('data_repo') ? (
@@ -111,7 +111,7 @@ export default function OsV2FilesDataSpace({
               overflow: 'hidden',
             }}
           >
-            <DataRepoPage />
+            <DataRepoPage compactInV2 />
           </div>
         ) : null}
       </div>

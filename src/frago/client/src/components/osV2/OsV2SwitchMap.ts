@@ -37,6 +37,7 @@ export interface OsV2NavigationState {
 export interface V1PageSnapshot {
   currentPage: PageType;
   workbenchSessionId: string | null;
+  currentEmployeeId?: string | null;
   currentWhisperChannelId?: string | null;
   currentAssistCode?: string | null;
   currentRecipeName: string | null;
@@ -66,7 +67,12 @@ export const DEFAULT_OS_V2_NAV_STATE: OsV2NavigationState = {
  */
 export function mapV1PageToV2State(
   snapshot: Pick<V1PageSnapshot, 'currentPage' | 'workbenchSessionId'> &
-    Partial<Pick<V1PageSnapshot, 'currentWhisperChannelId' | 'currentAssistCode'>>,
+    Partial<
+      Pick<
+        V1PageSnapshot,
+        'currentEmployeeId' | 'currentWhisperChannelId' | 'currentAssistCode'
+      >
+    >,
   prev?: Partial<OsV2NavigationState>
 ): OsV2NavigationState {
   const base: OsV2NavigationState = {
@@ -97,13 +103,33 @@ export function mapV1PageToV2State(
       };
     }
 
-    case 'employees':
+    case 'employees': {
+      const empId = snapshot.currentEmployeeId?.trim() || null;
+      if (empId === '__independent__') {
+        return {
+          ...base,
+          space: 'employee',
+          employeeLevel: 'l2_independent',
+          employeeId: null,
+          sessionId: null,
+        };
+      }
+      if (empId) {
+        return {
+          ...base,
+          space: 'employee',
+          employeeLevel: 'l2',
+          employeeId: empId,
+          sessionId: null,
+        };
+      }
       return {
         ...base,
         space: 'employee',
         employeeLevel: 'l1',
         sessionId: null,
       };
+    }
 
     case 'recipes':
     case 'recipe_detail':

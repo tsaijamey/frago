@@ -106,6 +106,12 @@ export interface OsV2TaskFocusCanvasProps {
   session: WorkbenchSession | null;
   siblingSessions: WorkbenchSession[];
   isIndependent: boolean;
+  /** 当前会话所属员工名（用于伴随卡 3「其他任务」右上角轻标，与左轨跨员工视野正交）。 */
+  employeeTitle?: string | null;
+  /** 嵌入 L3 左侧的双形态班底视野轨插槽。 */
+  crewRail?: React.ReactNode;
+  /** 班底视野轨当前是否为 64px 微轨紧凑态。 */
+  crewRailCompact?: boolean;
   pendingLaunch?: SessionLaunch | null;
   onRetryLaunch?: () => void;
   onDismissLaunch?: () => void;
@@ -138,6 +144,9 @@ export default function OsV2TaskFocusCanvas({
   session,
   siblingSessions,
   isIndependent,
+  employeeTitle = null,
+  crewRail = null,
+  crewRailCompact = false,
   pendingLaunch = null,
   onRetryLaunch,
   onDismissLaunch,
@@ -777,13 +786,19 @@ export default function OsV2TaskFocusCanvas({
 
   return (
     <div
-      className="v2-container--full"
+      className={`v2-container--full${crewRail ? ' v2-container--l3-wide' : ''}`}
       data-testid="v2-l3-focus-canvas"
       data-session-id={sessionId ?? ''}
       data-warming={isWarming ? 'true' : 'false'}
     >
-      <div className={`v2-l3-layout${hasCiteDrawer ? ' has-cite-drawer' : ''}`}>
-        {/* 左 ~70%（开启内联文档伴读时自动占满 100%）：主对话与拍板流 + 暗红中断/失败告警横幅 + 底部安全留白 Composer */}
+      <div
+        className={`v2-l3-layout${crewRail ? ' has-crew-rail' : ''}${
+          crewRail && crewRailCompact ? ' is-rail-compact' : ''
+        }${hasCiteDrawer ? ' has-cite-drawer' : ''}`}
+      >
+        {crewRail ? <div className="v2-l3-crew-slot">{crewRail}</div> : null}
+
+        {/* 中央主对话与拍板流 + 暗红中断/失败告警横幅 + 底部安全留白 Composer */}
         <div
           className="v2-tile-dense v2-l3-main"
           data-testid="v2-l3-main"
@@ -1322,7 +1337,7 @@ export default function OsV2TaskFocusCanvas({
             )}
           </section>
 
-          {/* 伴随卡 3：同员工 / 同独立会话其他任务速切（含异常/中断红点） */}
+          {/* 伴随卡 3：同员工 / 同独立会话其他任务速切（右上角轻标当前员工名，与左轨跨员工视野正交） */}
           <section className="v2-tile-dense v2-aside-card" data-testid="v2-l3-siblings-card">
             <div className="v2-aside-title">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -1333,6 +1348,11 @@ export default function OsV2TaskFocusCanvas({
                     : t('osV2.l3.siblingsTitle')}
                 </span>
               </span>
+              {!isIndependent && employeeTitle ? (
+                <span className="v2-aside-emp-tag" title={employeeTitle}>
+                  {employeeTitle}
+                </span>
+              ) : null}
             </div>
 
             {visibleSiblings.length > 0 || (pendingLaunch && (!sessionId || !visibleSiblings.some((s) => s.session_id === sessionId))) ? (

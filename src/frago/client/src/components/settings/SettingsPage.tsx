@@ -40,6 +40,8 @@ import { partitionModelRankingItems } from '@/ontology/readonlyProjection';
 
 interface SettingsPageProps {
   onOpenInitWizard?: () => void;
+  /** OS 2.0 内嵌态：收敛顶部重复大标题，将「首次设置向导」轻按钮下沉至左侧 7 项导航底部。 */
+  compactInV2?: boolean;
 }
 
 type TabId = 'capability' | 'general' | 'models' | 'desktop' | 'channels' | 'appearance' | 'about';
@@ -154,7 +156,10 @@ const TABS: TabDef[] = [
   { id: 'about', Icon: Info, render: () => <AboutSettings /> },
 ];
 
-export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
+export default function SettingsPage({
+  onOpenInitWizard,
+  compactInV2 = false,
+}: SettingsPageProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
   const [active, setActive] = useState<TabId>(() => parseSettingsHashRoute().tab ?? 'capability');
@@ -283,24 +288,26 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
        从前去掉它，是因为那一版页头是大标题压一句「配置 frago 功能」，占掉七十多像素又没说
        什么；统一页头没有第二行，这个理由不在了，而少了它，这一页是全站唯一顶上没有名字的。 */
     <div className="flex h-full min-h-0 flex-col">
-      <PageHeader
-        title={t('settings.title')}
-        meta={version ? t('settings.headerMeta', { version }) : undefined}
-        secondary={
-          onOpenInitWizard ? (
-            <button
-              type="button"
-              onClick={onOpenInitWizard}
-              data-testid="settings-open-setup-flow"
-              title={t('settings.openSetupFlowHint')}
-              className="page-header-btn"
-            >
-              <Rocket size={13} strokeWidth={1.6} />
-              <span>{t('settings.openSetupFlow')}</span>
-            </button>
-          ) : undefined
-        }
-      />
+      {!compactInV2 ? (
+        <PageHeader
+          title={t('settings.title')}
+          meta={version ? t('settings.headerMeta', { version }) : undefined}
+          secondary={
+            onOpenInitWizard ? (
+              <button
+                type="button"
+                onClick={onOpenInitWizard}
+                data-testid="settings-open-setup-flow"
+                title={t('settings.openSetupFlowHint')}
+                className="page-header-btn"
+              >
+                <Rocket size={13} strokeWidth={1.6} />
+                <span>{t('settings.openSetupFlow')}</span>
+              </button>
+            ) : undefined
+          }
+        />
+      ) : null}
       {/* 页头以下两栏：二级菜单钉住不动，只有右侧正文自己滚。 */}
       <div className="settings-layout">
         <nav className="settings-nav" aria-label={t('settings.title')}>
@@ -333,6 +340,25 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
               </button>
             );
           })}
+          {compactInV2 && onOpenInitWizard ? (
+            <div className="settings-nav-footer">
+              <button
+                type="button"
+                onClick={onOpenInitWizard}
+                data-testid="settings-open-setup-flow"
+                title={t('settings.openSetupFlowHint')}
+                className="settings-nav-item settings-nav-wizard-btn"
+              >
+                <Rocket size={14} strokeWidth={1.6} className="settings-nav-icon" />
+                <span className="settings-nav-label">{t('settings.openSetupFlow')}</span>
+              </button>
+              {version ? (
+                <div className="settings-nav-version">
+                  {t('settings.headerMeta', { version })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </nav>
 
         <section className="settings-panel">

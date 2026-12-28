@@ -17,6 +17,8 @@ export interface OsV2DockProps {
   pendingDecisionCount: number;
   runningTaskCount: number;
   runningEmployeeCount?: number;
+  totalEmployeeCount?: number;
+  isEmployeeSubView?: boolean;
   onSelectSpace: (space: 'employee' | 'recipes' | 'files_data' | 'todo_schedule') => void;
 }
 
@@ -25,39 +27,50 @@ export default function OsV2Dock({
   pendingDecisionCount,
   runningTaskCount,
   runningEmployeeCount,
+  totalEmployeeCount,
+  isEmployeeSubView = false,
   onSelectSpace,
 }: OsV2DockProps) {
   const { t } = useTranslation();
   const runningBadgeCount = runningEmployeeCount ?? runningTaskCount;
+  const employeeTooltip =
+    isEmployeeSubView && typeof totalEmployeeCount === 'number'
+      ? t('osV2.dock.employeeHallTooltip', { n: totalEmployeeCount })
+      : t('osV2.dock.employee');
 
   const items: Array<{
     id: 'employee' | 'recipes' | 'files_data' | 'todo_schedule';
     testId: string;
     label: string;
+    title: string;
     icon: JSX.Element;
   }> = [
     {
       id: 'employee',
       testId: 'v2-dock-employee',
       label: t('osV2.dock.employee'),
+      title: employeeTooltip,
       icon: <Briefcase size={16} strokeWidth={1.6} />,
     },
     {
       id: 'recipes',
       testId: 'v2-dock-recipes',
       label: t('osV2.dock.recipes'),
+      title: t('osV2.dock.recipes'),
       icon: <LayoutGrid size={16} strokeWidth={1.6} />,
     },
     {
       id: 'files_data',
       testId: 'v2-dock-files',
       label: t('osV2.dock.filesData'),
+      title: t('osV2.dock.filesData'),
       icon: <FolderTree size={16} strokeWidth={1.6} />,
     },
     {
       id: 'todo_schedule',
       testId: 'v2-dock-todo-schedule',
       label: t('osV2.dock.todoSchedule'),
+      title: t('osV2.dock.todoSchedule'),
       icon: <ListChecks size={16} strokeWidth={1.6} />,
     },
   ];
@@ -73,6 +86,7 @@ export default function OsV2Dock({
               type="button"
               className={`v2-dock-item ${isActive ? 'active' : ''}`}
               data-testid={item.testId}
+              title={item.title}
               aria-current={isActive ? 'page' : undefined}
               onClick={() => onSelectSpace(item.id)}
             >

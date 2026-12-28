@@ -96,12 +96,11 @@ export default function OsV2MoreToolsPopover({
   return createPortal(
     <div
       ref={popRef}
-      className="v2-popover"
+      className="v2-popover v2-popover--compact"
       style={{ top, right }}
       role="menu"
       data-testid="v2-more-tools-popover"
     >
-      <div className="v2-pop-section-label">{t('osV2.more.spacesTitle')}</div>
       <button
         type="button"
         className="v2-pop-item"
@@ -133,7 +132,6 @@ export default function OsV2MoreToolsPopover({
       </button>
 
       <div className="v2-pop-divider" />
-      <div className="v2-pop-section-label">{t('osV2.more.toolsTitle')}</div>
 
       <button
         type="button"

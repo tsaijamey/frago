@@ -131,6 +131,8 @@ export interface PromptComposerBoxProps {
   attachmentSlot?: ReactNode;
   /** 附件按钮文案：不传时画紧凑 `+` 图标按钮，传入时画带文字的回形针按钮。 */
   attachButtonLabel?: string;
+  /** 为 true 时附件按钮仅以纯回形针图标渲染（配 title + aria-label），用于 OS 2.0 精简弹窗。 */
+  attachIconOnly?: boolean;
   /** 底部操作栏右侧（提交按钮左侧）的附加操作插槽。 */
   rightActionsSlot?: ReactNode;
   /** 状态徽标插槽（位于输入盒顶部、独立于 hasTopSlot，不影响 compact 胶囊折叠判定）。 */
@@ -207,6 +209,7 @@ export default function PromptComposerBox({
   bannerSlot,
   attachmentSlot,
   attachButtonLabel,
+  attachIconOnly = false,
   rightActionsSlot,
   statusChipSlot,
   kbdHintSlot,
@@ -830,11 +833,17 @@ export default function PromptComposerBox({
                 type="button"
                 data-testid={`${idPrefix}-pick`}
                 disabled={disabled || attachCount >= MAX_ATTACHMENTS}
+                title={attachButtonLabel}
+                aria-label={attachButtonLabel}
                 onClick={() => filePicker.current?.click()}
-                className="inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40"
+                className={
+                  attachIconOnly
+                    ? 'inline-flex h-7 w-7 items-center justify-center rounded-[8px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40'
+                    : 'inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40'
+                }
               >
-                <Paperclip size={13} strokeWidth={1.5} />
-                {attachButtonLabel}
+                <Paperclip size={attachIconOnly ? 14 : 13} strokeWidth={1.6} />
+                {attachIconOnly ? null : attachButtonLabel}
               </button>
             ) : supportsRecipes ? (
               <div ref={plusMenuRef} className="relative">

@@ -1,18 +1,19 @@
 /**
- * OsV2EmployeeSpace — Employee L1 员工平铺画布（方案 A ·「动态工位条」）。
+ * OsV2EmployeeSpace — Employee L1 员工平铺画布（PM-RELEASE-20261228-OS2-MENU-CREW-L2-1）。
  *
- * 严格落实放行单 PM-RELEASE-20261220-OS2-EMP-CARDS-A1 核心设计原则「静时如名片，动时如工位牌」：
- * - 真运转置顶分区：待拍板与运转中员工聚合在顶部「正在运转」区，待命与零会话员工静默归入下方「待命与近期活跃」区，彻底消灭假绿标；
- * - 方案 A 动态工位条：运转中/待拍板卡片中部切换为紧贴包裹的内嵌「实时工位槽」，最多展示 2 条任务（超出以 +N 项收口）；
- * - 全来源普通人语言微标：你安排的 / 来自 <调用方> / 外部渠道名 / 定时巡检 / 分身，叠加 +N 协同中 / +N 后台在跑 呼吸微标；
- * - 两级点击直达：点击具体任务行直达该会话（L3），点击卡片其余区域进入该员工多任务画布（L2），严格隔离事件冒泡；
- * - 单行来源筛选胶囊与五档互斥状态筛选联动，保证顶栏脉搏、筛选条、分区抬头、卡片徽标 100% 口径对齐。
+ * 严格对齐全站去噪与 1440 首屏三层秩序定稿（06/07 视觉参考图）：
+ * - 单行 6 档互斥闭环筛选（全部 / 待拍板 / 运转中 / 今日干过活 / 更早 / 未用），五档之和恒等于全部；
+ * - 三层清晰秩序：① 待拍板与运转中 → ② 今日已交付（默认精选前 4 位 + 居中展开其余 N 位玻璃胶囊） → ③ 待命与更早（静默名片）；
+ * - 彻底清零 `(quiet cards · no stale badges)`、待命卡灰底 `Idle`、默认基线 `你安排的`、底栏重复来源词；
+ * - 未读交付青点纯函数消费 BrowserLedgerStore 本地 `viewedAtBySessionId`，点击任务行直达 L3 并自动消点。
  */
 
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Briefcase,
+  ChevronDown,
+  ChevronUp,
   Image,
   Loader2,
   MessageSquare,
@@ -37,28 +38,31 @@ import {
   classifyEmployeeBucket,
   cleanV2TextTitle,
   computeL1BucketCounts,
+  formatClockHm,
   getEmployeeActiveSessions,
-  getEmployeeActiveSourceCounts,
   getEmployeeActiveTasks,
   getEmployeeLatestActivityMs,
   getEmployeePendingDecisionCount,
-  getEmployeeRunningWorkerCount,
+  getEmployeeTodayDeliveredTasks,
   getEmployeeTotalSessions,
   matchesEmployeeSourceFilter,
   orderActiveTasksForSourceFilter,
   type L1EmployeeFilter,
   type L1SourceFilter,
+  type TodayDeliveredItem,
 } from './osV2Logic';
 
 export interface OsV2EmployeeSpaceProps {
   sortedEmployees: EmployeePost[];
   sessionsByEmployee: Map<string, WorkbenchSession[]>;
   pendingDecisionEmployeeIds: Set<string>;
+  viewedAtBySessionId?: Readonly<Record<string, number>>;
   independentCount: number;
   loading: boolean;
   error: string | null;
   onSelectEmployee: (employeeId: string) => void;
   onSelectTask?: (sessionId: string, employeeId: string, task?: EmployeeActiveTask) => void;
+  onSelectSession?: (sessionId: string, employeeId: string, session?: WorkbenchSession | null) => void;
   onOpenIndependent: () => void;
   onCreateEmployee: () => void;
   onEditEmployee: (emp: EmployeePost) => void;
@@ -67,6 +71,8 @@ export interface OsV2EmployeeSpaceProps {
 }
 
 const MAX_VISIBLE_ACTIVE_TASKS = 2;
+const MAX_VISIBLE_TODAY_TASKS = 2;
+const DEFAULT_TODAY_EMPLOYEES_SHOWN = 4;
 
 function sourceTagModifier(workSource: EmployeeWorkSource): string {
   switch (workSource) {
@@ -100,11 +106,13 @@ export default function OsV2EmployeeSpace({
   sortedEmployees,
   sessionsByEmployee,
   pendingDecisionEmployeeIds,
+  viewedAtBySessionId,
   independentCount,
   loading,
   error,
   onSelectEmployee,
   onSelectTask,
+  onSelectSession,
   onOpenIndependent,
   onCreateEmployee,
   onEditEmployee,
@@ -117,6 +125,7 @@ export default function OsV2EmployeeSpace({
   const [filter, setFilter] = useState<L1EmployeeFilter>('all');
   const [sourceFilter, setSourceFilter] = useState<L1SourceFilter>('all');
   const [query, setQuery] = useState('');
+  const [todayExpanded, setTodayExpanded] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [syncingId, setSyncingId] = useState<string | null>(null);
 
@@ -134,7 +143,7 @@ export default function OsV2EmployeeSpace({
     };
   }, [openMenuId]);
 
-  // 1) 来源筛选范围：与状态筛选条联动，保持四档计数恒等于当前来源下员工总数
+  // 1) 来源筛选范围：与 6 档状态筛选条联动，保持五主桶之和恒等于当前来源下员工总数
   const sourceScopedEmployees = useMemo(() => {
     if (sourceFilter === 'all') return sortedEmployees;
     return sortedEmployees.filter((emp) =>
@@ -156,7 +165,7 @@ export default function OsV2EmployeeSpace({
     [sourceScopedEmployees, sessionsByEmployee, pendingDecisionEmployeeIds]
   );
 
-  // 2) 状态筛选 + 搜索（支持按员工名、职责、在办任务标题、来源标签与调用方搜索）
+  // 2) 状态筛选 + 搜索
   const filteredEmployees = useMemo(() => {
     const q = query.trim().toLowerCase();
     return sourceScopedEmployees.filter((emp) => {
@@ -171,14 +180,27 @@ export default function OsV2EmployeeSpace({
       }
       if (!q) return true;
       const activeTasks = getEmployeeActiveTasks(emp, empSessions);
-      const taskTokens = activeTasks.flatMap((task) => [
-        task.title,
-        task.work_source_label,
-        task.caller_employee_title ?? '',
-        task.channel_label ?? '',
-        task.schedule_name ?? '',
-        task.clone_label ?? '',
-      ]);
+      const todayTasks = getEmployeeTodayDeliveredTasks(
+        emp,
+        empSessions,
+        viewedAtBySessionId
+      );
+      const taskTokens = [
+        ...activeTasks.flatMap((task) => [
+          task.title,
+          task.work_source_label,
+          task.caller_employee_title ?? '',
+          task.channel_label ?? '',
+          task.schedule_name ?? '',
+          task.clone_label ?? '',
+        ]),
+        ...todayTasks.flatMap((task) => [
+          task.title,
+          task.work_source_label,
+          task.caller_employee_title ?? '',
+          task.channel_label ?? '',
+        ]),
+      ];
       const hay = [
         emp.title,
         emp.member_post_id,
@@ -196,28 +218,24 @@ export default function OsV2EmployeeSpace({
     sourceScopedEmployees,
     sessionsByEmployee,
     pendingDecisionEmployeeIds,
+    viewedAtBySessionId,
     filter,
     query,
   ]);
 
-  // 3) 真运转置顶分区 vs 下方待命静默分区
+  // 3) 三层秩序分区：待拍板与运转中 -> 今日已交付 -> 待命与更早
   const {
     activeEmployees,
+    todayEmployees,
     standbyEmployees,
-    activeZoneTaskCount,
-    activeZoneDecisionCount,
-    activeZoneSourceMeta,
-    standbyRecentCount,
-    standbyZeroCount,
+    activeDecisionEmpCount,
+    activeRunningEmpCount,
   } = useMemo(() => {
     const activeList: EmployeePost[] = [];
+    const todayList: EmployeePost[] = [];
     const standbyList: EmployeePost[] = [];
-    let zoneTasks = 0;
-    let zoneDecisions = 0;
-    let sRecent = 0;
-    let sZero = 0;
-    const srcTotals = { human: 0, dispatch: 0, channel: 0, schedule: 0, clone: 0 };
-    const channelLabels = new Set<string>();
+    let decisionEmps = 0;
+    let runningEmps = 0;
 
     for (const emp of filteredEmployees) {
       const empSessions = sessionsByEmployee.get(emp.member_post_id) ?? [];
@@ -228,64 +246,30 @@ export default function OsV2EmployeeSpace({
       );
       if (bucket === 'decision' || bucket === 'running') {
         activeList.push(emp);
-        zoneTasks += getEmployeeActiveSessions(emp, empSessions);
-        zoneDecisions += getEmployeePendingDecisionCount(
-          emp,
-          empSessions,
-          pendingDecisionEmployeeIds
-        );
-        const empSrc = getEmployeeActiveSourceCounts(emp, empSessions);
-        srcTotals.human += empSrc.human;
-        srcTotals.dispatch += empSrc.dispatch;
-        srcTotals.channel += empSrc.channel;
-        srcTotals.schedule += empSrc.schedule;
-        srcTotals.clone += empSrc.clone;
-        for (const task of getEmployeeActiveTasks(emp, empSessions)) {
-          if (task.work_source === 'channel') {
-            const label = (task.channel_label || task.work_source_label || '').trim();
-            if (label) channelLabels.add(label);
-          }
-        }
+        if (bucket === 'decision') decisionEmps += 1;
+        else runningEmps += 1;
+      } else if (bucket === 'today') {
+        todayList.push(emp);
       } else {
         standbyList.push(emp);
-        if (bucket === 'recent') sRecent += 1;
-        else sZero += 1;
       }
-    }
-
-    const metaParts: string[] = [];
-    if (srcTotals.human > 0) {
-      metaParts.push(t('osV2.l1.secSource.direct', { n: srcTotals.human }));
-    }
-    if (srcTotals.dispatch > 0) {
-      metaParts.push(t('osV2.l1.secSource.dispatch', { n: srcTotals.dispatch }));
-    }
-    if (srcTotals.channel > 0) {
-      const singleChannelLabel =
-        channelLabels.size === 1 ? Array.from(channelLabels)[0] : null;
-      metaParts.push(
-        singleChannelLabel
-          ? `${singleChannelLabel} ${srcTotals.channel}`
-          : t('osV2.l1.secSource.channel', { n: srcTotals.channel })
-      );
-    }
-    if (srcTotals.schedule > 0) {
-      metaParts.push(t('osV2.l1.secSource.schedule', { n: srcTotals.schedule }));
-    }
-    if (srcTotals.clone > 0) {
-      metaParts.push(t('osV2.l1.secSource.clone', { n: srcTotals.clone }));
     }
 
     return {
       activeEmployees: activeList,
+      todayEmployees: todayList,
       standbyEmployees: standbyList,
-      activeZoneTaskCount: zoneTasks,
-      activeZoneDecisionCount: zoneDecisions,
-      activeZoneSourceMeta: metaParts.join(' · '),
-      standbyRecentCount: sRecent,
-      standbyZeroCount: sZero,
+      activeDecisionEmpCount: decisionEmps,
+      activeRunningEmpCount: runningEmps,
     };
-  }, [filteredEmployees, sessionsByEmployee, pendingDecisionEmployeeIds, t]);
+  }, [filteredEmployees, sessionsByEmployee, pendingDecisionEmployeeIds]);
+
+  const showAllToday =
+    todayExpanded || filter === 'today' || query.trim().length > 0;
+  const visibleTodayEmployees = showAllToday
+    ? todayEmployees
+    : todayEmployees.slice(0, DEFAULT_TODAY_EMPLOYEES_SHOWN);
+  const hiddenTodayCount = Math.max(0, todayEmployees.length - visibleTodayEmployees.length);
 
   const handleSyncLedger = async (emp: EmployeePost) => {
     setOpenMenuId(null);
@@ -307,13 +291,25 @@ export default function OsV2EmployeeSpace({
     }
   };
 
-  const resolveTaskSourceLabel = (task: EmployeeActiveTask): string => {
+  /** 非默认来源微标解析：默认基线 `human`（你安排的 / Direct）彻底静默去噪，仅非默认来源渲染标签。 */
+  const resolveNonDefaultSourceLabel = (task: {
+    work_source: EmployeeWorkSource;
+    work_source_label: string;
+    caller_employee_title?: string | null;
+    caller_employee_id?: string | null;
+    channel_label?: string | null;
+    clone_label?: string | null;
+  }): string | null => {
+    if (task.work_source === 'human') return null;
     if (task.work_source === 'clone' && task.clone_label) {
       return `${t('osV2.l1.sourceTag.clone')} · ${task.clone_label}`;
     }
     const raw = (task.work_source_label || '').trim();
     if (raw) return raw;
-    if (task.work_source === 'dispatch' && (task.caller_employee_title || task.caller_employee_id)) {
+    if (
+      task.work_source === 'dispatch' &&
+      (task.caller_employee_title || task.caller_employee_id)
+    ) {
       return t('osV2.l2.crossCallFrom', {
         caller: task.caller_employee_title || task.caller_employee_id,
       });
@@ -324,36 +320,17 @@ export default function OsV2EmployeeSpace({
     return t(`osV2.l1.sourceTag.${task.work_source}`);
   };
 
-  const buildActiveFooterLeft = (
-    emp: EmployeePost,
-    empSessions: WorkbenchSession[],
-    total: number
-  ): string => {
-    const src = getEmployeeActiveSourceCounts(emp, empSessions);
-    const workerCount = getEmployeeRunningWorkerCount(emp, empSessions);
-    const parts: string[] = [];
-    if (src.human > 0) parts.push(t('osV2.l1.footCount.direct', { n: src.human }));
-    if (src.dispatch > 0) parts.push(t('osV2.l1.footCount.dispatch', { n: src.dispatch }));
-    if (src.channel > 0) parts.push(t('osV2.l1.footCount.channel', { n: src.channel }));
-    if (src.schedule > 0) parts.push(t('osV2.l1.footCount.schedule', { n: src.schedule }));
-    if (src.clone > 0) parts.push(t('osV2.l1.footCount.clone', { n: src.clone }));
-    if (workerCount > 0) parts.push(t('osV2.l1.footCount.worker', { n: workerCount }));
-    if (total > 0) {
-      parts.push(t('osV2.l1.totalSessionsOnly', { total }));
-    }
-    return parts.length > 0 ? parts.join(' · ') : t('osV2.l1.noSessionsYet');
-  };
-
   const filterButtons: Array<{
     id: L1EmployeeFilter;
     label: string;
     count: number;
-    dot?: 'amber' | 'green';
+    dot?: 'amber' | 'green' | 'receipt';
   }> = [
     { id: 'all', label: t('osV2.l1.all'), count: counts.all },
     { id: 'decision', label: t('osV2.l1.decision'), count: counts.decision, dot: 'amber' },
     { id: 'running', label: t('osV2.l1.running'), count: counts.running, dot: 'green' },
-    { id: 'recent', label: t('osV2.l1.recent'), count: counts.recent },
+    { id: 'today', label: t('osV2.l1.today'), count: counts.today, dot: 'receipt' },
+    { id: 'earlier', label: t('osV2.l1.earlier'), count: counts.earlier },
     { id: 'zero', label: t('osV2.l1.zero'), count: counts.zero },
   ];
 
@@ -364,6 +341,82 @@ export default function OsV2EmployeeSpace({
     { id: 'channel_or_schedule', label: t('osV2.l1.sourceChannelSchedule') },
   ];
 
+  const renderCardMenu = (emp: EmployeePost) => {
+    const isMenuOpen = openMenuId === emp.member_post_id;
+    const isSyncing = syncingId === emp.member_post_id;
+    return (
+      <>
+        <button
+          type="button"
+          className="v2-emp-more-btn"
+          data-testid={`v2-emp-more-${emp.member_post_id}`}
+          title={t('workbench.menu.button')}
+          aria-label={t('workbench.menu.button')}
+          onClick={(e) => {
+            e.stopPropagation();
+            setOpenMenuId((cur) =>
+              cur === emp.member_post_id ? null : emp.member_post_id
+            );
+          }}
+        >
+          <MoreHorizontal size={15} strokeWidth={1.7} />
+        </button>
+
+        {isMenuOpen ? (
+          <div
+            className="v2-emp-menu"
+            onClick={(e) => e.stopPropagation()}
+            data-testid={`v2-emp-menu-${emp.member_post_id}`}
+          >
+            <button
+              type="button"
+              className="v2-pop-item"
+              onClick={() => {
+                setOpenMenuId(null);
+                onEditEmployee(emp);
+              }}
+            >
+              <span className="v2-pop-item-left">
+                <SlidersHorizontal size={14} strokeWidth={1.6} />
+                <span>{t('osV2.l1.editPost')}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="v2-pop-item"
+              onClick={() => {
+                setOpenMenuId(null);
+                onChangeAvatar(emp);
+              }}
+            >
+              <span className="v2-pop-item-left">
+                <Image size={14} strokeWidth={1.6} />
+                <span>{t('osV2.l1.changeAvatar')}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="v2-pop-item"
+              disabled={isSyncing}
+              onClick={() => void handleSyncLedger(emp)}
+            >
+              <span className="v2-pop-item-left">
+                <RefreshCw
+                  size={14}
+                  strokeWidth={1.6}
+                  className={isSyncing ? 'cs-spin' : undefined}
+                />
+                <span>
+                  {isSyncing ? t('osV2.l1.syncingLedger') : t('osV2.l1.syncLedger')}
+                </span>
+              </span>
+            </button>
+          </div>
+        ) : null}
+      </>
+    );
+  };
+
   const renderEmployeeCard = (emp: EmployeePost) => {
     const empSessions = sessionsByEmployee.get(emp.member_post_id) ?? [];
     const bucket = classifyEmployeeBucket(
@@ -372,6 +425,7 @@ export default function OsV2EmployeeSpace({
       pendingDecisionEmployeeIds
     );
     const isActiveDesk = bucket === 'decision' || bucket === 'running';
+    const isTodayDesk = bucket === 'today';
     const total = getEmployeeTotalSessions(emp, empSessions);
     const active = getEmployeeActiveSessions(emp, empSessions);
     const pendingCount = getEmployeePendingDecisionCount(
@@ -381,8 +435,6 @@ export default function OsV2EmployeeSpace({
     );
     const latestMs = getEmployeeLatestActivityMs(emp, empSessions);
     const desc = (emp.description || emp.work_scope || '').trim();
-    const isMenuOpen = openMenuId === emp.member_post_id;
-    const isSyncing = syncingId === emp.member_post_id;
 
     const orderedTasks = isActiveDesk
       ? orderActiveTasksForSourceFilter(
@@ -396,6 +448,14 @@ export default function OsV2EmployeeSpace({
       visibleTasks.length > 0 ? active - visibleTasks.length : 0
     );
 
+    const todayItems: TodayDeliveredItem[] = isTodayDesk
+      ? getEmployeeTodayDeliveredTasks(emp, empSessions, viewedAtBySessionId)
+      : [];
+    const visibleTodayItems = todayItems.slice(0, MAX_VISIBLE_TODAY_TASKS);
+    const todayOverflowCount = Math.max(0, todayItems.length - visibleTodayItems.length);
+    const latestTodayTs = todayItems[0]?.deliveryTs ?? latestMs;
+
+    // 静默名片区（earlier / zero）彻底清零灰底 Idle / 待命 噪音胶囊
     const badge =
       bucket === 'decision' ? (
         <span className="v2-badge amber" data-testid={`v2-emp-badge-${emp.member_post_id}`}>
@@ -409,15 +469,11 @@ export default function OsV2EmployeeSpace({
           <span className="v2-dot green" />
           {t('osV2.l1.activeBadge', { n: Math.max(1, active) })}
         </span>
-      ) : bucket === 'recent' ? (
-        <span className="v2-badge" data-testid={`v2-emp-badge-${emp.member_post_id}`}>
-          {t('osV2.l1.statusRecent')}
+      ) : bucket === 'today' ? (
+        <span className="v2-badge receipt" data-testid={`v2-emp-badge-${emp.member_post_id}`}>
+          {t('osV2.l1.todayBadge', { n: Math.max(1, todayItems.length) })}
         </span>
-      ) : (
-        <span className="v2-badge" data-testid={`v2-emp-badge-${emp.member_post_id}`}>
-          {t('osV2.l1.statusZero')}
-        </span>
-      );
+      ) : null;
 
     return (
       <div
@@ -429,9 +485,11 @@ export default function OsV2EmployeeSpace({
             ? 'is-active-desk has-decision'
             : bucket === 'running'
               ? 'is-active-desk is-running-desk'
-              : bucket === 'zero'
-                ? 'is-standby is-zero'
-                : 'is-standby'
+              : bucket === 'today'
+                ? 'is-today-desk'
+                : bucket === 'zero'
+                  ? 'is-standby is-zero'
+                  : 'is-standby'
         }`}
         data-testid={`v2-emp-card-${emp.member_post_id}`}
         data-bucket={bucket}
@@ -462,72 +520,7 @@ export default function OsV2EmployeeSpace({
 
           <div className="v2-emp-head-right">
             {badge}
-            <button
-              type="button"
-              className="v2-emp-more-btn"
-              data-testid={`v2-emp-more-${emp.member_post_id}`}
-              aria-label={t('workbench.menu.button')}
-              onClick={(e) => {
-                e.stopPropagation();
-                setOpenMenuId((cur) =>
-                  cur === emp.member_post_id ? null : emp.member_post_id
-                );
-              }}
-            >
-              <MoreHorizontal size={15} strokeWidth={1.7} />
-            </button>
-
-            {isMenuOpen ? (
-              <div
-                className="v2-emp-menu"
-                onClick={(e) => e.stopPropagation()}
-                data-testid={`v2-emp-menu-${emp.member_post_id}`}
-              >
-                <button
-                  type="button"
-                  className="v2-pop-item"
-                  onClick={() => {
-                    setOpenMenuId(null);
-                    onEditEmployee(emp);
-                  }}
-                >
-                  <span className="v2-pop-item-left">
-                    <SlidersHorizontal size={14} strokeWidth={1.6} />
-                    <span>{t('osV2.l1.editPost')}</span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="v2-pop-item"
-                  onClick={() => {
-                    setOpenMenuId(null);
-                    onChangeAvatar(emp);
-                  }}
-                >
-                  <span className="v2-pop-item-left">
-                    <Image size={14} strokeWidth={1.6} />
-                    <span>{t('osV2.l1.changeAvatar')}</span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="v2-pop-item"
-                  disabled={isSyncing}
-                  onClick={() => void handleSyncLedger(emp)}
-                >
-                  <span className="v2-pop-item-left">
-                    <RefreshCw
-                      size={14}
-                      strokeWidth={1.6}
-                      className={isSyncing ? 'cs-spin' : undefined}
-                    />
-                    <span>
-                      {isSyncing ? t('osV2.l1.syncingLedger') : t('osV2.l1.syncLedger')}
-                    </span>
-                  </span>
-                </button>
-              </div>
-            ) : null}
+            {renderCardMenu(emp)}
           </div>
         </div>
 
@@ -542,12 +535,16 @@ export default function OsV2EmployeeSpace({
           >
             {visibleTasks.map((task) => {
               const taskTitle = cleanV2TextTitle(task.title, task.session_id);
-              const srcLabel = resolveTaskSourceLabel(task);
+              const nonDefaultSrcLabel = resolveNonDefaultSourceLabel(task);
               const glyph = sourceTagGlyph(task.work_source);
               const tagMod = sourceTagModifier(task.work_source);
 
               const taskRunning = isSessionRunningProjection(task);
               const taskWaitingDecision = !taskRunning && task.need_decision === true;
+              const hasSubTags =
+                Boolean(nonDefaultSrcLabel) ||
+                task.running_collab_count > 0 ||
+                task.running_worker_count > 0;
 
               return (
                 <button
@@ -582,36 +579,40 @@ export default function OsV2EmployeeSpace({
                       ›
                     </span>
                   </div>
-                  <div className="v2-live-task-tags">
-                    <span className={`v2-src-tag ${tagMod}`}>
-                      {task.work_source === 'clone' ? (
-                        <span className="v2-sub-dot" aria-hidden="true" />
-                      ) : glyph ? (
-                        <span className="v2-src-glyph" aria-hidden="true">
-                          {glyph}
+                  {hasSubTags ? (
+                    <div className="v2-live-task-tags">
+                      {nonDefaultSrcLabel ? (
+                        <span className={`v2-src-tag ${tagMod}`}>
+                          {task.work_source === 'clone' ? (
+                            <span className="v2-sub-dot" aria-hidden="true" />
+                          ) : glyph ? (
+                            <span className="v2-src-glyph" aria-hidden="true">
+                              {glyph}
+                            </span>
+                          ) : null}
+                          <span>{nonDefaultSrcLabel}</span>
                         </span>
                       ) : null}
-                      <span>{srcLabel}</span>
-                    </span>
-                    {task.running_collab_count > 0 ? (
-                      <span
-                        className="v2-src-tag is-sub"
-                        data-testid={`v2-emp-task-collab-${task.session_id}`}
-                      >
-                        <span className="v2-sub-dot" aria-hidden="true" />
-                        <span>{t('osV2.l1.subCollab', { n: task.running_collab_count })}</span>
-                      </span>
-                    ) : null}
-                    {task.running_worker_count > 0 ? (
-                      <span
-                        className="v2-src-tag is-sub"
-                        data-testid={`v2-emp-task-worker-${task.session_id}`}
-                      >
-                        <span className="v2-sub-dot" aria-hidden="true" />
-                        <span>{t('osV2.l1.subWorker', { n: task.running_worker_count })}</span>
-                      </span>
-                    ) : null}
-                  </div>
+                      {task.running_collab_count > 0 ? (
+                        <span
+                          className="v2-src-tag is-sub"
+                          data-testid={`v2-emp-task-collab-${task.session_id}`}
+                        >
+                          <span className="v2-sub-dot" aria-hidden="true" />
+                          <span>{t('osV2.l1.subCollab', { n: task.running_collab_count })}</span>
+                        </span>
+                      ) : null}
+                      {task.running_worker_count > 0 ? (
+                        <span
+                          className="v2-src-tag is-sub"
+                          data-testid={`v2-emp-task-worker-${task.session_id}`}
+                        >
+                          <span className="v2-sub-dot" aria-hidden="true" />
+                          <span>{t('osV2.l1.subWorker', { n: task.running_worker_count })}</span>
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </button>
               );
             })}
@@ -633,6 +634,79 @@ export default function OsV2EmployeeSpace({
               </button>
             ) : null}
           </div>
+        ) : isTodayDesk && visibleTodayItems.length > 0 ? (
+          <div
+            className="v2-live-slot v2-today-slot"
+            data-testid={`v2-emp-today-slot-${emp.member_post_id}`}
+          >
+            {visibleTodayItems.map((item) => {
+              const nonDefaultSrcLabel = resolveNonDefaultSourceLabel(item);
+              const glyph = sourceTagGlyph(item.work_source);
+              const tagMod = sourceTagModifier(item.work_source);
+              const clockStr = formatClockHm(item.deliveryTs);
+              return (
+                <button
+                  key={item.session_id}
+                  type="button"
+                  className={`v2-live-task-row v2-today-task-row ${item.unread ? 'is-unread' : 'is-read'}`}
+                  data-testid={`v2-emp-today-task-${item.session_id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onSelectSession) {
+                      onSelectSession(item.session_id, emp.member_post_id, item.session);
+                    } else if (onSelectTask) {
+                      onSelectTask(item.session_id, emp.member_post_id);
+                    } else {
+                      onSelectEmployee(emp.member_post_id);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.stopPropagation();
+                    }
+                  }}
+                >
+                  <div className="v2-live-task-top">
+                    <span
+                      className={`v2-today-dot ${item.unread ? 'is-unread' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span className="v2-live-task-title" title={item.title}>
+                      {item.title}
+                    </span>
+                  </div>
+                  <div className="v2-live-task-tags">
+                    {nonDefaultSrcLabel ? (
+                      <span className={`v2-src-tag ${tagMod}`}>
+                        {glyph ? (
+                          <span className="v2-src-glyph" aria-hidden="true">
+                            {glyph}
+                          </span>
+                        ) : null}
+                        <span>{nonDefaultSrcLabel}</span>
+                      </span>
+                    ) : null}
+                    {clockStr ? <span className="v2-today-clock">{clockStr}</span> : null}
+                  </div>
+                </button>
+              );
+            })}
+            {todayOverflowCount > 0 ? (
+              <button
+                type="button"
+                className="v2-live-task-more"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectEmployee(emp.member_post_id);
+                }}
+              >
+                <span>{t('osV2.l1.overflowMoreTasks', { n: todayOverflowCount })}</span>
+                <span className="v2-live-task-chev" aria-hidden="true">
+                  ›
+                </span>
+              </button>
+            ) : null}
+          </div>
         ) : desc ? (
           <div className="v2-emp-desc" title={desc}>
             {desc}
@@ -641,14 +715,24 @@ export default function OsV2EmployeeSpace({
 
         <div className="v2-emp-foot">
           <span className="v2-emp-foot-l" data-testid={`v2-emp-foot-${emp.member_post_id}`}>
-            {isActiveDesk
-              ? buildActiveFooterLeft(emp, empSessions, total)
-              : total > 0
-                ? t('osV2.l1.totalSessionsOnly', { total })
-                : t('osV2.l1.noSessionsYet')}
+            {total > 0
+              ? t('osV2.l1.totalSessionsOnly', { total })
+              : t('osV2.l1.noSessionsYet')}
           </span>
-          <span className={`v2-emp-foot-r ${isActiveDesk ? 'is-live' : ''}`}>
-            {latestMs > 0 ? shortAge(latestMs) : '—'}
+          <span
+            className={`v2-emp-foot-r ${
+              bucket === 'decision'
+                ? 'is-amber'
+                : bucket === 'running'
+                  ? 'is-live'
+                  : ''
+            }`}
+          >
+            {isTodayDesk && latestTodayTs > 0
+              ? formatClockHm(latestTodayTs)
+              : latestMs > 0
+                ? shortAge(latestMs)
+                : '—'}
           </span>
         </div>
       </div>
@@ -656,7 +740,7 @@ export default function OsV2EmployeeSpace({
   };
 
   return (
-    <div className="v2-container" data-testid="v2-l1-employee-space">
+    <div className="v2-container v2-container--l1" data-testid="v2-l1-employee-space">
       <div className="v2-l1-toolbar">
         <div className="v2-l1-filter-left">
           <div className="v2-l1-seg" role="tablist" aria-label="Employee status filter">
@@ -709,7 +793,7 @@ export default function OsV2EmployeeSpace({
         </div>
 
         <div className="v2-l1-actions">
-          <div className="v2-inline-search">
+          <div className="v2-inline-search v2-inline-search--slim">
             <Search size={13} strokeWidth={1.6} className="v2-inline-search-icon" />
             <input
               type="text"
@@ -722,7 +806,7 @@ export default function OsV2EmployeeSpace({
 
           <button
             type="button"
-            className="v2-btn"
+            className="v2-btn v2-btn--compact"
             data-testid="v2-l1-independent-btn"
             onClick={onOpenIndependent}
           >
@@ -732,7 +816,7 @@ export default function OsV2EmployeeSpace({
 
           <button
             type="button"
-            className="v2-btn primary"
+            className="v2-btn primary v2-btn--compact"
             data-testid="v2-l1-new-employee-btn"
             onClick={onCreateEmployee}
           >
@@ -770,35 +854,26 @@ export default function OsV2EmployeeSpace({
         </div>
       ) : (
         <div data-testid="v2-l1-grid">
+          {/* 第一层：待拍板与运转中 */}
           {activeEmployees.length > 0 ? (
             <section data-testid="v2-l1-active-section">
               <div className="v2-l1-sec-hd">
                 <div className="v2-l1-sec-title" data-testid="v2-l1-active-section-title">
                   <span
                     className={`v2-dot ${
-                      activeZoneDecisionCount > 0 && activeZoneTaskCount === activeZoneDecisionCount
-                        ? 'amber'
-                        : 'green'
+                      activeDecisionEmpCount > 0 && activeRunningEmpCount === 0 ? 'amber' : 'green'
                     }`}
                   />
                   <span>
-                    {activeZoneDecisionCount > 0
-                      ? t('osV2.l1.sectionActiveWithDecision', {
-                          employees: activeEmployees.length,
-                          tasks: activeZoneTaskCount,
-                          decisions: activeZoneDecisionCount,
-                        })
-                      : t('osV2.l1.sectionActive', {
-                          employees: activeEmployees.length,
-                          tasks: activeZoneTaskCount,
-                        })}
+                    {t('osV2.l1.sectionActive', { employees: activeEmployees.length })}
                   </span>
                 </div>
-                {activeZoneSourceMeta ? (
-                  <div className="v2-l1-sec-meta" data-testid="v2-l1-active-section-meta">
-                    {activeZoneSourceMeta}
-                  </div>
-                ) : null}
+                <div className="v2-l1-sec-meta" data-testid="v2-l1-active-section-meta">
+                  {t('osV2.l1.sectionActiveSummary', {
+                    decisions: activeDecisionEmpCount,
+                    running: activeRunningEmpCount,
+                  })}
+                </div>
               </div>
 
               <div className="v2-emp-grid" data-testid="v2-l1-active-grid">
@@ -807,19 +882,64 @@ export default function OsV2EmployeeSpace({
             </section>
           ) : null}
 
-          {standbyEmployees.length > 0 ? (
-            <section data-testid="v2-l1-standby-section">
+          {/* 第二层：今日已交付（默认精选前 4 位 + 居中玻璃展开胶囊） */}
+          {todayEmployees.length > 0 ? (
+            <section data-testid="v2-l1-today-section">
               <div
                 className={`v2-l1-sec-hd ${activeEmployees.length > 0 ? 'is-standby' : ''}`}
               >
-                <div className="v2-l1-sec-title is-muted" data-testid="v2-l1-standby-section-title">
-                  <span>{t('osV2.l1.sectionStandby', { count: standbyEmployees.length })}</span>
+                <div className="v2-l1-sec-title" data-testid="v2-l1-today-section-title">
+                  <span className="v2-dot receipt" />
+                  <span>{t('osV2.l1.sectionToday', { count: todayEmployees.length })}</span>
                 </div>
-                <div className="v2-l1-sec-meta" data-testid="v2-l1-standby-section-meta">
-                  {t('osV2.l1.sectionStandbyMeta', {
-                    recent: standbyRecentCount,
-                    zero: standbyZeroCount,
-                  })}
+                <div className="v2-l1-sec-meta">{t('osV2.l1.sectionTodayMeta')}</div>
+              </div>
+
+              <div className="v2-emp-grid" data-testid="v2-l1-today-grid">
+                {visibleTodayEmployees.map(renderEmployeeCard)}
+              </div>
+
+              {todayEmployees.length > DEFAULT_TODAY_EMPLOYEES_SHOWN &&
+              filter !== 'today' &&
+              query.trim().length === 0 ? (
+                <div className="v2-l1-today-expand-wrap">
+                  <button
+                    type="button"
+                    className="v2-l1-today-expand-btn"
+                    data-testid="v2-l1-today-expand-btn"
+                    onClick={() => setTodayExpanded((v) => !v)}
+                  >
+                    <span>
+                      {todayExpanded
+                        ? t('osV2.l1.collapseTodayRest', {
+                            n: todayEmployees.length - DEFAULT_TODAY_EMPLOYEES_SHOWN,
+                          })
+                        : t('osV2.l1.expandTodayRest', { n: hiddenTodayCount })}
+                    </span>
+                    {todayExpanded ? (
+                      <ChevronUp size={13} strokeWidth={1.9} />
+                    ) : (
+                      <ChevronDown size={13} strokeWidth={1.9} />
+                    )}
+                  </button>
+                </div>
+              ) : null}
+            </section>
+          ) : null}
+
+          {/* 第三层：待命与更早（静默名片，零噪音徽标） */}
+          {standbyEmployees.length > 0 ? (
+            <section data-testid="v2-l1-standby-section">
+              <div
+                className={`v2-l1-sec-hd ${
+                  activeEmployees.length > 0 || todayEmployees.length > 0 ? 'is-standby' : ''
+                }`}
+              >
+                <div
+                  className="v2-l1-sec-title is-muted"
+                  data-testid="v2-l1-standby-section-title"
+                >
+                  <span>{t('osV2.l1.sectionStandby', { count: standbyEmployees.length })}</span>
                 </div>
               </div>
 

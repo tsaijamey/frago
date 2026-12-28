@@ -65,19 +65,19 @@ export default function OsV2TodoScheduleSpace({
       {activeTab === 'overview' ? (
         <div className="v2-todo-overview-grid" data-testid="v2-ts-overview-grid">
           <div className="v2-space-host">
-            <TodoPage />
+            <TodoPage compactInV2 />
           </div>
           <div className="v2-space-host">
-            <SchedulePage />
+            <SchedulePage compactInV2 />
           </div>
         </div>
       ) : activeTab === 'todos' ? (
         <div className="v2-space-host">
-          <TodoPage />
+          <TodoPage compactInV2 />
         </div>
       ) : (
         <div className="v2-space-host">
-          <SchedulePage />
+          <SchedulePage compactInV2 />
         </div>
       )}
     </div>

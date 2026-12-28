@@ -57,6 +57,7 @@ const PAGE_SEGMENT: Record<PageType, string> = {
 /** 某一段后面再跟一个编号时，落到哪一页。 */
 const DETAIL_PAGE: Record<string, PageType> = {
   sessions: 'session_workbench',
+  employees: 'employees',
   friends: 'whisper',
   whisper: 'whisper',
   assist: 'vibe_teaming',
@@ -106,6 +107,7 @@ const LIST_PAGE: Record<string, PageType> = (() => {
     if (
       DETAIL_PAGE[segment] === page &&
       segment !== 'sessions' &&
+      segment !== 'employees' &&
       segment !== 'friends' &&
       segment !== 'assist'
     ) {

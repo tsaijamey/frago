@@ -88,9 +88,19 @@ describe('parsePath', () => {
     expect(parsePath('#/teaming')).toEqual({ page: 'vibe_teaming', id: null });
   });
 
-  it('员工页有自己的 /employees；远程协助的旧别名仍然只落远程协助页', () => {
+  it('员工页有自己的 /employees 与单员工 L2 深链 /employees/<id>；远程协助的旧别名仍然只落远程协助页', () => {
     expect(pathForPage('employees')).toBe('/employees');
+    expect(pathForPage('employees', 'frago-developer')).toBe('/employees/frago-developer');
+    expect(pathForPage('employees', '__independent__')).toBe('/employees/__independent__');
     expect(parsePath('#/employees')).toEqual({ page: 'employees', id: null });
+    expect(parsePath('#/employees/frago-developer')).toEqual({
+      page: 'employees',
+      id: 'frago-developer',
+    });
+    expect(parsePath('#/employees/__independent__')).toEqual({
+      page: 'employees',
+      id: '__independent__',
+    });
     expect(parsePath('#/teams')).toEqual({ page: 'vibe_teaming', id: null });
   });
 

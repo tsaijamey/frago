@@ -48,6 +48,8 @@ export interface PageSlice {
   currentProjectId: string | null;
   currentTodoId: string | null;
   currentScheduleId: string | null;
+  /** 员工页（OS 2.0 L2 看板）当前查看的员工编号或 `__independent__`，支持 #/employees/<id> 刷新与前进后退保真。 */
+  currentEmployeeId: string | null;
   /** 好友页当前查看的通道编号（切页与双壳切换保留上下文，与 #/friends/<channel_id> 对齐）。 */
   currentWhisperChannelId: string | null;
   /** 远程协助当前查看的协助码（支持 #/assist/<code> 刷新还原与双壳切换保真）。 */
@@ -109,6 +111,7 @@ function idFields(page: PageType, id?: string | null) {
     currentTodoId: page === 'todo_detail' ? id ?? null : null,
     currentScheduleId: page === 'schedule_detail' ? id ?? null : null,
     currentRecipeAppId: page === 'recipe_app' ? id ?? null : null,
+    currentEmployeeId: page === 'employees' ? id ?? null : null,
   };
 }
 
@@ -118,6 +121,7 @@ export function activeRouteId(
     PageSlice,
     | 'currentPage'
     | 'workbenchSessionId'
+    | 'currentEmployeeId'
     | 'currentTaskId'
     | 'currentRecipeName'
     | 'currentProjectId'
@@ -131,6 +135,8 @@ export function activeRouteId(
   switch (state.currentPage) {
     case 'session_workbench':
       return state.workbenchSessionId;
+    case 'employees':
+      return state.currentEmployeeId;
     case 'whisper':
       return state.currentWhisperChannelId;
     case 'vibe_teaming':

@@ -1,16 +1,21 @@
 /**
- * OsV2EmployeeMultiTaskCanvas — L2 单员工多任务自适应平铺画布（亦承接独立会话列表）。
+ * OsV2EmployeeMultiTaskCanvas — 新版主从架构 L2 单员工看板（亦承接独立会话列表）。
  *
- * 严格落实：
- * - P1-3: 复用 `useEmployeeSessions(memberPostId, 'all', 20)` + 合并实时 `workbenchSessions`；
- *   空列自适应收敛（3 列均分 / 2 列 50:50 + 空列灰标 / 仅 1 列展开为 3 列网格 + 分页加载更多 / 0 会话空态）；
- * - PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1:
- *   1) 移除冗余 `fallbackLaunch`，统一由 `OsV2Shell` 注入按 `handle` 索引的多槽位 `launchSlots`；
- *   2) 左栏「运转中」列顶部渲染多槽位启动占位卡（进行中 3 步进度条 + 活体保活提示 + 失败原位「放弃/编辑重发」）；
- *   3) 复用 1.0 统一生命周期判定，左栏下方单设「异常与中断 · 不归入已完成」分组（有异常才渲染，随 24h/全部过滤，超 5 条默认折叠展开其余），右侧「已完成」零混入。
+ * 严格落实 PM-RELEASE-20261228-OS2-MENU-CREW-L2-1 模块三与 03 号修订报告：
+ * - 统一 1680px 断点嵌入双形态班底视野轨（宽屏 228px / 1440 紧凑态 64px，与 L3 1:1 零跳变）；
+ * - 彻底废弃 50:50 平权两列与空列 `Running 0` 灰标；采用约 73% : 27% 非对称主从布局：
+ *   1) 左宽主舞台 =「眼下与今天」：
+ *      - 待拍板就地直接展开（OsV2InlineDecisionCard），多条并发采用「第 1 条全展开 + 第 2–N 条紧凑队列条点击切换」手风琴模式；
+ *      - 运转中（含多槽位启动占位卡）：0 条时彻底隐藏，零空占位；
+ *      - 异常与中断（条件独立区，不归入今日交付或历史，保持 >5 条折叠展开能力）；
+ *      - 今日已交付：单一玻璃纸片容器 + 细分割线，未读青点优先 + 当天钟点倒序，附 1 行交付摘要，清零重复 Completed/你安排的/引擎名；
+ *   2) 右窄副轨 =「历史清单（昨天与更早）」：
+ *      - 低对比亚光无行级边框紧凑清单，按日期轻分组（昨天 / 近 3 天 / 更早），max-height 自适应长短历史零空黑盒；
+ *      - 严格保留顶栏 `24h | 全部 N` 时间窗切换（实时联动右历史清单与局域筛选框 `筛选任务…`）；
+ *      - 编辑岗位降为第一档纯图标 `🎚`，`+ 新建` 弹出 OS 2.0 精简 `NewSessionModal`（`compactInV2`）。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -23,7 +28,7 @@ import {
   Search,
   SlidersHorizontal,
 } from 'lucide-react';
-import type { EmployeePost } from '@/hooks/useEmployees';
+import type { EmployeePost, EmployeeWorkSource } from '@/hooks/useEmployees';
 import { useEmployeeSessions } from '@/hooks/useEmployeeSessions';
 import { useProjectedSessionList } from '@/hooks/useOptimisticSessionProjection';
 import {
@@ -33,17 +38,24 @@ import {
 } from '@/hooks/useWorkbenchSessions';
 import type { PendingLaunch } from '@/hooks/useAgentClients';
 import type { SessionLaunch } from '@/hooks/useSessionLaunch';
+import type { EmployeeModalQueueItem } from '@/utils/employeeModalQueue';
 import NewSessionModal, { type NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
 import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import { shortAge } from '@/components/sessionWorkbench/SessionItem';
+import { useUIStore } from '@/stores/uiStore';
 import { OsV2LaunchPlaceholderCard } from './OsV2LaunchUI';
+import OsV2InlineDecisionCard from './OsV2InlineDecisionCard';
 import {
   L2_ABNORMAL_COLLAPSE_LIMIT,
   cleanV2SessionTitle,
+  formatClockHm,
+  formatMonthDay,
+  getSessionDeliveryTs,
   isV2SessionAborted,
   isV2SessionRunning,
-  partitionL2Columns,
-  type L2ColumnKey,
+  partitionL2MasterDetail,
+  type L2HistoryGroup,
+  type TodayDeliveredItem,
 } from './osV2Logic';
 
 export interface OsV2EmployeeMultiTaskCanvasProps {
@@ -53,6 +65,16 @@ export interface OsV2EmployeeMultiTaskCanvasProps {
   workbenchSessions: WorkbenchSession[];
   /** 归属本视图（当前员工或独立会话）的多槽位启动状态（由 OsV2Shell 托管）。 */
   launchSlots?: SessionLaunch[];
+  /** 浏览器本地阅读水位线（用于派生今日已交付未读青点，严守零第二真源）。 */
+  viewedAtBySessionId?: Readonly<Record<string, number>>;
+  /** 外层 modalQueue 已缓存的待拍板解析条目，用于 0ms 就地展开。 */
+  modalQueueItems?: readonly EmployeeModalQueueItem[];
+  /** 嵌入 L2 左侧的双形态班底视野轨插槽。 */
+  crewRail?: ReactNode;
+  /** 班底视野轨当前是否为 64px 微轨紧凑态。 */
+  crewRailCompact?: boolean;
+  /** 用户在 <1680px 下是否手动强展了 228px 班底轨（用于自动微收右历史轨防溢出）。 */
+  crewRailWideForced?: boolean;
   onSelectSession: (sessionId: string, session?: WorkbenchSession) => void;
   /** 由 OsV2Shell 托管的启动认领入口。 */
   onBeginLaunch?: (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => void;
@@ -68,12 +90,46 @@ export interface OsV2EmployeeMultiTaskCanvasProps {
   onEditEmployee?: (emp: EmployeePost) => void;
   onChangeAvatar?: (emp: EmployeePost) => void;
   onSessionsChanged?: () => void;
+  onDecisionSubmitted?: (sessionId: string) => void;
+}
+
+function sourceTagModifier(workSource: EmployeeWorkSource): string {
+  switch (workSource) {
+    case 'dispatch':
+      return 'is-collab';
+    case 'channel':
+      return 'is-channel';
+    case 'schedule':
+      return 'is-schedule';
+    case 'clone':
+      return 'is-sub';
+    default:
+      return 'is-human';
+  }
+}
+
+function sourceTagGlyph(workSource: EmployeeWorkSource): string | null {
+  switch (workSource) {
+    case 'dispatch':
+      return '↳';
+    case 'channel':
+      return '◎';
+    case 'schedule':
+      return '◷';
+    default:
+      return null;
+  }
 }
 
 export default function OsV2EmployeeMultiTaskCanvas({
   employee,
   workbenchSessions,
   launchSlots = [],
+  viewedAtBySessionId,
+  modalQueueItems = [],
+  crewRail = null,
+  crewRailCompact = false,
+  crewRailWideForced = false,
   onSelectSession,
   onBeginLaunch,
   onOpenLaunchedSession,
@@ -84,18 +140,22 @@ export default function OsV2EmployeeMultiTaskCanvas({
   onEditEmployee,
   onChangeAvatar,
   onSessionsChanged,
+  onDecisionSubmitted,
 }: OsV2EmployeeMultiTaskCanvasProps) {
   const { t } = useTranslation();
+  const showToast = useUIStore((s) => s.showToast);
   const empSessions = useEmployeeSessions(employee?.member_post_id ?? null, 'all', 20);
   const [timeWindow, setTimeWindow] = useState<'all' | '24h'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [creating, setCreating] = useState(false);
   const [retryDraft, setRetryDraft] = useState<NewSessionDraft | null>(null);
   const [abnormalExpanded, setAbnormalExpanded] = useState(false);
+  const [expandedDecisionId, setExpandedDecisionId] = useState<string | null>(null);
 
-  // 切换员工或时间窗时恢复默认折叠态（超 5 条折叠）
+  // 切换员工或时间窗时重置折叠与展开游标
   useEffect(() => {
     setAbnormalExpanded(false);
+    setExpandedDecisionId(null);
   }, [employee?.member_post_id, timeWindow]);
 
   useEffect(() => {
@@ -117,7 +177,7 @@ export default function OsV2EmployeeMultiTaskCanvas({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [creating]);
 
-  // 合并员工分页会话与全局实时快照（保证刚发起的新任务与轻本体乐观态立刻可见）
+  // 合并员工分页会话与全局实时快照
   const rawMergedSessions = useMemo(() => {
     const map = new Map<string, WorkbenchSession>();
     if (employee) {
@@ -133,155 +193,166 @@ export default function OsV2EmployeeMultiTaskCanvas({
 
   const projectedMergedSessions = useProjectedSessionList(rawMergedSessions);
 
-  const mergedSessions = useMemo(
-    () =>
-      [...projectedMergedSessions].sort((a, b) => {
-        const aRun = isV2SessionRunning(a) ? 1 : 0;
-        const bRun = isV2SessionRunning(b) ? 1 : 0;
-        if (aRun !== bRun) return bRun - aRun;
-        return activityTs(b) - activityTs(a);
-      }),
-    [projectedMergedSessions]
-  );
-
   const visibleSessions = useMemo(() => {
     const cutoff = Date.now() - TODAY_WINDOW_MS;
     const q = searchQuery.trim().toLowerCase();
-    return mergedSessions.filter((s) => {
+    return projectedMergedSessions.filter((s) => {
       if (timeWindow === '24h' && !isV2SessionRunning(s) && activityTs(s) < cutoff) {
         return false;
       }
       if (!q) return true;
-      return cleanV2SessionTitle(s).toLowerCase().includes(q);
+      const title = cleanV2SessionTitle(s).toLowerCase();
+      const digest = (s.digest_done || s.digest_stuck || '').toLowerCase();
+      return title.includes(q) || digest.includes(q);
     });
-  }, [mergedSessions, timeWindow, searchQuery]);
+  }, [projectedMergedSessions, timeWindow, searchQuery]);
 
-  const partition = useMemo(
-    () => partitionL2Columns(visibleSessions, { activeLaunchCount: launchSlots.length }),
-    [visibleSessions, launchSlots.length]
+  const masterDetail = useMemo(
+    () =>
+      partitionL2MasterDetail(visibleSessions, {
+        activeLaunchCount: launchSlots.length,
+        viewedAtBySessionId,
+      }),
+    [visibleSessions, launchSlots.length, viewedAtBySessionId]
   );
 
-  const visibleAbnormal = useMemo(() => {
-    if (abnormalExpanded || partition.abnormal.length <= L2_ABNORMAL_COLLAPSE_LIMIT) {
-      return partition.abnormal;
+  // 多待拍板手风琴：当前展开项始终合法，确认一条后自动顶升下一条
+  const activeExpandedDecisionId = useMemo(() => {
+    if (masterDetail.decision.length === 0) return null;
+    if (
+      expandedDecisionId &&
+      masterDetail.decision.some((s) => s.session_id === expandedDecisionId)
+    ) {
+      return expandedDecisionId;
     }
-    return partition.abnormal.slice(0, L2_ABNORMAL_COLLAPSE_LIMIT);
-  }, [partition.abnormal, abnormalExpanded]);
+    return masterDetail.decision[0].session_id;
+  }, [masterDetail.decision, expandedDecisionId]);
 
-  const hiddenAbnormalCount = Math.max(0, partition.abnormal.length - visibleAbnormal.length);
+  const modalItemBySessionId = useMemo(() => {
+    const map = new Map<string, EmployeeModalQueueItem>();
+    for (const item of modalQueueItems) {
+      map.set(item.sessionId, item);
+    }
+    return map;
+  }, [modalQueueItems]);
 
-  const colLabel = (key: L2ColumnKey): string => {
-    if (key === 'decision') return t('osV2.l2.colDecision');
-    if (key === 'running') return t('osV2.l2.colRunning');
-    return t('osV2.l2.colCompleted');
-  };
+  const visibleAbnormal = useMemo(() => {
+    if (abnormalExpanded || masterDetail.abnormal.length <= L2_ABNORMAL_COLLAPSE_LIMIT) {
+      return masterDetail.abnormal;
+    }
+    return masterDetail.abnormal.slice(0, L2_ABNORMAL_COLLAPSE_LIMIT);
+  }, [masterDetail.abnormal, abnormalExpanded]);
 
-  const colDotClass = (key: L2ColumnKey): string => {
-    if (key === 'decision') return 'amber';
-    if (key === 'running') return 'green';
-    return 'muted';
-  };
+  const hiddenAbnormalCount = Math.max(0, masterDetail.abnormal.length - visibleAbnormal.length);
+  const unreadTodayCount = masterDetail.todayDelivered.filter((x) => x.unread).length;
+  const totalSessionsCount = employee
+    ? Math.max(empSessions.total, projectedMergedSessions.length)
+    : projectedMergedSessions.length;
+  const runningTotal = launchSlots.length + masterDetail.running.length;
 
-  const renderSourceTags = (s: WorkbenchSession) => {
-    const callerLabel = s.caller_employee_title || s.caller_employee_id;
-    const workSource = s.work_source ?? null;
-    const sourceLabel =
-      (s.work_source_label || '').trim() ||
-      (callerLabel ? t('osV2.l2.crossCallFrom', { caller: callerLabel }) : '');
-    const sourceMod =
-      workSource === 'dispatch'
-        ? 'is-collab'
-        : workSource === 'channel'
-          ? 'is-channel'
-          : workSource === 'schedule'
-            ? 'is-schedule'
-            : workSource === 'clone'
-              ? 'is-sub'
-              : callerLabel
-                ? 'is-collab'
-                : 'is-human';
-    const sourceGlyph =
-      workSource === 'dispatch' || (!workSource && callerLabel)
-        ? '↳'
-        : workSource === 'channel'
-          ? '◎'
-          : workSource === 'schedule'
-            ? '◷'
-            : null;
-    const collabCount = s.running_collab_count ?? 0;
-    const workerCount = s.running_worker_count ?? 0;
-
+  /** 非默认来源微标：隐藏默认基线 `human`（你安排的），只呈现跨岗/渠道/定时/分身。 */
+  const renderNonDefaultSourceTag = (item: {
+    work_source?: EmployeeWorkSource | null;
+    work_source_label?: string | null;
+    caller_employee_title?: string | null;
+    caller_employee_id?: string | null;
+    channel_label?: string | null;
+    clone_label?: string | null;
+  }) => {
+    const src = item.work_source ?? 'human';
+    if (src === 'human') return null;
+    const callerLabel = item.caller_employee_title || item.caller_employee_id;
+    const label =
+      src === 'clone' && item.clone_label
+        ? `${t('osV2.l1.sourceTag.clone')} · ${item.clone_label}`
+        : (item.work_source_label || '').trim() ||
+          (src === 'dispatch' && callerLabel
+            ? t('osV2.l2.crossCallFrom', { caller: callerLabel })
+            : src === 'channel' && item.channel_label
+              ? item.channel_label
+              : t(`osV2.l1.sourceTag.${src}`));
+    if (!label) return null;
+    const glyph = sourceTagGlyph(src);
     return (
-      <>
-        {sourceLabel ? (
-          <span className={`v2-src-tag ${sourceMod}`}>
-            {workSource === 'clone' ? (
-              <span className="v2-sub-dot" aria-hidden="true" />
-            ) : sourceGlyph ? (
-              <span className="v2-src-glyph" aria-hidden="true">
-                {sourceGlyph}
-              </span>
-            ) : null}
-            <span>{sourceLabel}</span>
+      <span className={`v2-src-tag ${sourceTagModifier(src)}`}>
+        {src === 'clone' ? (
+          <span className="v2-sub-dot" aria-hidden="true" />
+        ) : glyph ? (
+          <span className="v2-src-glyph" aria-hidden="true">
+            {glyph}
           </span>
         ) : null}
-
-        {collabCount > 0 ? (
-          <span className="v2-src-tag is-sub">
-            <span className="v2-sub-dot" aria-hidden="true" />
-            <span>{t('osV2.l1.subCollab', { n: collabCount })}</span>
-          </span>
-        ) : null}
-
-        {workerCount > 0 ? (
-          <span className="v2-src-tag is-sub">
-            <span className="v2-sub-dot" aria-hidden="true" />
-            <span>{t('osV2.l1.subWorker', { n: workerCount })}</span>
-          </span>
-        ) : null}
-      </>
+        <span>{label}</span>
+      </span>
     );
   };
 
-  const renderTaskCard = (s: WorkbenchSession, colKey: L2ColumnKey) => {
+  /** 历史轻清单右侧极简来源短词（仅非默认来源才显示，如 协同 / 飞书 / 定时）。 */
+  const resolveHistoryShortSource = (s: WorkbenchSession): string | null => {
+    if (s.work_source === 'dispatch' || s.caller_employee_id || s.caller_employee_title) {
+      return t('osV2.l2.historySrcCollab');
+    }
+    if (s.work_source === 'channel' || s.channel_label) {
+      return (s.channel_label || '').replace(/群$/, '') || t('osV2.l2.historySrcChannel');
+    }
+    if (s.work_source === 'schedule' || s.schedule_id) {
+      return t('osV2.l2.historySrcSchedule');
+    }
+    if (s.work_source === 'clone' || (s.clone_depth ?? 0) >= 1) {
+      return t('osV2.l2.historySrcClone');
+    }
+    return null;
+  };
+
+  const handleDecisionLater = (sid: string) => {
+    if (masterDetail.decision.length > 1) {
+      const idx = masterDetail.decision.findIndex((s) => s.session_id === sid);
+      const next = masterDetail.decision[(idx + 1) % masterDetail.decision.length];
+      if (next) setExpandedDecisionId(next.session_id);
+    } else {
+      showToast(t('osV2.l2.decisionLaterDone'), 'info');
+    }
+  };
+
+  const renderRunningRow = (s: WorkbenchSession) => {
     const title = cleanV2SessionTitle(s);
+    const collabCount = s.running_collab_count ?? 0;
+    const workerCount = s.running_worker_count ?? 0;
 
     return (
       <button
         key={s.session_id}
         type="button"
-        className={`v2-tile is-clickable v2-task-card ${
-          colKey === 'decision' ? 'is-decision' : colKey === 'running' ? 'is-running' : ''
-        }`}
+        className="v2-l2-run-card"
         data-testid={`v2-l2-task-${s.session_id}`}
         onClick={() => onSelectSession(s.session_id, s)}
       >
-        <div className="v2-task-title" title={title}>
-          {title}
+        <div className="v2-l2-run-l">
+          <span className="v2-dot green" aria-hidden="true" />
+          <div className="v2-l2-run-body">
+            <div className="v2-l2-run-title" title={title}>
+              {title}
+            </div>
+            <div className="v2-l2-run-tags">
+              {renderNonDefaultSourceTag(s)}
+              {collabCount > 0 ? (
+                <span className="v2-src-tag is-sub">
+                  <span className="v2-sub-dot" aria-hidden="true" />
+                  <span>{t('osV2.l1.subCollab', { n: collabCount })}</span>
+                </span>
+              ) : null}
+              {workerCount > 0 ? (
+                <span className="v2-src-tag is-sub">
+                  <span className="v2-sub-dot" aria-hidden="true" />
+                  <span>{t('osV2.l1.subWorker', { n: workerCount })}</span>
+                </span>
+              ) : null}
+            </div>
+          </div>
         </div>
-
-        <div className="v2-task-meta-row">
-          {colKey === 'decision' ? (
-            <span className="v2-badge amber">
-              <span className="v2-dot amber" />
-              {t('osV2.l2.colDecision')}
-            </span>
-          ) : colKey === 'running' ? (
-            <span className="v2-badge green">
-              <span className="v2-dot green" />
-              {t('osV2.l2.colRunning')}
-            </span>
-          ) : (
-            <span className="v2-badge">{t('osV2.l2.colCompleted')}</span>
-          )}
-          {renderSourceTags(s)}
-        </div>
-
-        <div className="v2-task-foot">
-          <span className="mono" style={{ opacity: 0.72 }}>
-            {s.family || 'session'}
-          </span>
-          <span>{shortAge(activityTs(s))}</span>
+        <div className="v2-l2-run-r">
+          <span className="v2-l2-run-age">{shortAge(activityTs(s))}</span>
+          <ChevronRight size={14} strokeWidth={1.8} style={{ opacity: 0.6 }} />
         </div>
       </button>
     );
@@ -317,15 +388,12 @@ export default function OsV2EmployeeMultiTaskCanvas({
             <span className="v2-dot danger" />
             {aborted ? t('osV2.abort.badgeAborted') : t('osV2.abort.badgeError')}
           </span>
-          {renderSourceTags(s)}
+          {renderNonDefaultSourceTag(s)}
         </div>
 
         <div className="v2-l2-abort-desc">{reasonText}</div>
 
         <div className="v2-task-foot">
-          <span className="mono" style={{ opacity: 0.78 }}>
-            {s.family || 'session'}
-          </span>
           <span className="v2-l2-resume-link">
             <span>{aborted ? t('osV2.abort.resumeCta') : t('osV2.abort.retryCta')}</span>
             <ChevronRight size={13} strokeWidth={2} />
@@ -335,111 +403,55 @@ export default function OsV2EmployeeMultiTaskCanvas({
     );
   };
 
-  const renderRunningColumnContent = () => {
-    const runningTotal = launchSlots.length + partition.running.length;
+  const renderTodayRow = (item: TodayDeliveredItem) => {
+    const clockStr = formatClockHm(item.deliveryTs);
     return (
-      <>
-        {runningTotal > 0 ? (
-          <>
-            <div className="v2-col-head">
-              <span className="v2-col-title">
-                <span className="v2-dot green" />
-                <span>{t('osV2.l2.colRunning')}</span>
-              </span>
-              <span className="v2-col-count" data-testid="v2-l2-running-count">
-                {runningTotal}
-              </span>
-            </div>
-            <div className="v2-task-stack">
-              {launchSlots.map((slot) => (
-                <OsV2LaunchPlaceholderCard
-                  key={slot.handle}
-                  launch={slot}
-                  onOpenSession={(sid, item) => {
-                    if (onOpenLaunchedSession) {
-                      onOpenLaunchedSession(sid, item);
-                    } else {
-                      onSelectSession(sid);
-                    }
-                  }}
-                  onEditRetry={(item) => {
-                    if (onEditRetryLaunch) {
-                      onEditRetryLaunch(item);
-                    } else {
-                      setRetryDraft(
-                        item.draft ?? {
-                          text: item.text,
-                          images: [],
-                          documents: [],
-                          cwd: item.cwd,
-                        }
-                      );
-                      onDismissLaunch?.(item.handle);
-                      setCreating(true);
-                    }
-                  }}
-                  onDismiss={(handle) => onDismissLaunch?.(handle)}
-                />
-              ))}
-              {partition.running.map((s) => renderTaskCard(s, 'running'))}
-            </div>
-          </>
-        ) : null}
-
-        {partition.abnormal.length > 0 ? (
-          <div
-            className={runningTotal > 0 ? 'v2-col-sec-gap' : ''}
-            data-testid="v2-l2-aborted-section"
-          >
-            <div className="v2-col-head is-danger">
-              <span className="v2-col-title is-danger">
-                <span className="v2-dot danger" />
-                <span>{t('osV2.l2.colAbnormal')}</span>
-                <span className="v2-col-note">· {t('osV2.l2.colAbnormalNote')}</span>
-              </span>
-              <span className="v2-col-count is-danger" data-testid="v2-l2-abnormal-count">
-                {partition.abnormal.length}
-              </span>
-            </div>
-            <div className="v2-task-stack">
-              {visibleAbnormal.map((s) => renderAbnormalCard(s))}
-            </div>
-            {partition.abnormal.length > L2_ABNORMAL_COLLAPSE_LIMIT ? (
-              <button
-                type="button"
-                className="v2-abnormal-toggle-btn"
-                data-testid="v2-l2-abnormal-toggle"
-                onClick={() => setAbnormalExpanded((v) => !v)}
-              >
-                {abnormalExpanded ? (
-                  <>
-                    <ChevronUp size={13} strokeWidth={2} />
-                    <span>{t('osV2.l2.collapseAbnormal')}</span>
-                  </>
-                ) : (
-                  <>
-                    <ChevronDown size={13} strokeWidth={2} />
-                    <span>{t('osV2.l2.expandAbnormal', { n: hiddenAbnormalCount })}</span>
-                  </>
-                )}
-              </button>
-            ) : null}
+      <button
+        key={item.session_id}
+        type="button"
+        className={`v2-l2-today-row${item.unread ? ' is-unread' : ' is-read'}`}
+        data-testid={`v2-l2-today-task-${item.session_id}`}
+        data-unread={item.unread ? 'true' : 'false'}
+        onClick={() => onSelectSession(item.session_id, item.session ?? undefined)}
+      >
+        <span className="v2-l2-today-dot" aria-hidden="true" />
+        <div className="v2-l2-today-main">
+          <div className="v2-l2-today-r1">
+            <span className="v2-l2-today-title" title={item.title}>
+              {item.title}
+            </span>
+            {renderNonDefaultSourceTag(item)}
           </div>
-        ) : null}
-      </>
+          {item.summary ? (
+            <div className="v2-l2-today-sum" title={item.summary}>
+              {item.summary}
+            </div>
+          ) : null}
+        </div>
+        <div className="v2-l2-today-r">
+          {clockStr ? <span className="v2-l2-today-time">{clockStr}</span> : null}
+          <span className="v2-l2-today-chev" aria-hidden="true">
+            ›
+          </span>
+        </div>
+      </button>
     );
+  };
+
+  const formatHistoryGroupTitle = (grp: L2HistoryGroup): string => {
+    if (grp.kind === 'yesterday') {
+      return t('osV2.l2.historyGroupYesterday', { date: grp.dateLabel });
+    }
+    if (grp.kind === 'date') return grp.dateLabel;
+    return t('osV2.l2.historyGroupEarlier');
   };
 
   const roleDesc = employee ? (employee.description || employee.work_scope || '').trim() : '';
 
-  return (
-    <div
-      className="v2-container"
-      data-testid={employee ? 'v2-l2-employee-canvas' : 'v2-l2-independent-canvas'}
-      data-layout-mode={partition.layoutMode}
-    >
-      {/* L2 画布抬头 + 画布级新建任务 */}
-      <div className="v2-l2-header">
+  const boardContent = (
+    <div className="v2-l2-board">
+      {/* L2 抬头：头像 + 岗位名与职责 + 24h|全部 + 筛选任务… + 纯图标编辑岗位 + +新建 */}
+      <div className="v2-l2-hd">
         <div className="v2-l2-identity">
           {employee ? (
             <EmployeeAvatar
@@ -460,6 +472,7 @@ export default function OsV2EmployeeMultiTaskCanvas({
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
+                flexShrink: 0,
               }}
             >
               <MessageSquare size={18} strokeWidth={1.6} />
@@ -496,36 +509,38 @@ export default function OsV2EmployeeMultiTaskCanvas({
               data-testid="v2-l2-win-all"
               onClick={() => setTimeWindow('all')}
             >
-              {t('osV2.l2.winAll')} ({employee ? Math.max(empSessions.total, mergedSessions.length) : mergedSessions.length})
+              {t('osV2.l2.winAll')} {totalSessionsCount}
             </button>
           </div>
 
-          <div className="v2-inline-search">
+          <div className="v2-inline-search v2-inline-search--l2">
             <Search size={13} strokeWidth={1.6} className="v2-inline-search-icon" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t('osV2.searchPlaceholder')}
+              placeholder={t('osV2.l2.searchPlaceholder')}
               data-testid="v2-l2-search"
             />
           </div>
 
+          {/* 第一档纯图标：🎚 编辑岗位 */}
           {employee && onEditEmployee ? (
             <button
               type="button"
-              className="v2-btn"
+              className="v2-btn v2-btn-icon"
               data-testid="v2-l2-edit-employee-btn"
+              title={t('osV2.l1.editPost')}
+              aria-label={t('osV2.l1.editPost')}
               onClick={() => onEditEmployee(employee)}
             >
-              <SlidersHorizontal size={14} strokeWidth={1.6} />
-              <span>{t('osV2.l1.editPost')}</span>
+              <SlidersHorizontal size={15} strokeWidth={1.6} />
             </button>
           ) : null}
 
           <button
             type="button"
-            className="v2-btn primary"
+            className="v2-btn primary v2-btn--compact"
             data-testid="v2-l2-new-task-btn"
             onClick={() => {
               setRetryDraft(null);
@@ -538,34 +553,34 @@ export default function OsV2EmployeeMultiTaskCanvas({
         </div>
       </div>
 
-      {/* 空列顶部灰标收敛条 */}
-      {partition.layoutMode !== 'empty' && partition.emptyColumns.length > 0 ? (
-        <div className="v2-collapsed-strip" data-testid="v2-l2-collapsed-strip">
-          {partition.emptyColumns.map((colKey) => (
-            <span
-              key={colKey}
-              className="v2-collapsed-chip"
-              data-testid={`v2-l2-empty-chip-${colKey}`}
-            >
-              <span className={`v2-dot ${colDotClass(colKey)}`} />
-              <span>{t('osV2.l2.emptyColZero', { label: colLabel(colKey) })}</span>
-            </span>
-          ))}
-        </div>
-      ) : null}
-
-      {employee && empSessions.loading && mergedSessions.length === 0 && launchSlots.length === 0 ? (
+      {employee &&
+      empSessions.loading &&
+      projectedMergedSessions.length === 0 &&
+      launchSlots.length === 0 ? (
         <div
           className="v2-tile"
-          style={{ padding: 48, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}
+          style={{
+            padding: 48,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 10,
+          }}
         >
           <Loader2 size={16} className="cs-spin" />
           <span style={{ color: 'var(--text-muted)' }}>{t('common.loading')}</span>
         </div>
-      ) : partition.layoutMode === 'empty' ? (
+      ) : !masterDetail.hasAnyVisible && !searchQuery.trim() ? (
         <div
           className="v2-tile"
-          style={{ padding: 52, textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}
+          style={{
+            padding: 52,
+            textAlign: 'center',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: 12,
+          }}
           data-testid="v2-l2-empty"
         >
           <div style={{ fontSize: 15, fontWeight: 600 }}>{t('osV2.l2.emptyTitle')}</div>
@@ -582,72 +597,325 @@ export default function OsV2EmployeeMultiTaskCanvas({
             <span>{t('osV2.l2.newTask')}</span>
           </button>
         </div>
-      ) : partition.layoutMode === 'grid-expanded' ? (
-        <div data-testid="v2-l2-grid-expanded">
-          <div className="v2-col-head">
-            <span className="v2-col-title">
-              <span className={`v2-dot ${colDotClass(partition.nonEmptyColumns[0].key)}`} />
-              <span>{colLabel(partition.nonEmptyColumns[0].key)}</span>
-            </span>
-            <span className="v2-col-count">{partition.nonEmptyColumns[0].sessions.length}</span>
-          </div>
-          <div className="v2-task-grid-expanded">
-            {partition.nonEmptyColumns[0].sessions.map((s) =>
-              renderTaskCard(s, partition.nonEmptyColumns[0].key)
-            )}
-          </div>
-        </div>
       ) : (
-        <div
-          className={`v2-l2-columns ${partition.layoutMode}`}
-          data-testid={`v2-l2-${partition.layoutMode}`}
-        >
-          {partition.nonEmptyColumns.map((col) => (
-            <div key={col.key} data-testid={`v2-l2-col-${col.key}`}>
-              {col.key === 'running' ? (
-                renderRunningColumnContent()
-              ) : (
-                <>
-                  <div className="v2-col-head">
-                    <span className="v2-col-title">
-                      <span className={`v2-dot ${colDotClass(col.key)}`} />
-                      <span>{colLabel(col.key)}</span>
+        /* ==================== 73% : 27% 非对称主从双区 ==================== */
+        <div className="v2-l2-split" data-testid="v2-l2-master-detail">
+          {/* 左主舞台（约 73%）：眼下与今天 */}
+          <div className="v2-l2-stage" data-testid="v2-l2-primary-stage">
+            {/* 1. 待拍板就地展开区（多条手风琴并发） */}
+            {masterDetail.decision.length > 0 ? (
+              <section className="v2-l2-sec" data-testid="v2-l2-decision-section">
+                <div className="v2-l2-sec-hd">
+                  <div className="v2-l2-sec-l">
+                    <span className="v2-dot amber" />
+                    <span>{t('osV2.l2.colDecision')}</span>
+                    <span className="v2-l2-sec-sub">{t('osV2.l2.decisionDirectHint')}</span>
+                  </div>
+                  <div className="v2-l2-sec-r">
+                    <span>
+                      {t('osV2.l2.decisionCountItem', { n: masterDetail.decision.length })}
                     </span>
-                    <span className="v2-col-count">{col.sessions.length}</span>
                   </div>
-                  <div className="v2-task-stack">
-                    {col.sessions.map((s) => renderTaskCard(s, col.key))}
+                </div>
+
+                {masterDetail.decision.map((decSession, idx) => {
+                  const isExpanded = decSession.session_id === activeExpandedDecisionId;
+                  const prefetched = modalItemBySessionId.get(decSession.session_id) ?? null;
+
+                  if (isExpanded) {
+                    return (
+                      <OsV2InlineDecisionCard
+                        key={decSession.session_id}
+                        session={decSession}
+                        prefetchedItem={prefetched}
+                        position={
+                          masterDetail.decision.length > 1
+                            ? { current: idx + 1, total: masterDetail.decision.length }
+                            : null
+                        }
+                        onOpenSession={onSelectSession}
+                        onLater={handleDecisionLater}
+                        onSubmitted={(sid) => {
+                          onDecisionSubmitted?.(sid);
+                          onSessionsChanged?.();
+                        }}
+                      />
+                    );
+                  }
+
+                  // 第 2–N 条紧凑单行手风琴队列条
+                  const qPreview =
+                    prefetched?.decisionBlock?.question ||
+                    (decSession.digest_stuck || '').trim();
+                  return (
+                    <button
+                      key={decSession.session_id}
+                      type="button"
+                      className="v2-l2-dqueue-row"
+                      data-testid={`v2-l2-decision-queue-row-${decSession.session_id}`}
+                      onClick={() => setExpandedDecisionId(decSession.session_id)}
+                    >
+                      <span className="v2-l2-dqueue-l">
+                        <span className="v2-l2-dqueue-idx">#{idx + 1}</span>
+                        <span className="v2-l2-dqueue-t">{cleanV2SessionTitle(decSession)}</span>
+                        {qPreview ? <span className="v2-l2-dqueue-q">{qPreview}</span> : null}
+                      </span>
+                      <span className="v2-l2-dqueue-r">
+                        <span>{shortAge(activityTs(decSession))}</span>
+                        <span>{t('osV2.l2.decisionExpandRow')}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </section>
+            ) : null}
+
+            {/* 2. 运转中（含多槽位启动占位卡；0 条彻底隐藏） */}
+            {runningTotal > 0 ? (
+              <section className="v2-l2-sec" data-testid="v2-l2-running-section">
+                <div className="v2-l2-sec-hd">
+                  <div className="v2-l2-sec-l">
+                    <span className="v2-dot green" />
+                    <span>{t('osV2.l2.colRunning')}</span>
                   </div>
-                </>
+                  <div className="v2-l2-sec-r" data-testid="v2-l2-running-count">
+                    <span>{runningTotal}</span>
+                  </div>
+                </div>
+                <div className="v2-task-stack">
+                  {launchSlots.map((slot) => (
+                    <OsV2LaunchPlaceholderCard
+                      key={slot.handle}
+                      launch={slot}
+                      onOpenSession={(sid, item) => {
+                        if (onOpenLaunchedSession) {
+                          onOpenLaunchedSession(sid, item);
+                        } else {
+                          onSelectSession(sid);
+                        }
+                      }}
+                      onEditRetry={(item) => {
+                        if (onEditRetryLaunch) {
+                          onEditRetryLaunch(item);
+                        } else {
+                          setRetryDraft(
+                            item.draft ?? {
+                              text: item.text,
+                              images: [],
+                              documents: [],
+                              cwd: item.cwd,
+                            }
+                          );
+                          onDismissLaunch?.(item.handle);
+                          setCreating(true);
+                        }
+                      }}
+                      onDismiss={(handle) => onDismissLaunch?.(handle)}
+                    />
+                  ))}
+                  {masterDetail.running.map(renderRunningRow)}
+                </div>
+              </section>
+            ) : null}
+
+            {/* 2.5 异常与中断（条件独立区，绝不混入今日已交付或历史） */}
+            {masterDetail.abnormal.length > 0 ? (
+              <section className="v2-l2-sec" data-testid="v2-l2-aborted-section">
+                <div className="v2-col-head is-danger" style={{ marginBottom: 4 }}>
+                  <span className="v2-col-title is-danger">
+                    <span className="v2-dot danger" />
+                    <span>{t('osV2.l2.colAbnormal')}</span>
+                    <span className="v2-col-note">· {t('osV2.l2.colAbnormalNote')}</span>
+                  </span>
+                  <span className="v2-col-count is-danger" data-testid="v2-l2-abnormal-count">
+                    {masterDetail.abnormal.length}
+                  </span>
+                </div>
+                <div className="v2-task-stack">{visibleAbnormal.map(renderAbnormalCard)}</div>
+                {masterDetail.abnormal.length > L2_ABNORMAL_COLLAPSE_LIMIT ? (
+                  <button
+                    type="button"
+                    className="v2-abnormal-toggle-btn"
+                    data-testid="v2-l2-abnormal-toggle"
+                    onClick={() => setAbnormalExpanded((v) => !v)}
+                  >
+                    {abnormalExpanded ? (
+                      <>
+                        <ChevronUp size={13} strokeWidth={2} />
+                        <span>{t('osV2.l2.collapseAbnormal')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown size={13} strokeWidth={2} />
+                        <span>{t('osV2.l2.expandAbnormal', { n: hiddenAbnormalCount })}</span>
+                      </>
+                    )}
+                  </button>
+                ) : null}
+              </section>
+            ) : null}
+
+            {/* 3. 今日已交付（单一玻璃纸片容器，未读青点优先 + 钟点倒序） */}
+            {masterDetail.todayDelivered.length > 0 ? (
+              <section className="v2-l2-sec" data-testid="v2-l2-today-section">
+                <div className="v2-l2-sec-hd">
+                  <div className="v2-l2-sec-l">
+                    <span className="v2-dot receipt" />
+                    <span>{t('osV2.l2.todayTitle')}</span>
+                    <span className="v2-l2-sec-sub">{t('osV2.l2.todayOrderHint')}</span>
+                  </div>
+                  <div className="v2-l2-sec-r">
+                    {unreadTodayCount > 0 ? (
+                      <>
+                        <span className="v2-l2-unread-pill" data-testid="v2-l2-today-unread">
+                          {t('osV2.l2.todayUnreadCount', { n: unreadTodayCount })}
+                        </span>
+                        <span>·</span>
+                      </>
+                    ) : null}
+                    <span data-testid="v2-l2-today-count">
+                      {masterDetail.todayDelivered.length}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="v2-l2-today-sheet">
+                  {masterDetail.todayDelivered.map(renderTodayRow)}
+                </div>
+              </section>
+            ) : masterDetail.decision.length === 0 &&
+              runningTotal === 0 &&
+              masterDetail.abnormal.length === 0 ? (
+              <div className="v2-l2-today-empty" data-testid="v2-l2-today-empty">
+                <div className="v2-l2-today-empty-t">{t('osV2.l2.todayEmptyTitle')}</div>
+                <div className="v2-l2-today-empty-d">{t('osV2.l2.todayEmptyDesc')}</div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* 右窄轨（约 27%）：低对比亚光历史轻清单（昨天与更早） */}
+          <aside className="v2-l2-history" data-testid="v2-l2-history-rail">
+            <div className="v2-l2-hist-hd">
+              <div className="v2-l2-hist-hd-l">
+                <span>{t('osV2.l2.historyTitle')}</span>
+                <span className="v2-l2-hist-cnt" data-testid="v2-l2-history-count">
+                  {Math.max(
+                    masterDetail.history.length,
+                    timeWindow === 'all' && !searchQuery.trim()
+                      ? Math.max(
+                          0,
+                          totalSessionsCount -
+                            masterDetail.decision.length -
+                            masterDetail.running.length -
+                            masterDetail.abnormal.length -
+                            masterDetail.todayDelivered.length
+                        )
+                      : masterDetail.history.length
+                  )}
+                </span>
+              </div>
+              <span className="v2-l2-hist-hd-r">
+                {timeWindow === '24h' ? t('osV2.l2.historySub24h') : t('osV2.l2.historySub')}
+              </span>
+            </div>
+
+            <div className="v2-l2-hist-scroll">
+              {masterDetail.historyGroups.length === 0 ? (
+                <div className="v2-l2-hist-empty">{t('osV2.l2.historyEmpty')}</div>
+              ) : (
+                masterDetail.historyGroups.map((grp) => (
+                  <div key={grp.key} data-testid={`v2-l2-hist-grp-${grp.key}`}>
+                    <div className="v2-l2-hist-grp">{formatHistoryGroupTitle(grp)}</div>
+                    {grp.sessions.map((s) => {
+                      const title = cleanV2SessionTitle(s);
+                      const srcShort = resolveHistoryShortSource(s);
+                      const ts = getSessionDeliveryTs(s);
+                      const timeText =
+                        grp.kind === 'yesterday' ? formatClockHm(ts) : formatMonthDay(ts);
+                      return (
+                        <button
+                          key={s.session_id}
+                          type="button"
+                          className="v2-l2-hist-row"
+                          data-testid={`v2-l2-task-${s.session_id}`}
+                          onClick={() => onSelectSession(s.session_id, s)}
+                        >
+                          <span className="v2-l2-hist-t" title={title}>
+                            {title}
+                          </span>
+                          <span className="v2-l2-hist-meta">
+                            {srcShort ? <span className="v2-l2-hist-src">{srcShort}</span> : null}
+                            <span>{timeText}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))
               )}
             </div>
-          ))}
+
+            <div className="v2-l2-hist-ft">
+              <span>
+                {t('osV2.l2.historyFooterCount', {
+                  shown: masterDetail.history.length,
+                  total: Math.max(
+                    masterDetail.history.length,
+                    timeWindow === 'all' && !searchQuery.trim()
+                      ? Math.max(
+                          0,
+                          totalSessionsCount -
+                            masterDetail.decision.length -
+                            masterDetail.running.length -
+                            masterDetail.abnormal.length -
+                            masterDetail.todayDelivered.length
+                        )
+                      : masterDetail.history.length
+                  ),
+                })}
+              </span>
+              {employee && empSessions.hasMore ? (
+                <button
+                  type="button"
+                  className="v2-l2-hist-more-btn"
+                  data-testid="v2-l2-load-more-btn"
+                  disabled={empSessions.loadingMore}
+                  onClick={() => void empSessions.loadMore()}
+                >
+                  {empSessions.loadingMore
+                    ? t('osV2.l2.loadingMore')
+                    : t('osV2.l2.loadMore')}
+                </button>
+              ) : (
+                <span>{t('osV2.l2.historyFooterFilter')}</span>
+              )}
+            </div>
+          </aside>
         </div>
       )}
+    </div>
+  );
 
-      {/* 员工会话分页加载更多 */}
-      {employee && empSessions.hasMore ? (
-        <div className="v2-load-more-wrap">
-          <button
-            type="button"
-            className="v2-btn"
-            data-testid="v2-l2-load-more-btn"
-            disabled={empSessions.loadingMore}
-            onClick={() => void empSessions.loadMore()}
-          >
-            {empSessions.loadingMore ? (
-              <>
-                <Loader2 size={14} className="cs-spin" />
-                <span>{t('osV2.l2.loadingMore')}</span>
-              </>
-            ) : (
-              <span>{t('osV2.l2.loadMore')}</span>
-            )}
-          </button>
+  return (
+    <div
+      className={crewRail ? 'v2-container--l2-wide' : 'v2-container'}
+      data-testid={employee ? 'v2-l2-employee-canvas' : 'v2-l2-independent-canvas'}
+      data-layout-mode={masterDetail.hasAnyVisible ? 'master-detail' : 'empty'}
+    >
+      {crewRail ? (
+        <div
+          className={`v2-l2-rail-grid${crewRailCompact ? ' is-rail-compact' : ''}${
+            crewRailWideForced ? ' is-wide-forced' : ''
+          }`}
+        >
+          <div className="v2-l2-rail-sticky">{crewRail}</div>
+          {boardContent}
         </div>
-      ) : null}
+      ) : (
+        boardContent
+      )}
 
-      {/* P0-3: 通过 Portal + fixed inset-0 z-[1100] 居中圆角磨砂弹窗承载真实 NewSessionModal */}
+      {/* P0-3: 通过 Portal + fixed inset-0 z-[1100] 居中圆角磨砂弹窗承载精简版 NewSessionModal */}
       {creating
         ? createPortal(
             <div
@@ -667,6 +935,7 @@ export default function OsV2EmployeeMultiTaskCanvas({
                   isOpen={creating}
                   lockedEmployee={employee ?? undefined}
                   initialDraft={retryDraft}
+                  compactInV2
                   onOpenEmployeeDetail={onEditEmployee}
                   onClose={() => {
                     setCreating(false);
