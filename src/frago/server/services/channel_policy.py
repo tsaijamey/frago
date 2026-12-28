@@ -38,6 +38,60 @@ ACTUAL_RENDER_FORMAT_VALUES: tuple[str, ...] = (
 )
 FALLBACK_CHAIN: tuple[str, ...] = ("card_v2", "rich_post", "plain_text")
 
+# Frozen C2 revision (PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX) fallback defaults
+# (authoritatively loaded from frago.json ChannelDeliveryFormatPolicy.auto_collapse_policy)
+DEFAULT_AUTO_COLLAPSE_TRIGGERS: tuple[str, ...] = (
+    "detail_heading_keyword",
+    "long_non_mermaid_code_block",
+    "scrubbed_local_references",
+    "explicit_collapsible_sections",
+)
+DEFAULT_COLLAPSIBLE_DETAIL_HEADING_KEYWORDS: tuple[str, ...] = (
+    "细节",
+    "附录",
+    "原始日志",
+    "参考文件",
+    "技术细节",
+    "排查过程",
+    "排查细节",
+    "完整日志",
+    "详细日志",
+    "details",
+    "appendix",
+    "raw log",
+    "references",
+)
+DEFAULT_TRAILING_INTERACTIVE_CUE_PHRASES: tuple[str, ...] = (
+    "您看",
+    "你看",
+    "是否",
+    "需要我",
+    "要不要",
+    "请确认",
+    "下一步",
+    "直接告诉我",
+    "请告诉我",
+    "请回复",
+    "回复",
+    "请选择",
+    "请选",
+    "请拍板",
+    "请指示",
+    "请告知",
+    "您觉得",
+    "你觉得",
+    "方便吗",
+    "可以吗",
+    "行吗",
+    "好吗",
+    "同意吗",
+    "确认一下",
+    "选 A",
+    "选 B",
+    "选A",
+    "选B",
+)
+
 
 @dataclass(frozen=True)
 class ChannelRenderingCapabilitySpec:
@@ -58,6 +112,7 @@ class ChannelRenderingCapabilitySpec:
     card_overflow_bytes: int
     short_text_max_chars: int
     short_text_max_lines: int
+    auto_collapse_secondary_sections: bool
     collapsible_min_chars: int
     collapsible_code_min_lines: int
     collapsible_title_max_chars: int
@@ -98,6 +153,19 @@ class ChannelDeliveryFormatPolicySpec:
     origin_env: str
     channel_env: str
     surface_env: str
+    collapse_secondary_sections_by_length: bool = False
+    auto_collapse_allowed_triggers: tuple[str, ...] = DEFAULT_AUTO_COLLAPSE_TRIGGERS
+    collapsible_detail_heading_keywords: tuple[str, ...] = (
+        DEFAULT_COLLAPSIBLE_DETAIL_HEADING_KEYWORDS
+    )
+    collapsible_exclude_mermaid: bool = True
+    trailing_interaction_guard_enabled: bool = True
+    trailing_close_on_horizontal_rule: bool = True
+    trailing_strip_interactive_paragraphs: bool = True
+    trailing_drop_empty_panel: bool = True
+    trailing_interactive_cue_phrases: tuple[str, ...] = (
+        DEFAULT_TRAILING_INTERACTIVE_CUE_PHRASES
+    )
 
 
 @dataclass(frozen=True)
@@ -163,7 +231,10 @@ def _parse_capability(family: str, raw: dict[str, Any]) -> ChannelRenderingCapab
         card_overflow_bytes=int(raw.get("card_overflow_bytes", 26000)),
         short_text_max_chars=int(raw.get("short_text_max_chars", 120)),
         short_text_max_lines=int(raw.get("short_text_max_lines", 2)),
-        collapsible_min_chars=int(raw.get("collapsible_min_chars", 1000)),
+        auto_collapse_secondary_sections=bool(
+            raw.get("auto_collapse_secondary_sections", False)
+        ),
+        collapsible_min_chars=int(raw.get("collapsible_min_chars", 0)),
         collapsible_code_min_lines=int(raw.get("collapsible_code_min_lines", 20)),
         collapsible_title_max_chars=int(raw.get("collapsible_title_max_chars", 12)),
         comfortable_read_chars=int(raw.get("comfortable_read_chars", 1800)),
@@ -179,6 +250,8 @@ def _parse_capability(family: str, raw: dict[str, Any]) -> ChannelRenderingCapab
 def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicySpec:
     overflow = pol_cls.get("overflow_policy") or {}
     gating = pol_cls.get("surface_rule_gating") or {}
+    collapse = pol_cls.get("auto_collapse_policy") or {}
+    trailing = collapse.get("trailing_interaction_guard") or {}
     return ChannelDeliveryFormatPolicySpec(
         render_mode_enum=tuple(str(x) for x in (pol_cls.get("render_mode_enum") or RENDER_MODE_VALUES)),
         actual_render_format_enum=tuple(
@@ -197,6 +270,40 @@ def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicy
         origin_env=str(gating.get("origin_env") or "FRAGO_SESSION_ORIGIN"),
         channel_env=str(gating.get("channel_env") or "FRAGO_CHANNEL"),
         surface_env=str(gating.get("surface_env") or "FRAGO_SURFACE"),
+        collapse_secondary_sections_by_length=bool(
+            collapse.get("collapse_secondary_sections_by_length", False)
+        ),
+        auto_collapse_allowed_triggers=tuple(
+            str(x)
+            for x in (
+                collapse.get("allowed_triggers") or DEFAULT_AUTO_COLLAPSE_TRIGGERS
+            )
+        ),
+        collapsible_detail_heading_keywords=tuple(
+            str(x)
+            for x in (
+                collapse.get("detail_heading_keywords")
+                or DEFAULT_COLLAPSIBLE_DETAIL_HEADING_KEYWORDS
+            )
+        ),
+        collapsible_exclude_mermaid=bool(collapse.get("exclude_mermaid_sections", True)),
+        trailing_interaction_guard_enabled=bool(trailing.get("enabled", True)),
+        trailing_close_on_horizontal_rule=bool(
+            trailing.get("close_on_horizontal_rule", True)
+        ),
+        trailing_strip_interactive_paragraphs=bool(
+            trailing.get("strip_trailing_interactive_paragraphs", True)
+        ),
+        trailing_drop_empty_panel=bool(
+            trailing.get("drop_empty_panel_after_strip", True)
+        ),
+        trailing_interactive_cue_phrases=tuple(
+            str(x)
+            for x in (
+                trailing.get("interactive_cue_phrases")
+                or DEFAULT_TRAILING_INTERACTIVE_CUE_PHRASES
+            )
+        ),
     )
 
 
@@ -290,12 +397,23 @@ def resolve_pinned_doc_binding(
     return _extract_doc_meta(matched_channel)
 
 
+def _format_detail_keyword_preview(policy: ChannelDeliveryFormatPolicySpec) -> str:
+    """Build a concise human-readable preview of collapsible detail headings from ontology truth."""
+    kws = policy.collapsible_detail_heading_keywords
+    picked = [kw for kw in ("细节", "附录", "原始日志", "参考文件") if kw in kws]
+    if not picked:
+        picked = list(kws[:4])
+    return "/".join(picked) if picked else "细节/附录/日志/参考文件"
+
+
 def build_channel_system_prompt(channel: str | None = None) -> str:
     """Dynamically render system-level channel delivery constraints from ontology truth."""
     bundle = get_channel_policy(channel)
     cap = bundle.capability
+    pol = bundle.format_policy
 
     if bundle.channel_family == "feishu":
+        detail_preview = _format_detail_keyword_preview(pol)
         lines = [
             "[渠道投递约束]",
             "本会话的消息来源是飞书，你的最终回复文本会经系统出站排版管线发回来源飞书会话。",
@@ -306,6 +424,11 @@ def build_channel_system_prompt(channel: str | None = None) -> str:
                 f"≥{cap.max_native_table_cols + 1} 列宽表请改写为「小标题 + 缩进要点」分层列表；"
                 f">{cap.comfortable_read_chars} 字长文正文只给 ≤{cap.overflow_summary_max_chars} 字精炼摘要，"
                 "完整内容写入本群固定云文档或经受控附件交付）。"
+            ),
+            (
+                f"折叠边界：所有正常业务小节与收尾确认问话默认全展开，系统仅自动折叠「{detail_preview}」类辅料标题区块"
+                f"与 >{cap.collapsible_code_min_lines} 行非 Mermaid 代码块；如需附技术细节可单列辅料标题，"
+                "收尾确认问话与待拍板选项自然放在展开区或分隔线（---）之后。"
             ),
             (
                 "严禁输出本机 file:// 链接、/Users/... 私有绝对路径、GFM [^N] 脚注或调用 WebUI 专属组件"
@@ -338,6 +461,7 @@ def build_channel_reply_guide(
     """Dynamically render per-batch channel reply guide from ontology truth."""
     bundle = get_channel_policy(channel)
     cap = bundle.capability
+    pol = bundle.format_policy
 
     if bundle.channel_family != "feishu":
         return (
@@ -346,11 +470,16 @@ def build_channel_reply_guide(
             "- 发文件与图片：产出文档、表格或图片一律用 frago agent attach <绝对路径> 随本轮交付。"
         )
 
+    detail_preview = _format_detail_keyword_preview(pol)
     lines = [
         "[飞书回复须知]",
         (
             f"- 智能排版：≤{cap.short_text_max_chars} 字两行以内的简短回复保持纯文本；结构化汇报由系统自动编排为"
             "飞书 Card 2.0 阅读卡（先给结论再列要点，每段精炼）。"
+        ),
+        (
+            f"- 折叠边界：正常业务小节与收尾问话默认全展开，仅「{detail_preview}」类辅料标题区块与 >{cap.collapsible_code_min_lines} 行非 Mermaid 代码自动折叠；"
+            "如需附技术细节可单列辅料标题，收尾确认问话自然放展开区或分隔线（---）外。"
         ),
         (
             f"- 严禁不可用语法：严禁输出 [名](file:///...)、本机 /Users/... 绝对路径、GFM [^N] 脚注、"

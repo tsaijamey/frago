@@ -11,8 +11,11 @@ Implements PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE (B3, C2/C3/C5):
    - Tier 0 (``text``): <= 120 chars, <= 2 non-empty lines, no Markdown syntax, no card props.
    - Tier 1 (``card``): structured or 121-1,800 chars (<= 26 KB card JSON); ``wathet``
      header only on explicit ``card_title`` or leading ``# `` H1, otherwise headless
-     minimalist card; auto-collapses detail/appendix sections, >20-line code blocks,
-     secondary sections when >1,000 chars, and privacy-scrubbed local reference lists.
+     minimalist card; auto-collapses ONLY whitelisted detail/appendix headings (non-Mermaid),
+     >20-line non-Mermaid code blocks, privacy-scrubbed local reference lists, and explicit
+     ``collapsible_sections`` — never folds ordinary business sections by position/length,
+     and enforces horizontal-rule closure, trailing human-interaction stripping, and empty-panel
+     protection (PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX).
    - Tier 2 (overflow: > 1,800 chars or > 26 KB): concise summary card (<= 600 chars) +
      primary pinned group cloud doc (``feishu_group_doc``) or C3 attachment fallback
      (PDF first, ``.md`` only when local PDF export is unavailable), staged inside a
@@ -41,6 +44,9 @@ from urllib.parse import unquote
 
 from frago.recipes.attachment_security import outbox_staging_root
 from frago.server.services.channel_policy import (
+    DEFAULT_COLLAPSIBLE_DETAIL_HEADING_KEYWORDS,
+    DEFAULT_TRAILING_INTERACTIVE_CUE_PHRASES,
+    ChannelDeliveryFormatPolicySpec,
     ChannelPolicyBundle,
     ChannelRenderingCapabilitySpec,
     get_channel_policy,
@@ -85,16 +91,31 @@ _MD_STRUCTURE_PATTERNS = (
     re.compile(r"(?m)^\s*---+\s*$"),
 )
 
-# Detail / appendix headings that auto-collapse per C2
-_COLLAPSIBLE_HEADING_KEYWORDS = (
-    "细节",
-    "附录",
-    "原始日志",
-    "参考文件",
-    "技术细节",
-    "完整日志",
-    "排查细节",
+# Detail / appendix headings that auto-collapse per revised C2 (authoritatively mirrored from ontology)
+_COLLAPSIBLE_HEADING_KEYWORDS = DEFAULT_COLLAPSIBLE_DETAIL_HEADING_KEYWORDS
+
+# Horizontal rule & trailing human-interaction guard patterns (PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX)
+_HR_LINE_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$")
+_SECTION_HEADING_RE = re.compile(r"^\s*(#{2,3})\s+(.+?)\s*$")
+_LETTER_OPTION_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?(?:\[?([A-Ea-e])\]?(?:\*\*)?\s*[.、:：)）]|方案\s*([A-Ea-e])(?:\*\*)?(?:\s*[.、:：)）·\-]|\s+))"
 )
+_NUMBERED_OPTION_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?(\d+)(?:\*\*)?\s*[.、:：)）]"
+)
+_LOG_PREFIX_RE = re.compile(
+    r"^\s*(?:\[?(?:DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|TRACE)\]?[:\s]|Traceback\s*\(|File\s+\")"
+)
+_REPLY_ACTION_RE = re.compile(
+    r"(?:请|直接|可以|只需|麻烦)?回复\s*(?:\d|[A-Za-z]|「|『|选|确认|同意|数字|序号|编号|即可|一下|我)"
+    r"|请.{0,8}回复"
+    r"|回复\s*[A-Ea-e1-9]\s*(?:或|/|、|还是)\s*[A-Ea-e1-9]"
+    r"|选\s*[A-Ea-e1-9](?:\s*(?:或|/|、|还是)\s*[A-Ea-e1-9])?"
+)
+_KV_BOOL_LINE_RE = re.compile(r"^\s*[\w\u4e00-\u9fff.\-]+\s*[:=：]\s*(?:true|false|yes|no|0|1|on|off)\s*$", re.IGNORECASE)
+_URL_STRIP_RE = re.compile(r"https?://\S+")
+_INLINE_CODE_STRIP_RE = re.compile(r"`[^`\n]+`")
+_FENCED_CODE_STRIP_RE = re.compile(r"```[^\n]*\n[\s\S]*?```")
 
 # Mermaid fenced code block markers (must remain intact for feishu_send_message v4.1.0 rendering)
 _MERMAID_FENCE_OPEN_RE = re.compile(r"^```\s*mermaid(?:\s|$)", re.IGNORECASE)
@@ -414,18 +435,244 @@ def _extract_leading_h1(text: str) -> tuple[str, str]:
     return "", text
 
 
+def _is_detail_collapsible_heading(
+    heading_text: str, keywords: Sequence[str] = _COLLAPSIBLE_HEADING_KEYWORDS
+) -> bool:
+    """Return True iff heading text matches the ontology-unified detail/appendix whitelist."""
+    low = heading_text.strip().lower()
+    if not low:
+        return False
+    return any(str(kw).lower() in low for kw in keywords if kw)
+
+
+def _split_sections_code_aware(text: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Split text into leading intro + list of (heading_line, heading_text, section_body),
+    ignoring any ``##`` / ``###`` lines inside fenced code blocks."""
+    lead_lines: list[str] = []
+    sections: list[tuple[str, str, str]] = []
+    cur_heading_line: str | None = None
+    cur_heading_text = ""
+    cur_body_lines: list[str] = []
+    in_fence = False
+
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            if cur_heading_line is None:
+                lead_lines.append(line)
+            else:
+                cur_body_lines.append(line)
+            continue
+        if not in_fence:
+            m = _SECTION_HEADING_RE.match(line)
+            if m:
+                if cur_heading_line is not None:
+                    sections.append(
+                        (cur_heading_line, cur_heading_text, "\n".join(cur_body_lines))
+                    )
+                cur_heading_line = line
+                cur_heading_text = m.group(2).strip()
+                cur_body_lines = []
+                continue
+        if cur_heading_line is None:
+            lead_lines.append(line)
+        else:
+            cur_body_lines.append(line)
+
+    if cur_heading_line is not None:
+        sections.append((cur_heading_line, cur_heading_text, "\n".join(cur_body_lines)))
+
+    return "\n".join(lead_lines), sections
+
+
+def _split_on_horizontal_rule_code_aware(text: str) -> tuple[str, str, bool]:
+    """Split section body on the first standalone horizontal rule outside fenced code blocks."""
+    lines = text.splitlines()
+    in_fence = False
+    for idx, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and _HR_LINE_RE.match(line):
+            before = "\n".join(lines[:idx]).strip()
+            after = "\n".join(lines[idx + 1 :]).strip()
+            return before, after, True
+    return text.strip(), "", False
+
+
+def _split_paragraphs_code_aware(text: str) -> list[str]:
+    """Split text on blank lines while keeping fenced code blocks intact."""
+    paragraphs: list[str] = []
+    buf: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            buf.append(line)
+            continue
+        if not in_fence and not line.strip():
+            chunk = "\n".join(buf).strip()
+            if chunk:
+                paragraphs.append(chunk)
+            buf = []
+            continue
+        buf.append(line)
+    chunk = "\n".join(buf).strip()
+    if chunk:
+        paragraphs.append(chunk)
+    return paragraphs
+
+
+def _is_pure_code_paragraph(para: str) -> bool:
+    s = para.strip()
+    if not s.startswith("```"):
+        return False
+    rem = _FENCED_CODE_STRIP_RE.sub("", s).strip()
+    return rem == ""
+
+
+def _is_letter_option_list(para: str) -> bool:
+    lines = [ln for ln in para.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return False
+    letters: list[str] = []
+    for ln in lines:
+        m = _LETTER_OPTION_LINE_RE.match(ln)
+        if m:
+            letter = (m.group(1) or m.group(2) or "").lower()
+            if letter:
+                letters.append(letter)
+    return len(letters) >= 2 and letters[:2] == ["a", "b"]
+
+
+def _is_numbered_list(para: str) -> bool:
+    lines = [ln for ln in para.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return False
+    nums: list[int] = []
+    for ln in lines:
+        m = _NUMBERED_OPTION_LINE_RE.match(ln)
+        if m:
+            nums.append(int(m.group(1)))
+    return len(nums) >= 2 and nums[:2] == [1, 2]
+
+
+def _is_interactive_prose(para: str, cue_phrases: Sequence[str]) -> bool:
+    if _is_pure_code_paragraph(para):
+        return False
+    prose = _FENCED_CODE_STRIP_RE.sub("", para)
+    prose = _URL_STRIP_RE.sub("", prose)
+    prose = _INLINE_CODE_STRIP_RE.sub("", prose).strip()
+    if not prose:
+        return False
+
+    non_empty = [ln.strip() for ln in prose.splitlines() if ln.strip()]
+    if non_empty and all(_LOG_PREFIX_RE.match(ln) for ln in non_empty):
+        return False
+    if non_empty and all(_KV_BOOL_LINE_RE.match(ln) for ln in non_empty):
+        return False
+
+    if "？" in prose or "?" in prose:
+        return True
+    if _REPLY_ACTION_RE.search(prose):
+        return True
+
+    low = prose.lower()
+    for phrase in cue_phrases:
+        p = str(phrase or "").strip()
+        if not p or p == "回复":
+            continue
+        if p.lower() in low:
+            return True
+    return False
+
+
+def _strip_trailing_interactive_paragraphs(
+    section_body: str, cue_phrases: Sequence[str]
+) -> tuple[str, str]:
+    """Strip trailing human-facing question / decision option / CTA paragraphs from a tail collapsible section."""
+    paragraphs = _split_paragraphs_code_aware(section_body)
+    if not paragraphs:
+        return "", ""
+
+    cut = len(paragraphs)
+    while cut > 0:
+        para = paragraphs[cut - 1]
+        if _is_pure_code_paragraph(para):
+            break
+        if _is_interactive_prose(para, cue_phrases) or _is_letter_option_list(para):
+            cut -= 1
+            continue
+        if _is_numbered_list(para):
+            if cut < len(paragraphs):
+                cut -= 1
+                continue
+            if cut >= 2 and _is_interactive_prose(paragraphs[cut - 2], cue_phrases):
+                cut -= 2
+                continue
+        break
+
+    if cut == len(paragraphs):
+        return section_body.strip(), ""
+    fold_part = "\n\n".join(paragraphs[:cut]).strip()
+    released_part = "\n\n".join(paragraphs[cut:]).strip()
+    return fold_part, released_part
+
+
+def _split_collapsible_body_and_released_tail(
+    section_body: str,
+    *,
+    is_last_section: bool,
+    format_policy: ChannelDeliveryFormatPolicySpec,
+) -> tuple[str, str]:
+    """Apply PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX guardrails to a whitelisted detail section:
+    1. Horizontal-rule natural closure outside code fences.
+    2. Trailing human-interaction stripping when no horizontal rule is present at document tail.
+    """
+    if not format_policy.trailing_interaction_guard_enabled:
+        return section_body.strip(), ""
+
+    if format_policy.trailing_close_on_horizontal_rule:
+        before_hr, after_hr, has_hr = _split_on_horizontal_rule_code_aware(section_body)
+        if has_hr:
+            return before_hr, after_hr
+
+    if is_last_section and format_policy.trailing_strip_interactive_paragraphs:
+        return _strip_trailing_interactive_paragraphs(
+            section_body,
+            format_policy.trailing_interactive_cue_phrases
+            or DEFAULT_TRAILING_INTERACTIVE_CUE_PHRASES,
+        )
+
+    return section_body.strip(), ""
+
+
 def _extract_collapsible_sections(
     text: str,
     *,
     capability: ChannelRenderingCapabilitySpec,
+    format_policy: ChannelDeliveryFormatPolicySpec | None = None,
     stripped_references: Sequence[str] = (),
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Extract auto-collapsible sections per C2 rules (detail/appendix, >20-line code, >1000-char secondary sections)."""
+    """Extract auto-collapsible sections per revised C2 rules (PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX).
+
+    Allowed automatic triggers ONLY:
+    1. Non-Mermaid fenced code blocks exceeding ``capability.collapsible_code_min_lines`` (>20 lines).
+    2. Whitelisted detail/appendix headings (case-insensitive, non-Mermaid) with horizontal-rule
+       closure, trailing human-interaction stripping, and empty-panel protection.
+    3. Privacy-scrubbed local reference filename list.
+    (Ordinary business sections are NEVER folded by position or document length.)
+    """
+    policy = (
+        format_policy
+        if format_policy is not None
+        else get_channel_policy(capability.channel_family).format_policy
+    )
     sections: list[dict[str, Any]] = []
     max_title = max(4, capability.collapsible_title_max_chars)
     body = text
 
-    # 1. Extract fenced code blocks exceeding collapsible_code_min_lines
+    # 1. Extract fenced code blocks exceeding collapsible_code_min_lines (non-Mermaid only)
     code_re = re.compile(r"(```[^\n]*\n[\s\S]*?```)", re.MULTILINE)
     code_idx = 0
 
@@ -438,7 +685,7 @@ def _extract_collapsible_sections(
             return block
         # Exclude opening and closing fence lines
         code_line_count = max(0, len(inner_lines) - 2)
-        if code_line_count > capability.collapsible_code_min_lines:
+        if capability.collapsible_code_min_lines > 0 and code_line_count > capability.collapsible_code_min_lines:
             code_idx += 1
             title = _truncate_title(f"展开代码片段{code_idx}", max_title)
             sections.append(
@@ -453,34 +700,48 @@ def _extract_collapsible_sections(
 
     body = code_re.sub(_collapse_long_code, body)
 
-    # 2. Split by H2/H3 sections for detail/appendix keywords or >1000-char secondary sections
-    heading_re = re.compile(r"(?m)^(#{2,3}\s+.+)$")
-    parts = heading_re.split(body)
-    if len(parts) >= 3:
-        rebuilt_parts: list[str] = [parts[0]]
-        sec_pairs = [(parts[i], parts[i + 1]) for i in range(1, len(parts) - 1, 2)]
-        total_len = len(body)
-        for sec_idx, (heading_line, sec_content) in enumerate(sec_pairs):
-            heading_text = re.sub(r"^#{2,3}\s+", "", heading_line).strip()
-            is_detail_section = any(kw in heading_text for kw in _COLLAPSIBLE_HEADING_KEYWORDS)
-            has_mermaid = bool(_MERMAID_FENCE_SEARCH_RE.search(sec_content))
-            is_secondary_long = (
-                total_len > capability.collapsible_min_chars
-                and sec_idx >= 1
-                and not has_mermaid
+    # 2. Split by H2/H3 sections (code-fence aware); fold ONLY whitelisted non-Mermaid detail headings
+    lead_text, parsed_sections = _split_sections_code_aware(body)
+    if parsed_sections:
+        rebuilt_chunks: list[str] = []
+        if lead_text.strip():
+            rebuilt_chunks.append(lead_text.strip())
+        keywords = policy.collapsible_detail_heading_keywords or _COLLAPSIBLE_HEADING_KEYWORDS
+        last_idx = len(parsed_sections) - 1
+
+        for sec_idx, (heading_line, heading_text, sec_content) in enumerate(parsed_sections):
+            is_detail_section = _is_detail_collapsible_heading(heading_text, keywords)
+            has_mermaid = policy.collapsible_exclude_mermaid and bool(
+                _MERMAID_FENCE_SEARCH_RE.search(sec_content)
             )
-            if (is_detail_section or is_secondary_long) and sec_content.strip():
-                sections.append(
-                    {
-                        "title": _truncate_title(heading_text or "展开查看细节", max_title),
-                        "content": sec_content.strip(),
-                        "expanded": False,
-                    }
+            if is_detail_section and not has_mermaid and sec_content.strip():
+                fold_body, released_tail = _split_collapsible_body_and_released_tail(
+                    sec_content,
+                    is_last_section=(sec_idx == last_idx),
+                    format_policy=policy,
                 )
+                if fold_body or not policy.trailing_drop_empty_panel:
+                    if fold_body:
+                        sections.append(
+                            {
+                                "title": _truncate_title(
+                                    heading_text or "展开查看细节", max_title
+                                ),
+                                "content": fold_body,
+                                "expanded": False,
+                            }
+                        )
+                if released_tail:
+                    rebuilt_chunks.append(released_tail)
             else:
-                rebuilt_parts.append(heading_line)
-                rebuilt_parts.append(sec_content)
-        body = "".join(rebuilt_parts).strip()
+                sec_block = (
+                    f"{heading_line}\n{sec_content}".strip()
+                    if sec_content.strip()
+                    else heading_line.strip()
+                )
+                rebuilt_chunks.append(sec_block)
+
+        body = "\n\n".join(rebuilt_chunks).strip()
 
     # 3. Collect privacy-scrubbed local reference filenames into a collapsible section
     if stripped_references:
@@ -874,6 +1135,7 @@ class OverflowRouter:
         card_body, auto_collapsible = _extract_collapsible_sections(
             working_body,
             capability=cap,
+            format_policy=bundle.format_policy,
             stripped_references=san.stripped_references,
         )
         all_collapsible = [*extra_collapsible, *auto_collapsible]

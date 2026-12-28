@@ -114,7 +114,8 @@ class TestB1OntologyAndChannelPolicy:
         assert cap.max_native_table_cols == 3
         assert cap.max_native_table_rows == 12
         assert cap.max_tables_per_card == 5
-        assert cap.collapsible_min_chars == 1000
+        assert cap.auto_collapse_secondary_sections is False
+        assert cap.collapsible_min_chars == 0
         assert cap.collapsible_code_min_lines == 20
         assert cap.collapsible_title_max_chars == 12
         assert cap.comfortable_read_chars == 1800
@@ -127,7 +128,7 @@ class TestB1OntologyAndChannelPolicy:
         assert cap.supports_webui_app_cards is False
         assert cap.supports_wide_markdown_table is False
 
-        # C2/C3 frozen enums and policies
+        # C2/C3 frozen enums and policies (incl. PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX)
         assert pol.render_mode_enum == RENDER_MODE_VALUES == ("auto", "card", "post", "text")
         assert pol.actual_render_format_enum == ACTUAL_RENDER_FORMAT_VALUES == (
             "card_v2",
@@ -140,6 +141,27 @@ class TestB1OntologyAndChannelPolicy:
         assert pol.fallback_chain == FALLBACK_CHAIN == ("card_v2", "rich_post", "plain_text")
         assert pol.overflow_primary == "pinned_cloud_doc"
         assert pol.overflow_fallback_order == ("pdf_attachment", "markdown_attachment")
+        assert pol.collapse_secondary_sections_by_length is False
+        assert pol.collapsible_detail_heading_keywords == (
+            "细节",
+            "附录",
+            "原始日志",
+            "参考文件",
+            "技术细节",
+            "排查过程",
+            "排查细节",
+            "完整日志",
+            "详细日志",
+            "details",
+            "appendix",
+            "raw log",
+            "references",
+        )
+        assert pol.collapsible_exclude_mermaid is True
+        assert pol.trailing_interaction_guard_enabled is True
+        assert pol.trailing_close_on_horizontal_rule is True
+        assert pol.trailing_strip_interactive_paragraphs is True
+        assert pol.trailing_drop_empty_panel is True
 
     def test_resolve_pinned_doc_binding_zero_config_and_configured(self, tmp_path: Path) -> None:
         missing = tmp_path / "nonexistent-config.json"
@@ -1057,3 +1079,420 @@ class TestB3OutboundFormatterAndCapabilityNegotiation:
         assert "flowchart LR" not in rep_t2
         assert ":::done" not in rep_t2
         assert (bundled_dir / "__pycache__").exists() == had_pycache
+
+
+# =============================================================================
+# PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX: Dual-Path Anti-Regression Matrix
+# =============================================================================
+
+_INCIDENT_1052_FDE_SAMPLE = """确实漏了这条演进主轴：V2 后半程（原 P06–P09）直接拆成「工具、安全、组织、两周验证」四个切片，缺少「从哪起步、先部署什么、怎样一层层走向新生产关系与新组织关系」的阶梯骨架。
+
+建议 **保留 P01–P05 不动**，在后半程通过 **「新增 1 页总纲 + 原 4 页按阶梯升维」** 补齐（全册 10 页，每页仍守 3–4 个极简「点」和留白）：
+
+### 建议补充与落位（P06–P10）
+- **新增 P06（插在原 P05「两堵墙」之后）· 转型起点与三阶演进全景**
+  - 先立全局阶梯，再进分项拆墙：**起点**（选 1 个高频刚需点 + 最小种子队 + 轻量私有中控，不动老摊子）→ **第一阶 · 新生产关系**（做法与素材沉入公司底座，人定标准、数字员工扛执行）→ **第二阶 · 新组织关系**（从人盯人开长会，演化为骨干掌舵、技术管接口、数字岗位跨部门接力）→ **第三阶 · 能力外溢**（稳态后接通官方接口与能力复制）。
+- **调整原 P06 → 顺延 P07 · 第一阶落地：起点部署什么，如何建立「新生产关系」**
+  - 开头补 1 个「起点部署形态」点（私有中控底座 + 飞书单入口 + 挂载既有工具），再用图文、视频、监控三条产线实证：生产资料与做事规程如何从个人电脑转为公司持续复利。
+- **保留原 P07 → 顺延 P08 · 新生产关系的边界兜底**
+  - 沿用「本地留存、外协隔离、算力明账封顶、合规写死」，明确定位为新生产关系的资产安全与成本兜底。
+- **升级原 P08 → 顺延 P09 · 第二阶落地：如何切向「新组织关系」**
+  - 在「先扛脏活 + 种子队角色升级」基础上，点透组织关系的实质转化：告别靠开会人盯人对齐，转向「一人带一队数字员工」的人机混编协同（骨干做审片与策略掌舵，内部技术做系统与接口主角）。
+- **收口原 P09 → 顺延 P10 · 落回「第 0 步起点动作」**
+  - 明确标出两周验证即整个演进阶梯的「第 0 步」：零硬件重投入、1 个体验群跑 3–5 组真样本，凭硬指标验真后再按阶梯逐层铺开。
+
+### 调整后的跨页承接
+`P05 两堵墙 → 新增 P06 起点与三阶全景 → P07–P08 起点部署与新生产关系 → P09 新组织关系切换 → P10 第 0 步启动验真`
+
+您看这套落位是否符合预期？需要我按这个结构调整并出 V3 审阅稿吗（或有哪几页想调整顺序与合并，直接告诉我）？"""
+
+
+def _load_bundled_feishu_send_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import importlib.util
+    import sys
+
+    import frago
+    from frago.recipes.runtime import frago_recipe as frago_recipe_mod
+
+    bundled_dir = (
+        Path(frago.__file__).resolve().parent
+        / "resources"
+        / "recipes"
+        / "atomic"
+        / "system"
+        / "feishu_send_message"
+    )
+    tmp_recipe = tmp_path / f"feishu_send_message_collapse_{uuid.uuid4().hex[:8]}.py"
+    tmp_recipe.write_text((bundled_dir / "recipe.py").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "frago_recipe", frago_recipe_mod)
+    monkeypatch.setattr(
+        frago_recipe_mod.Recipe, "main", classmethod(lambda cls, argv=None: None)
+    )
+    spec = importlib.util.spec_from_file_location(tmp_recipe.stem, tmp_recipe)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _card_expanded_markdown_text(card: dict[str, Any]) -> str:
+    elements = (card.get("body") or {}).get("elements") or []
+    return "\n\n".join(
+        str(el.get("content") or "") for el in elements if el.get("tag") == "markdown"
+    )
+
+
+def _card_collapsible_panels(card: dict[str, Any]) -> list[dict[str, Any]]:
+    elements = (card.get("body") or {}).get("elements") or []
+    return [el for el in elements if el.get("tag") == "collapsible_panel"]
+
+
+def _panel_text(panel: dict[str, Any]) -> str:
+    sub = panel.get("elements") or []
+    return "\n".join(str(el.get("content") or "") for el in sub if el.get("tag") == "markdown")
+
+
+class TestC2CollapseRevision20261227:
+    """Comprehensive dual-path anti-regression suite for PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX."""
+
+    def test_four_sources_ontology_alignment_and_prompt_consistency(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from frago.server.services.channel_policy import (
+            build_channel_reply_guide,
+            build_channel_system_prompt,
+        )
+        from frago.server.services.primary import outbound_formatter as of_mod
+
+        bundle = get_channel_policy("feishu")
+        mod = _load_bundled_feishu_send_module(tmp_path, monkeypatch)
+
+        # 1. Unified 13-item detail heading whitelist matches across ontology, outbound_formatter & bundled recipe
+        assert bundle.format_policy.collapsible_detail_heading_keywords == mod._DETAIL_SECTION_KEYWORDS
+        assert of_mod._COLLAPSIBLE_HEADING_KEYWORDS == bundle.format_policy.collapsible_detail_heading_keywords
+        assert bundle.format_policy.trailing_interactive_cue_phrases == mod._TRAILING_INTERACTIVE_CUE_PHRASES
+        assert bundle.capability.auto_collapse_secondary_sections is False
+        assert bundle.capability.collapsible_min_chars == 0
+        assert mod.COLLAPSE_LONG_TEXT_THRESHOLD == 0
+
+        # 2. Ontology-driven prompts expose concise collapse boundary without legacy >1000 blind-fold wording
+        sys_prompt = build_channel_system_prompt("feishu")
+        reply_guide = build_channel_reply_guide("feishu")
+        for text in (sys_prompt, reply_guide):
+            assert "默认全展开" in text
+            assert "细节/附录/原始日志/参考文件" in text
+            assert ">20 行非 Mermaid 代码" in text
+            assert "分隔线（---）" in text
+            assert "1,000" not in text
+            assert "1000" not in text
+
+        # 3. builtin-rules.json Feishu entries have zero stale >1000 collapse wording
+        rules_doc = json.loads(BUILTIN_RULES_PATH.read_text(encoding="utf-8"))
+        feishu_rules = [
+            r for r in rules_doc["rules"] if "feishu" in str(r.get("id") or "").lower()
+        ]
+        assert len(feishu_rules) >= 2
+        for rule in feishu_rules:
+            txt = str((rule.get("action") or {}).get("text") or "")
+            assert "1,000" not in txt
+            assert "1000" not in txt
+
+    def test_incident_1052_fde_sample_never_collapses_on_both_paths_and_e2e(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert len(_INCIDENT_1052_FDE_SAMPLE) == 1052
+        mod = _load_bundled_feishu_send_module(tmp_path, monkeypatch)
+
+        # Path A: OverflowRouter.route (server outbound compilation pipeline)
+        plan = OverflowRouter.route(channel="feishu", text=_INCIDENT_1052_FDE_SAMPLE)
+        assert plan.reply_params["render_mode"] == "card"
+        assert plan.overflow_mode == "none"
+        assert not (plan.reply_params.get("collapsible_sections") or [])
+        body_a = plan.reply_params["text"]
+        assert "建议补充与落位（P06–P10）" in body_a
+        assert "调整后的跨页承接" in body_a
+        assert "您看这套落位是否符合预期？需要我按这个结构调整并出 V3 审阅稿吗（或有哪几页想调整顺序与合并，直接告诉我）？" in body_a
+
+        # Path B: Direct call to bundled feishu_send_message.build_reading_card_2_0
+        card_b = mod.build_reading_card_2_0(_INCIDENT_1052_FDE_SAMPLE)
+        assert _card_collapsible_panels(card_b) == []
+        expanded_b = _card_expanded_markdown_text(card_b)
+        assert "建议补充与落位（P06–P10）" in expanded_b
+        assert "调整后的跨页承接" in expanded_b
+        assert "您看这套落位是否符合预期？需要我按这个结构调整并出 V3 审阅稿吗（或有哪几页想调整顺序与合并，直接告诉我）？" in expanded_b
+
+        # End-to-end Path A -> Path B
+        card_e2e = mod.build_reading_card_2_0(
+            plan.reply_params["text"],
+            card_title=plan.reply_params.get("card_title", ""),
+            collapsible_sections=plan.reply_params.get("collapsible_sections") or [],
+        )
+        assert _card_collapsible_panels(card_e2e) == []
+        expanded_e2e = _card_expanded_markdown_text(card_e2e)
+        assert "建议补充与落位（P06–P10）" in expanded_e2e
+        assert "调整后的跨页承接" in expanded_e2e
+        assert "您看这套落位是否符合预期？" in expanded_e2e
+
+    def test_long_multi_section_business_card_1200_to_1750_chars_never_folds_both_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_bundled_feishu_send_module(tmp_path, monkeypatch)
+        long_business = (
+            "# 季度交付推进方案\n\n"
+            "## 一、客户痛点与目标对齐\n"
+            + ("本阶段围绕核心交付链路打通真实业务闭环，明确各角色边界与验收标准，避免空转与重复沟通。" * 11)
+            + "\n\n## 二、实施节奏与里程碑\n"
+            + ("第一周完成基线盘点与样板间联调，第二周跑通全量主流程压测并沉淀标准交付手册。" * 11)
+            + "\n\n### 三、资源投入与风险对策\n"
+            + ("保持现有团队规模不变，通过标准化模板与自动化巡检降低返工成本，关键节点每日复盘。" * 11)
+            + "\n\n### 四、下一步确认事项\n"
+            "以上三段计划已按优先级排好，您看节奏安排是否需要微调？"
+        )
+        assert 1200 <= len(long_business) <= 1750
+
+        # Path A
+        plan = OverflowRouter.route(channel="feishu", text=long_business)
+        assert plan.reply_params["render_mode"] == "card"
+        assert not (plan.reply_params.get("collapsible_sections") or [])
+        for heading in ("一、客户痛点与目标对齐", "二、实施节奏与里程碑", "三、资源投入与风险对策", "四、下一步确认事项"):
+            assert heading in plan.reply_params["text"]
+        assert "您看节奏安排是否需要微调？" in plan.reply_params["text"]
+
+        # Path B
+        card = mod.build_reading_card_2_0(long_business)
+        assert _card_collapsible_panels(card) == []
+        expanded = _card_expanded_markdown_text(card)
+        for heading in ("一、客户痛点与目标对齐", "二、实施节奏与里程碑", "三、资源投入与风险对策", "四、下一步确认事项"):
+            assert heading in expanded
+        assert "您看节奏安排是否需要微调？" in expanded
+
+    def test_whitelisted_detail_sections_long_code_refs_and_mermaid_exemption_both_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_bundled_feishu_send_module(tmp_path, monkeypatch)
+
+        # 1. All 13 whitelisted keywords (case-insensitive) fold on BOTH paths
+        for kw_heading in (
+            "## 技术细节",
+            "### 附录",
+            "### 原始日志",
+            "### 参考文件",
+            "### 排查过程",
+            "### 排查细节",
+            "### 完整日志",
+            "### 详细日志",
+            "### Details",
+            "### APPENDIX",
+            "### Raw Log",
+            "### References",
+        ):
+            sample = f"核心结论正常。\n\n{kw_heading}\n这是需要收纳的辅料记录条目。"
+            plan = OverflowRouter.route(channel="feishu", text=sample)
+            secs_a = plan.reply_params.get("collapsible_sections") or []
+            assert len(secs_a) == 1, f"Path A failed to fold {kw_heading}"
+            assert secs_a[0]["expanded"] is False
+            assert "这是需要收纳的辅料记录条目。" in secs_a[0]["content"]
+
+            card_b = mod.build_reading_card_2_0(sample)
+            panels_b = _card_collapsible_panels(card_b)
+            assert len(panels_b) == 1, f"Path B failed to fold {kw_heading}"
+            assert panels_b[0]["expanded"] is False
+            assert "这是需要收纳的辅料记录条目。" in _panel_text(panels_b[0])
+
+        # 2. >20-line non-Mermaid code + scrubbed local reference + explicit collapsible_sections
+        long_code = "```python\n" + "\n".join(f"line_{i} = {i}" for i in range(24)) + "\n```"
+        sample_mixed = (
+            "核查结论：见 [日志](file:///Users/alice/.frago/data/frago-dev/run.log)。\n\n"
+            f"{long_code}"
+        )
+        plan_m = OverflowRouter.route(
+            channel="feishu",
+            text=sample_mixed,
+            collapsible_sections=[{"title": "手动折叠区", "content": "显式传入内容", "expanded": False}],
+        )
+        secs_m = plan_m.reply_params.get("collapsible_sections") or []
+        titles_m = [s["title"] for s in secs_m]
+        assert any("手动折叠区" in t for t in titles_m)
+        assert any("代码片段" in t for t in titles_m)
+        assert any("本机参考" in t for t in titles_m)
+
+        cleaned_b, refs_b = mod.clean_local_file_paths(sample_mixed)
+        card_m = mod.build_reading_card_2_0(
+            cleaned_b,
+            collapsible_sections=[{"title": "手动折叠区", "content": "显式传入内容", "expanded": False}],
+            collected_refs=refs_b,
+        )
+        panels_m = _card_collapsible_panels(card_m)
+        assert len(panels_m) == 3
+
+        # 3. Detail heading containing Mermaid MUST NOT collapse on either path
+        detail_with_mermaid = (
+            "主流程核查完成。\n\n"
+            "### 技术细节\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            "    A[检查]:::done --> B[发布]:::doing\n"
+            "```"
+        )
+        plan_mm = OverflowRouter.route(channel="feishu", text=detail_with_mermaid)
+        assert not (plan_mm.reply_params.get("collapsible_sections") or [])
+        assert "```mermaid" in plan_mm.reply_params["text"]
+
+        card_mm = mod.build_reading_card_2_0(detail_with_mermaid)
+        assert _card_collapsible_panels(card_mm) == []
+        assert "✅ 检查" in _card_expanded_markdown_text(card_mm)
+
+    def test_guardrail_horizontal_rule_natural_closure_and_code_fence_immunity_both_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_bundled_feishu_send_module(tmp_path, monkeypatch)
+
+        # 1. Standalone horizontal rule closes detail section; content after HR stays expanded
+        for hr in ("---", "***", "___"):
+            sample = (
+                "核心结论：已完成回归。\n\n"
+                "### 技术细节\n"
+                "查询耗时 118ms，命中一级缓存。\n\n"
+                f"{hr}\n\n"
+                "以上结果已同步归档，下一步推进灰度发布。"
+            )
+            plan = OverflowRouter.route(channel="feishu", text=sample)
+            secs = plan.reply_params.get("collapsible_sections") or []
+            assert len(secs) == 1
+            assert "查询耗时 118ms" in secs[0]["content"]
+            assert "下一步推进灰度发布" not in secs[0]["content"]
+            assert "以上结果已同步归档，下一步推进灰度发布。" in plan.reply_params["text"]
+
+            card = mod.build_reading_card_2_0(sample)
+            panels = _card_collapsible_panels(card)
+            assert len(panels) == 1
+            assert "查询耗时 118ms" in _panel_text(panels[0])
+            assert "下一步推进灰度发布" not in _panel_text(panels[0])
+            assert "以上结果已同步归档，下一步推进灰度发布。" in _card_expanded_markdown_text(card)
+
+        # 2. Horizontal rule INSIDE a fenced code block does NOT prematurely split the detail panel;
+        #    the trailing question after the code block is still rescued by trailing interaction stripping.
+        sample_yaml_hr = (
+            "配置检查完成。\n\n"
+            "### 附录\n"
+            "```yaml\n"
+            "---\n"
+            "mode: strict\n"
+            "---\n"
+            "```\n\n"
+            "您看这个配置是否可以直接生效？"
+        )
+        plan_y = OverflowRouter.route(channel="feishu", text=sample_yaml_hr)
+        secs_y = plan_y.reply_params.get("collapsible_sections") or []
+        assert len(secs_y) == 1
+        assert "mode: strict" in secs_y[0]["content"]
+        assert "您看这个配置是否可以直接生效？" not in secs_y[0]["content"]
+        assert "您看这个配置是否可以直接生效？" in plan_y.reply_params["text"]
+
+        card_y = mod.build_reading_card_2_0(sample_yaml_hr)
+        panels_y = _card_collapsible_panels(card_y)
+        assert len(panels_y) == 1
+        assert "mode: strict" in _panel_text(panels_y[0])
+        assert "您看这个配置是否可以直接生效？" not in _panel_text(panels_y[0])
+        assert "您看这个配置是否可以直接生效？" in _card_expanded_markdown_text(card_y)
+
+    def test_guardrail_trailing_interaction_stripping_and_no_false_positive_both_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_bundled_feishu_send_module(tmp_path, monkeypatch)
+
+        cases = [
+            (
+                "question_mark",
+                "已完成排查。\n\n### 附录\n堆栈显示上游超时 3 次。\n\n您看是否需要我现在重试？",
+                "堆栈显示上游超时 3 次。",
+                "您看是否需要我现在重试？",
+            ),
+            (
+                "letter_options",
+                "方案已备齐。\n\n### 附录\n基准延迟 42ms，内存占用正常。\n\nA. 立即切换生产流量\nB. 保留灰度观察 24 小时\nC. 暂停变更",
+                "基准延迟 42ms",
+                "A. 立即切换生产流量",
+            ),
+            (
+                "bold_letter_options",
+                "方案已备齐。\n\n### 附录\n基准延迟 42ms。\n\n- **A**：立即部署\n- **B**：明日再看",
+                "基准延迟 42ms",
+                "- **A**：立即部署",
+            ),
+            (
+                "cta_without_question_mark",
+                "日志已归档。\n\n### 技术细节\n共扫描 18 个分片，0 异常。\n\n请确认上述方案无误，如有调整直接告诉我。",
+                "共扫描 18 个分片",
+                "请确认上述方案无误，如有调整直接告诉我。",
+            ),
+            (
+                "numbered_options_plus_reply_cta",
+                "诊断完成。\n\n### 排查过程\n端口 8093 处于健康状态。\n\n1. 立即同步本机配方\n2. 仅保留仓库代码改动\n\n请回复 1 或 2。",
+                "端口 8093 处于健康状态。",
+                "1. 立即同步本机配方",
+            ),
+        ]
+
+        for label, sample, expected_folded, expected_expanded in cases:
+            # Path A
+            plan = OverflowRouter.route(channel="feishu", text=sample)
+            secs = plan.reply_params.get("collapsible_sections") or []
+            assert len(secs) == 1, f"[{label}] Path A panel count mismatch"
+            assert expected_folded in secs[0]["content"], f"[{label}] Path A missing folded body"
+            assert expected_expanded not in secs[0]["content"], f"[{label}] Path A swallowed tail"
+            assert expected_expanded in plan.reply_params["text"], f"[{label}] Path A missing expanded tail"
+
+            # Path B
+            card = mod.build_reading_card_2_0(sample)
+            panels = _card_collapsible_panels(card)
+            assert len(panels) == 1, f"[{label}] Path B panel count mismatch"
+            assert expected_folded in _panel_text(panels[0]), f"[{label}] Path B missing folded body"
+            assert expected_expanded not in _panel_text(panels[0]), f"[{label}] Path B swallowed tail"
+            assert expected_expanded in _card_expanded_markdown_text(card), f"[{label}] Path B missing expanded tail"
+
+        # Non-interactive technical numbered list inside detail section MUST stay folded (no false stripping)
+        tech_only = (
+            "改动摘要已完成。\n\n"
+            "### 技术细节\n"
+            "具体参数调整如下：\n\n"
+            "1. `timeout_ms` 从 5000 调整为 8000\n"
+            "2. `max_retries` 从 2 调整为 3"
+        )
+        plan_t = OverflowRouter.route(channel="feishu", text=tech_only)
+        secs_t = plan_t.reply_params.get("collapsible_sections") or []
+        assert len(secs_t) == 1
+        assert "timeout_ms" in secs_t[0]["content"]
+        assert "max_retries" in secs_t[0]["content"]
+        assert "timeout_ms" not in plan_t.reply_params["text"]
+
+        card_t = mod.build_reading_card_2_0(tech_only)
+        panels_t = _card_collapsible_panels(card_t)
+        assert len(panels_t) == 1
+        assert "timeout_ms" in _panel_text(panels_t[0])
+        assert "timeout_ms" not in _card_expanded_markdown_text(card_t)
+
+    def test_guardrail_empty_panel_protection_after_strip_or_hr_both_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_bundled_feishu_send_module(tmp_path, monkeypatch)
+
+        # Case 1: Detail section contains ONLY a trailing question -> 0 collapsible panels
+        only_question = "已完成核对。\n\n### 附录\n您看是否可以直接发版？"
+        plan_q = OverflowRouter.route(channel="feishu", text=only_question)
+        assert not (plan_q.reply_params.get("collapsible_sections") or [])
+        assert "您看是否可以直接发版？" in plan_q.reply_params["text"]
+
+        card_q = mod.build_reading_card_2_0(only_question)
+        assert _card_collapsible_panels(card_q) == []
+        assert "您看是否可以直接发版？" in _card_expanded_markdown_text(card_q)
+
+        # Case 2: Detail section starts with horizontal rule (empty before HR) -> 0 collapsible panels
+        empty_before_hr = "已完成核对。\n\n### 技术细节\n---\n全部指标正常，无需额外操作。"
+        plan_hr = OverflowRouter.route(channel="feishu", text=empty_before_hr)
+        assert not (plan_hr.reply_params.get("collapsible_sections") or [])
+        assert "全部指标正常，无需额外操作。" in plan_hr.reply_params["text"]
+
+        card_hr = mod.build_reading_card_2_0(empty_before_hr)
+        assert _card_collapsible_panels(card_hr) == []
+        assert "全部指标正常，无需额外操作。" in _card_expanded_markdown_text(card_hr)

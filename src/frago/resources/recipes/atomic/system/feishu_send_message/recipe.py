@@ -114,7 +114,9 @@ NATIVE_TABLE_MAX_ROWS = 12
 NATIVE_TABLE_MAX_CELL_CHARS = 40
 NATIVE_TABLE_MAX_PER_CARD = 5
 COLLAPSE_CODE_LINES_THRESHOLD = 20
-COLLAPSE_LONG_TEXT_THRESHOLD = 1000
+# PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX: 彻底废止 >1,000 字按位置盲折普通业务小节，
+# 保留该常量并置为 0 以保持兼容；自动折叠仅限统一白名单四类场景。
+COLLAPSE_LONG_TEXT_THRESHOLD = 0
 COLLAPSE_TITLE_MAX_CHARS = 12
 MAX_CARD_JSON_BYTES = 28000
 MAX_POST_JSON_BYTES = 28000
@@ -143,6 +145,7 @@ _MD_QUOTE_RE = re.compile(r"(?m)^\s*>\s+\S")
 _MD_HR_RE = re.compile(r"(?m)^\s*(?:---+|\*\*\*+|___+)\s*$")
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
 
+# 与 src/frago/ontology/frago.json ChannelDeliveryFormatPolicy.auto_collapse_policy 完全对齐
 _DETAIL_SECTION_KEYWORDS = (
     "细节",
     "附录",
@@ -150,12 +153,68 @@ _DETAIL_SECTION_KEYWORDS = (
     "参考文件",
     "技术细节",
     "排查过程",
+    "排查细节",
+    "完整日志",
     "详细日志",
     "details",
     "appendix",
     "raw log",
     "references",
 )
+
+_TRAILING_INTERACTIVE_CUE_PHRASES = (
+    "您看",
+    "你看",
+    "是否",
+    "需要我",
+    "要不要",
+    "请确认",
+    "下一步",
+    "直接告诉我",
+    "请告诉我",
+    "请回复",
+    "回复",
+    "请选择",
+    "请选",
+    "请拍板",
+    "请指示",
+    "请告知",
+    "您觉得",
+    "你觉得",
+    "方便吗",
+    "可以吗",
+    "行吗",
+    "好吗",
+    "同意吗",
+    "确认一下",
+    "选 A",
+    "选 B",
+    "选A",
+    "选B",
+)
+
+_LETTER_OPTION_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?(?:\[?([A-Ea-e])\]?(?:\*\*)?\s*[.、:：)）]|方案\s*([A-Ea-e])(?:\*\*)?(?:\s*[.、:：)）·\-]|\s+))"
+)
+_NUMBERED_OPTION_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?(\d+)(?:\*\*)?\s*[.、:：)）]"
+)
+_LOG_PREFIX_RE = re.compile(
+    r"^\s*(?:\[?(?:DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|TRACE)\]?[:\s]|Traceback\s*\(|File\s+\")"
+)
+_REPLY_ACTION_RE = re.compile(
+    r"(?:请|直接|可以|只需|麻烦)?回复\s*(?:\d|[A-Za-z]|「|『|选|确认|同意|数字|序号|编号|即可|一下|我)"
+    r"|请.{0,8}回复"
+    r"|回复\s*[A-Ea-e1-9]\s*(?:或|/|、|还是)\s*[A-Ea-e1-9]"
+    r"|选\s*[A-Ea-e1-9](?:\s*(?:或|/|、|还是)\s*[A-Ea-e1-9])?"
+)
+_KV_BOOL_LINE_RE = re.compile(
+    r"^\s*[\w\u4e00-\u9fff.\-]+\s*[:=：]\s*(?:true|false|yes|no|0|1|on|off)\s*$",
+    re.IGNORECASE,
+)
+_URL_STRIP_RE = re.compile(r"https?://\S+")
+_INLINE_CODE_STRIP_RE = re.compile(r"`[^`\n]+`")
+_FENCED_CODE_STRIP_RE = re.compile(r"```[^\n]*\n[\s\S]*?```")
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -417,7 +476,154 @@ def _make_collapsible_panel(title: str, elements: list[dict], *, expanded: bool 
 
 def _is_detail_heading(heading_text: str) -> bool:
     low = heading_text.strip().lower()
+    if not low:
+        return False
     return any(kw in low for kw in _DETAIL_SECTION_KEYWORDS)
+
+
+def _split_on_horizontal_rule_code_aware(text: str) -> tuple[str, str, bool]:
+    """辅料区块分隔线自然闭合：仅识别代码块外的独立水平分隔线。"""
+    lines = text.splitlines()
+    in_fence = False
+    for idx, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and _MD_HR_RE.match(line):
+            before = "\n".join(lines[:idx]).strip()
+            after = "\n".join(lines[idx + 1 :]).strip()
+            return before, after, True
+    return text.strip(), "", False
+
+
+def _split_paragraphs_code_aware(text: str) -> list[str]:
+    """按空行分段（保持围栏代码块内部完整不被切开）。"""
+    paragraphs: list[str] = []
+    buf: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            buf.append(line)
+            continue
+        if not in_fence and not line.strip():
+            chunk = "\n".join(buf).strip()
+            if chunk:
+                paragraphs.append(chunk)
+            buf = []
+            continue
+        buf.append(line)
+    chunk = "\n".join(buf).strip()
+    if chunk:
+        paragraphs.append(chunk)
+    return paragraphs
+
+
+def _is_pure_code_paragraph(para: str) -> bool:
+    s = para.strip()
+    if not s.startswith("```"):
+        return False
+    return _FENCED_CODE_STRIP_RE.sub("", s).strip() == ""
+
+
+def _is_letter_option_list(para: str) -> bool:
+    lines = [ln for ln in para.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return False
+    letters: list[str] = []
+    for ln in lines:
+        m = _LETTER_OPTION_LINE_RE.match(ln)
+        if m:
+            letter = (m.group(1) or m.group(2) or "").lower()
+            if letter:
+                letters.append(letter)
+    return len(letters) >= 2 and letters[:2] == ["a", "b"]
+
+
+def _is_numbered_list(para: str) -> bool:
+    lines = [ln for ln in para.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return False
+    nums: list[int] = []
+    for ln in lines:
+        m = _NUMBERED_OPTION_LINE_RE.match(ln)
+        if m:
+            nums.append(int(m.group(1)))
+    return len(nums) >= 2 and nums[:2] == [1, 2]
+
+
+def _is_interactive_prose(para: str) -> bool:
+    if _is_pure_code_paragraph(para):
+        return False
+    prose = _FENCED_CODE_STRIP_RE.sub("", para)
+    prose = _URL_STRIP_RE.sub("", prose)
+    prose = _INLINE_CODE_STRIP_RE.sub("", prose).strip()
+    if not prose:
+        return False
+
+    non_empty = [ln.strip() for ln in prose.splitlines() if ln.strip()]
+    if non_empty and all(_LOG_PREFIX_RE.match(ln) for ln in non_empty):
+        return False
+    if non_empty and all(_KV_BOOL_LINE_RE.match(ln) for ln in non_empty):
+        return False
+
+    if "？" in prose or "?" in prose:
+        return True
+    if _REPLY_ACTION_RE.search(prose):
+        return True
+
+    low = prose.lower()
+    for phrase in _TRAILING_INTERACTIVE_CUE_PHRASES:
+        if not phrase or phrase == "回复":
+            continue
+        if phrase.lower() in low:
+            return True
+    return False
+
+
+def _strip_trailing_interactive_paragraphs(section_body: str) -> tuple[str, str]:
+    """从文末辅料区块末尾剥离连续面向人类的提问、待拍板选项或行动号召段落。"""
+    paragraphs = _split_paragraphs_code_aware(section_body)
+    if not paragraphs:
+        return "", ""
+
+    cut = len(paragraphs)
+    while cut > 0:
+        para = paragraphs[cut - 1]
+        if _is_pure_code_paragraph(para):
+            break
+        if _is_interactive_prose(para) or _is_letter_option_list(para):
+            cut -= 1
+            continue
+        if _is_numbered_list(para):
+            if cut < len(paragraphs):
+                cut -= 1
+                continue
+            if cut >= 2 and _is_interactive_prose(paragraphs[cut - 2]):
+                cut -= 2
+                continue
+        break
+
+    if cut == len(paragraphs):
+        return section_body.strip(), ""
+    fold_part = "\n\n".join(paragraphs[:cut]).strip()
+    released_part = "\n\n".join(paragraphs[cut:]).strip()
+    return fold_part, released_part
+
+
+def _split_collapsible_body_and_released_tail(
+    section_body: str, *, is_last_section: bool
+) -> tuple[str, str, bool]:
+    """落实 PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX 三道硬护栏：
+    1) 分隔线自然闭合；2) 文末交互段自动剥离；3) 返回空主体时由调用方跳过空壳面板。
+    """
+    before_hr, after_hr, has_hr = _split_on_horizontal_rule_code_aware(section_body)
+    if has_hr:
+        return before_hr, after_hr, True
+    if is_last_section:
+        fold_part, released_part = _strip_trailing_interactive_paragraphs(section_body)
+        return fold_part, released_part, False
+    return section_body.strip(), "", False
 
 
 _MERMAID_STATUS_ICONS = {
@@ -1490,7 +1696,10 @@ def _split_top_level_sections(text: str) -> list[tuple[str, int, str]]:
                 cur_title = m.group(2).strip()
                 cur_lines = []
                 continue
-            m_label = re.match(r"^\s*(细节|附录|原始日志|参考文件|技术细节)[：:]\s*(.*)$", line)
+            m_label = re.match(
+                r"^\s*(细节|附录|原始日志|参考文件|技术细节|排查过程|排查细节|完整日志|详细日志)[：:]\s*(.*)$",
+                line,
+            )
             if m_label:
                 if cur_lines or cur_title:
                     sections.append((cur_title, cur_level, "\n".join(cur_lines).strip()))
@@ -1567,9 +1776,6 @@ def build_reading_card_2_0(
 ) -> dict:
     """将正文编译为符合 C2 视觉调性与阈值的飞书 Card JSON 2.0 阅读卡。"""
     body_text = str(text or "").strip()
-    # 兜底防线：即便调用方直接调 build_reading_card_2_0，也绝不允许裸 Mermaid 围栏进入 Card 2.0
-    if has_mermaid_block(body_text):
-        body_text = replace_mermaid_with_visual_text(body_text)
     effective_title = str(card_title or "").strip()
     effective_subtitle = str(card_subtitle or "").strip()
     theme = str(card_theme or "wathet").strip().lower()
@@ -1593,11 +1799,18 @@ def build_reading_card_2_0(
 
     elements: list[dict] = []
     table_counter = [0]
-    is_long_text = len(_MERMAID_SLOT_RE.sub("", body_text)) > COLLAPSE_LONG_TEXT_THRESHOLD
 
     sections = _split_top_level_sections(body_text)
-    h2_seen = 0
-    for sec_title, sec_level, sec_body in sections:
+    last_idx = len(sections) - 1
+    for sec_idx, (sec_title, sec_level, sec_body) in enumerate(sections):
+        has_mermaid_slot = bool(
+            (mermaid_elements and _MERMAID_SLOT_RE.search(sec_body or ""))
+            or has_mermaid_block(sec_body or "")
+        )
+        # 兜底防线：即便调用方直接调 build_reading_card_2_0，也绝不允许裸 Mermaid 围栏进入 Card 2.0
+        if has_mermaid_block(sec_body or ""):
+            sec_body = replace_mermaid_with_visual_text(sec_body or "")
+
         if sec_level == 0:
             if sec_body:
                 elements.extend(
@@ -1610,21 +1823,34 @@ def build_reading_card_2_0(
                 )
             continue
 
-        if sec_level == 2:
-            h2_seen += 1
-
-        has_mermaid_slot = bool(mermaid_elements and _MERMAID_SLOT_RE.search(sec_body or ""))
-        should_fold = _is_detail_heading(sec_title) or (
-            is_long_text and sec_level == 2 and h2_seen >= 2 and not has_mermaid_slot
-        )
+        # PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX:
+        # 彻底废止按位置/总字数盲折普通业务小节；仅折叠白名单辅料标题且不含 Mermaid 的区块
+        should_fold = _is_detail_heading(sec_title) and not has_mermaid_slot
         if should_fold:
-            panel_elements = _compile_markdown_block_to_elements(
-                sec_body or "（无内容）",
-                allow_nested_collapse=False,
-                table_counter=table_counter,
-                mermaid_elements=mermaid_elements,
+            fold_body, released_tail, closed_by_hr = _split_collapsible_body_and_released_tail(
+                sec_body or "",
+                is_last_section=(sec_idx == last_idx),
             )
-            elements.append(_make_collapsible_panel(sec_title, panel_elements, expanded=False))
+            # 空壳防护：剥离尾段后若主体为空，不生成空折叠面板
+            if fold_body:
+                panel_elements = _compile_markdown_block_to_elements(
+                    fold_body,
+                    allow_nested_collapse=False,
+                    table_counter=table_counter,
+                    mermaid_elements=mermaid_elements,
+                )
+                elements.append(_make_collapsible_panel(sec_title, panel_elements, expanded=False))
+            if released_tail:
+                if closed_by_hr and fold_body:
+                    elements.append({"tag": "hr"})
+                elements.extend(
+                    _compile_markdown_block_to_elements(
+                        released_tail,
+                        allow_nested_collapse=True,
+                        table_counter=table_counter,
+                        mermaid_elements=mermaid_elements,
+                    )
+                )
         else:
             heading_prefix = f"**{sec_title}**"
             combined = f"{heading_prefix}\n\n{sec_body}" if sec_body else heading_prefix

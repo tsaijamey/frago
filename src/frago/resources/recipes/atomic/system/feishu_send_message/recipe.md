@@ -235,7 +235,7 @@ frago 的飞书无状态智能出站配方（v4.2.0）。100% 兼容 v3.0.0 / v4
 ## C2 渲染与降级铁律
 
 1. **档位 0 轻量纯文本**：路径清洗后 `<=120` 字且 `<=2` 非空行且不含 Markdown 语法且未传卡片组件参数 → 走 `plain_text`。
-2. **档位 1 Card JSON 2.0**：仅当显式传 `card_title` 或首行是 `# ` 一级标题时启用 `wathet` 眉栏，否则采用无头极简白卡；2–3 列且 `<=12` 行简短表走原生 `table`（单卡 `<=5` 表），宽表/长表自动降级紧凑分层列表；细节/附录、`>20` 行代码块、`>1000` 字次要二级章节及本机参考文件清单自动收入 `collapsible_panel`（默认折叠，标题 `<=12` 字）。
+2. **档位 1 Card JSON 2.0**：仅当显式传 `card_title` 或首行是 `# ` 一级标题时启用 `wathet` 眉栏，否则采用无头极简白卡；2–3 列且 `<=12` 行简短表走原生 `table`（单卡 `<=5` 表），宽表/长表自动降级紧凑分层列表；自动折叠按 `PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX` 仅限显式辅料类标题（统一 13 词表且不含 Mermaid）、`>20` 行非 Mermaid 代码块、本机参考文件清单与显式 `collapsible_sections`（默认折叠，标题 `<=12` 字），普通业务小节一律默认展开，并强制分隔线自然闭合、文末交互段自动剥离防吞与空壳防护。
 3. **三级平滑降级**：`L1 card_v2 → L2 rich_post (post) → L3 cleaned_plain_text (text)`，序列化硬上限 `28 KB`。
 4. **Mermaid 双层渲染兜底（v4.1.0）**：
    - **第一层（真图直嵌，首选）**：拦截正文、二级章节、折叠区与透传 `card_json` 中的全部 ```` ```mermaid ```` 围栏，在 `0700` 独立临时目录（`tempfile.TemporaryDirectory`，退出自动清理，零落盘）渲染为柔白留白圆角高清 PNG（macOS 沙盒内走原生 `WKWebView` + 包内 `mermaid.min.js`/`frago-theme.js` 并修复 WebKit `foreignObject` 伪元素定位，Linux 跨平台走无头 Chromium / CLI SVG 备选），经 `POST /im/v1/images` 上传后在原位插入 `{"tag": "img", "img_key": ..., "mode": "fit_horizontal", "alt": {"tag": "plain_text", "content": "流程图"}}`，避免被误折进代码折叠面板；

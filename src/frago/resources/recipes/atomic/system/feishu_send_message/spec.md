@@ -31,7 +31,7 @@ page: false
    - 档位 0 轻量纯文本：路径清洗后 `<=120` 字且 `<=2` 非空行且无 Markdown 语法且未传 `card_title`/`inline_images`/`action_links`/`collapsible_sections`/`decision_card`；
    - 档位 1 Card JSON 2.0：仅当显式传 `card_title` 或正文首行 `# ` 一级标题时启用 `wathet` 眉栏（支持显式 `card_theme`），否则一律无头极简白卡；
    - 原生表格边界：2–3 列且 `<=12` 行且单格简短编译为原生 `table`（单卡 `<=5` 表），其余自动降级为紧凑分层列表；
-   - 自动折叠（`collapsible_panel`，`expanded: false`，标题 `<=12` 字）：命中细节/附录区块、`>20` 行代码块、`>1000` 字次要二级章节或本机参考文件名清单时自动折叠；
+   - 自动折叠（`collapsible_panel`，`expanded: false`，标题 `<=12` 字，按 `PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX` 修订）：**彻底废止按字数/位置盲折普通业务小节**，仅限四类白名单触发——① 显式辅料类标题区块（命中统一词表 `细节/附录/原始日志/参考文件/技术细节/排查过程/排查细节/完整日志/详细日志/details/appendix/raw log/references` 且不含 Mermaid）、② `>20` 行非 Mermaid 代码块、③ 清洗归集的本机参考文件名清单、④ 显式传入的 `collapsible_sections`；并强制三道硬护栏（代码块外水平分隔线自然闭合、文末辅料区面向人类的问话/待拍板选项/行动号召自动剥离至展开区、剥离后空主体不生成空折叠面板）；
    - 序列化硬上限 `28 KB`，执行 `L1 card_v2 → L2 rich_post → L3 cleaned_plain_text` 三级平滑降级。
 3. **路径清洗与受控图文（C5）**：
    - `clean_local_paths` 默认 `true`，纯字符串清洗 `[名](file:///...)`、裸 `file:///` 与本机用户目录前缀，绝不读取目标文件；
