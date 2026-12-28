@@ -75,6 +75,28 @@ def test_silent_debugger_extension_api_enabled_for_all_extension_brands(launched
     assert app_args[-1] == "--app=http://127.0.0.1:8093/#/sessions"
 
 
+def test_disable_infobars_only_applied_to_cft_brand(launched):
+    """Only Chrome for Testing gets --disable-infobars for its channel banner."""
+    cft_args = launched(brand="cft")
+    assert "--disable-infobars" in cft_args
+    assert cft_args[-1] == "about:blank"
+
+    cft_app_args = launched(brand="cft", app_url="http://127.0.0.1:8093/#/sessions")
+    assert "--disable-infobars" in cft_app_args
+    assert cft_app_args[-1] == "--app=http://127.0.0.1:8093/#/sessions"
+
+    for other_brand in ("edge", "chromium"):
+        other_args = launched(brand=other_brand)
+        assert "--disable-infobars" not in other_args
+        assert other_args[-1] == "about:blank"
+
+        other_app_args = launched(
+            brand=other_brand, app_url="http://127.0.0.1:8093/#/sessions"
+        )
+        assert "--disable-infobars" not in other_app_args
+        assert other_app_args[-1] == "--app=http://127.0.0.1:8093/#/sessions"
+
+
 # ── proxy ───────────────────────────────────────────────────────────
 
 def test_no_cli_proxy_flags_so_extension_options_page_owns_proxy(launched, monkeypatch):

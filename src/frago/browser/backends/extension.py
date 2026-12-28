@@ -840,6 +840,12 @@ def launch_chrome_with_extension(bundle_dir: Path,
         "--silent-debugger-extension-api",
     ]
 
+    if brand == "cft":
+        # Suppress Chrome for Testing's "only for automated testing" channel
+        # infobar without affecting non-CfT browsers
+        # (PM-RELEASE-20261228-EXT-SILENT-DEBUGGER-2).
+        args.append("--disable-infobars")
+
     if linux_needs_no_sandbox(binary):
         args.extend(["--no-sandbox", "--disable-setuid-sandbox", "--test-type"])
 

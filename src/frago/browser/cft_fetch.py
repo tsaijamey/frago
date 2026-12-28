@@ -360,6 +360,7 @@ if [ -n "$BUNDLE_DIR" ]; then
     --enable-logging=stderr \
     --disable-sync \
     --silent-debugger-extension-api \
+    --disable-infobars \
     "$@"
 fi
 
@@ -371,6 +372,7 @@ exec "$REAL_BIN" \
   --enable-logging=stderr \
   --disable-sync \
   --silent-debugger-extension-api \
+  --disable-infobars \
   "$@"
 """
 

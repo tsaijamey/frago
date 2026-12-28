@@ -13,7 +13,7 @@ frago browser install   # 取 frago 自带的 Chrome for Testing；已经有就�
 
 start 自动完成：没有 CfT 就先取一份 → 选浏览器 → 拉起 native messaging daemon → 写 manifest → 加载 frago 扩展启动浏览器 → 等待桥握手。
 
-默认启动（含 macOS CfT 透明包装器）自动附加 `--silent-debugger-extension-api`，对所有扩展后端浏览器静默顶部「已开始调试此浏览器」提示横幅，不影响后台标签唤醒、无感截图等 `chrome.debugger` 能力；排障时以 `frago browser status` 与守护日志为准，勿因无横幅误判扩展未附着。
+默认启动（含 macOS CfT 透明包装器）自动附加 `--silent-debugger-extension-api`，对所有扩展后端浏览器静默顶部「已开始调试此浏览器」提示横幅，同时对 Chrome 测试版额外附加 `--disable-infobars` 静默「Chrome 测试版仅适用于自动测试」渠道提示栏；两项均不影响后台标签唤醒、无感截图等 `chrome.debugger` 能力，排障时以 `frago browser status` 与守护日志为准，勿因无横幅误判扩展未附着。
 
 **Chrome for Testing 是 frago 的默认浏览器**，它由 frago 自己下载、放在 `~/.frago/tools/chrome-for-testing/`，所有机器上都是这个位置。它排第一是因为它永远不是用户日常在用的那个浏览器，也不带厂商的登录与自动更新服务。选浏览器的顺序固定：Chrome for Testing → Edge Stable → Edge Beta → Edge Dev → Chromium → Chrome Beta → Chrome Dev → Chrome Canary → Brave → Vivaldi，取第一个可用的；CfT 之后的都是用户自己装的浏览器，只在 frago 没有自己那份 CfT 时才轮到。Chrome Stable 排在最后且被扩展后端排除：v137 起它静默忽略 `--load-extension`，而且它通常是用户自己天天在用的那个浏览器，agent 不该默认闯进去。`-b cdp` 的顺序同理：Edge → Chromium → Chrome。
 

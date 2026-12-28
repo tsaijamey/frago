@@ -376,6 +376,7 @@ def test_macos_wrapper_bare_launch_prepares_extension_and_profile(tmp_path, argv
     assert "--enable-logging=stderr" in passed
     assert "--disable-sync" in passed
     assert "--silent-debugger-extension-api" in passed
+    assert "--disable-infobars" in passed
     assert not any(a.startswith("--remote-debugging-port") for a in passed)
     for orig in argv:
         assert orig in passed
@@ -405,6 +406,7 @@ def test_macos_wrapper_fallback_without_bundle_passes_silent_debugger_flag(tmp_p
     assert not any(a.startswith("--load-extension") for a in passed)
     assert "--disable-sync" in passed
     assert "--silent-debugger-extension-api" in passed
+    assert "--disable-infobars" in passed
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS .app wrapper")
