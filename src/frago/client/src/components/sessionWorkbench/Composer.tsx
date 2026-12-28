@@ -1610,10 +1610,12 @@ export default function Composer({
           showSubmitTextInPill
           hideSubmitButton={showStopOnly}
           topEdgeOverlay={
-            <LineWalker
-              walking={Boolean((running || sending || launchPending) && !launchFailed)}
-              insetClass={isExpanded ? 'inset-x-4' : 'inset-x-6'}
-            />
+            layout === 'embedded' ? undefined : (
+              <LineWalker
+                walking={Boolean((running || sending || launchPending) && !launchFailed)}
+                insetClass={isExpanded ? 'inset-x-4' : 'inset-x-6'}
+              />
+            )
           }
           text={text}
           onChangeText={setText}

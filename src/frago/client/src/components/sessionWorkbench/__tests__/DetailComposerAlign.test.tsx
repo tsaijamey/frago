@@ -423,12 +423,13 @@ describe('方案 5A · 页面轨道、Watcher 盒模型、--stream-sbw 与窄屏
     expect(scroller.className).not.toContain('record-stream-no-bar');
   });
 
-  it('Composer embedded 布局保持 px-3.5 py-2.5，不被 floating 轨道类污染', () => {
+  it('Composer embedded 布局保持 px-3.5 py-2.5，不被 floating 轨道类污染且隐藏顶边悬浮吉祥物', () => {
     render(<Composer sessionId={SID} family="claude-code" layout="embedded" onSent={() => {}} />);
     const composer = screen.getByTestId('composer');
     expect(composer.getAttribute('data-layout')).toBe('embedded');
     expect(composer.className).toContain('px-3.5 py-2.5');
     expect(composer.className).not.toContain('wb-composer-floating');
+    expect(screen.queryByTestId('composer-walker')).toBeNull();
   });
 
   it('workbench.css 契约：.wwrap 无水平 padding，--stream-sbw 仅加在 Composer 侧', async () => {
