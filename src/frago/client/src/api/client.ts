@@ -335,6 +335,24 @@ export type {
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
 /**
+ * Structured HTTP error preserving response status code while staying
+ * backwards-compatible with plain `Error`.
+ */
+export class HttpApiError extends Error {
+  readonly status: number;
+  readonly statusText: string;
+  readonly detail?: string;
+
+  constructor(status: number, statusText: string, detail?: string) {
+    super(detail || `HTTP ${status}: ${statusText}`);
+    this.name = 'HttpApiError';
+    this.status = status;
+    this.statusText = statusText;
+    this.detail = detail;
+  }
+}
+
+/**
  * HTTP client wrapper with error handling
  */
 async function fetchApi<T>(
@@ -353,7 +371,11 @@ async function fetchApi<T>(
 
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}));
-    throw new Error(errorData.detail || `HTTP ${response.status}: ${response.statusText}`);
+    const detail =
+      typeof errorData?.detail === 'string' && errorData.detail.trim()
+        ? errorData.detail
+        : undefined;
+    throw new HttpApiError(response.status, response.statusText, detail);
   }
 
   return response.json();
@@ -394,8 +416,13 @@ export async function getRecipes(): Promise<RecipeItem[]> {
   return fetchApi<RecipeItem[]>('/recipes');
 }
 
-export async function getRecipe(name: string): Promise<RecipeItem> {
-  return fetchApi<RecipeItem>(`/recipes/${encodeURIComponent(name)}`);
+export async function getRecipe(
+  name: string,
+  options?: { signal?: AbortSignal }
+): Promise<RecipeItem> {
+  return options?.signal
+    ? fetchApi<RecipeItem>(`/recipes/${encodeURIComponent(name)}`, { signal: options.signal })
+    : fetchApi<RecipeItem>(`/recipes/${encodeURIComponent(name)}`);
 }
 
 // ── 文件夹 ──────────────────────────────────────────────────────────────
@@ -1070,8 +1097,18 @@ export async function updateAgentCore(agentCore: string): Promise<AgentCoreSetti
   });
 }
 
-export async function getRecipeSecrets(recipeName: string): Promise<RecipeSecretsResponseHttp> {
-  return fetchApi<RecipeSecretsResponseHttp>(`/settings/recipe-secrets/${encodeURIComponent(recipeName)}`);
+export async function getRecipeSecrets(
+  recipeName: string,
+  options?: { signal?: AbortSignal }
+): Promise<RecipeSecretsResponseHttp> {
+  return options?.signal
+    ? fetchApi<RecipeSecretsResponseHttp>(
+        `/settings/recipe-secrets/${encodeURIComponent(recipeName)}`,
+        { signal: options.signal }
+      )
+    : fetchApi<RecipeSecretsResponseHttp>(
+        `/settings/recipe-secrets/${encodeURIComponent(recipeName)}`
+      );
 }
 
 export async function updateRecipeSecrets(recipeName: string, updates: Record<string, unknown>): Promise<ApiResponse> {

@@ -42,6 +42,7 @@ class StateManager:
         self._state = ServerState()
         self._async_lock: Optional[asyncio.Lock] = None
         self._initialized = False
+        self._recipes_registry_generation: int = -1
         self._broadcaster = StateBroadcaster()
 
     @classmethod
@@ -83,6 +84,11 @@ class StateManager:
         """Check if state is initialized."""
         return self._initialized
 
+    @property
+    def recipes_registry_generation(self) -> int:
+        """Registry snapshot generation reflected by ``self._state.recipes``."""
+        return self._recipes_registry_generation
+
     # ============================================================
     # Initialization
     # ============================================================
@@ -114,6 +120,13 @@ class StateManager:
             self._state.recipes = recipes_data
             self._state.skills = skills_data
             self._state.projects = projects_data
+
+            try:
+                from frago.recipes.registry import get_registry_generation
+
+                self._recipes_registry_generation = get_registry_generation()
+            except Exception:
+                pass
 
             self._state.version += 1
             self._state.last_updated = datetime.now()
@@ -198,6 +211,12 @@ class StateManager:
         async with self._get_async_lock():
             loop = asyncio.get_event_loop()
             self._state.recipes = await loop.run_in_executor(None, self._load_recipes)
+            try:
+                from frago.recipes.registry import get_registry_generation
+
+                self._recipes_registry_generation = get_registry_generation()
+            except Exception:
+                pass
             self._state.version += 1
             self._state.last_updated = datetime.now()
 

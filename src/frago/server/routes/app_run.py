@@ -178,17 +178,9 @@ def _fresh_recipe(name: str):
     happens to rescan.
     """
     from frago.recipes.exceptions import RecipeNotFoundError
-    from frago.recipes.registry import get_registry, invalidate_registry
+    from frago.recipes.registry import get_fresh_registry
 
-    registry = get_registry()
-    try:
-        if registry.needs_rescan():
-            invalidate_registry()
-            registry = get_registry()
-    except OSError:
-        # Only the freshness check failed; the snapshot in hand is still a
-        # usable answer, and refusing the run over it would be worse.
-        logger.warning("could not check the recipe registry for changes", exc_info=True)
+    registry = get_fresh_registry()
     try:
         return registry.find(name)
     except RecipeNotFoundError:
@@ -255,7 +247,7 @@ async def _run_for_owner(name: str, request: Request):
     """
     from frago.server.services.recipe_service import RecipeService
 
-    recipe = _fresh_recipe(name)
+    recipe = await asyncio.to_thread(_fresh_recipe, name)
     params = await _checked_params(recipe, request)
     timeout = getattr(recipe.metadata, "timeout", None) or 300
 
@@ -330,7 +322,7 @@ async def run_for_visitor(name: str, request: Request):
         # exist and who is on their lists.
         raise HTTPException(status_code=404, detail="not available")
 
-    recipe = _fresh_recipe(name)
+    recipe = await asyncio.to_thread(_fresh_recipe, name)
     params = await _checked_params(recipe, request)
 
     # Which mode was asked for, held against what the recipe opened to its page.
@@ -340,7 +332,7 @@ async def run_for_visitor(name: str, request: Request):
     # lets a page author fix it. It names only what they sent and what the recipe
     # declared — nothing about this machine, and nothing about anyone else.
     wanted = params.get("mode")
-    allowed_actions = page_actions_of(name, str(wanted or ""))
+    allowed_actions = await asyncio.to_thread(page_actions_of, name, str(wanted or ""))
     if not allowed_actions:
         raise HTTPException(status_code=404, detail="not available")
 

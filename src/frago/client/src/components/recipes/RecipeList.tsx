@@ -192,7 +192,7 @@ function SectionHead({ title, count, tip }: { title: string; count: number; tip?
   );
 }
 
-export default function RecipeList() {
+export default function RecipeList({ compactInV2 = false }: { compactInV2?: boolean } = {}) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
   const { recipes, loadRecipes, communityRecipes, loadCommunityRecipes, switchPage } = useAppStore();
@@ -403,11 +403,16 @@ export default function RecipeList() {
       {/* 创建配方：过去只能在命令行下开发配方，这个入口把它搬进图形界面——
           人写需求，然后在虚拟桌面那扇窗口里看着配方被做出来。 */}
       <PageHeader
+        compact={compactInV2}
         title={t('recipes.title')}
-        meta={t('recipes.headerMeta', {
-          local: recipes.length,
-          community: communityRecipes.length,
-        })}
+        meta={
+          compactInV2
+            ? undefined
+            : t('recipes.headerMeta', {
+                local: recipes.length,
+                community: communityRecipes.length,
+              })
+        }
         secondary={
           <div
             className="ui-seg-group"

@@ -1927,8 +1927,8 @@ async def put_task_ingestion(
             strict_validate = is_new or recipes_changed or explicitly_enabled_now
 
             try:
-                validate_recipe_exists(merged_ch.poll_recipe)
-                validate_recipe_exists(merged_ch.notify_recipe)
+                await asyncio.to_thread(validate_recipe_exists, merged_ch.poll_recipe)
+                await asyncio.to_thread(validate_recipe_exists, merged_ch.notify_recipe)
             except ValueError as e:
                 if strict_validate:
                     raise HTTPException(status_code=400, detail=str(e)) from e

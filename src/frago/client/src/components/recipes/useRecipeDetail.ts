@@ -1,8 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAppStore } from '@/stores/appStore';
-import { getRecipeDetail, runRecipe, runRecipeAsync, getRecipeSecrets } from '@/api';
-import { getExecution } from '@/api/client';
+import { usePageStore } from '@/stores/pageStore';
+import { useUIStore } from '@/stores/uiStore';
+import { getApiMode, getRecipeDetail, runRecipe, runRecipeAsync, getRecipeSecrets } from '@/api';
+import { getExecution, HttpApiError } from '@/api/client';
+import { RECONNECTED_EVENT, useConnectionStore } from '@/api/connection';
+import {
+  classifyRecipeDetailLoadError,
+  isRecoverableRecipeDetailLoadError,
+  type RecipeDetailLoadErrorKind,
+} from '@/ontology/readonlyProjection';
 import { refusalOf, TERMINAL_EXECUTION_STATUSES } from '@/utils/recipeOutcome';
 import type { RecipeDetail as RecipeDetailType, RecipeSecretsResponse } from '@/types/pywebview';
 
@@ -10,17 +17,55 @@ import type { RecipeDetail as RecipeDetailType, RecipeSecretsResponse } from '@/
 const OUTCOME_POLL_MS = 1500;
 const OUTCOME_WATCH_MS = 30 * 60 * 1000;
 
+/** 配方详情单次请求超时上限：避免后端假死无回包时整页永久转圈。 */
+export const RECIPE_DETAIL_TIMEOUT_MS = 12_000;
+
+function isAbortError(err: unknown): boolean {
+  return (err as { name?: string } | null)?.name === 'AbortError';
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return (err as { name?: string } | null)?.name === 'TimeoutError';
+}
+
+function isLikelyNetworkError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  return (err as { name?: string } | null)?.name === 'TypeError';
+}
+
+function extractHttpStatus(err: unknown): number | null {
+  if (err instanceof HttpApiError) return err.status;
+  if (
+    err &&
+    typeof err === 'object' &&
+    'status' in err &&
+    typeof (err as { status: unknown }).status === 'number' &&
+    Number.isInteger((err as { status: number }).status)
+  ) {
+    return (err as { status: number }).status;
+  }
+  return null;
+}
+
 /**
  * useRecipeDetail — owns all RecipeDetail state and behavior:
- * recipe loading, form values + validation, interactive mode,
- * secrets fetching, and the run handler. The component reads this
- * and renders; no behavior lives in the view.
+ * recipe loading (with timeout, abort/race guards, error classification,
+ * manual retry and reconnect recovery), form values + validation,
+ * interactive mode, secrets fetching, and the run handler.
+ * The component reads this and renders; no behavior lives in the view.
  */
 export function useRecipeDetail() {
   const { t } = useTranslation();
-  const { currentRecipeName, switchPage, showToast } = useAppStore();
+  const currentRecipeName = usePageStore((s) => s.currentRecipeName);
+  const switchPage = usePageStore((s) => s.switchPage);
+  const showToast = useUIStore((s) => s.showToast);
+
+  const normalizedRecipeName = currentRecipeName?.trim() || null;
+
   const [recipe, setRecipe] = useState<RecipeDetailType | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState<boolean>(() => Boolean(normalizedRecipeName));
+  const [loadErrorKind, setLoadErrorKind] = useState<RecipeDetailLoadErrorKind | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [isRunning, setIsRunning] = useState(false);
   const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
@@ -28,18 +73,115 @@ export function useRecipeDetail() {
   const [secretsData, setSecretsData] = useState<RecipeSecretsResponse | null>(null);
   const [showSecretsModal, setShowSecretsModal] = useState(false);
 
+  const loadRequestSeqRef = useRef(0);
+  const activeRecipeNameRef = useRef<string | null>(null);
+  activeRecipeNameRef.current = recipe?.name ?? null;
+
+  const retry = useCallback(() => {
+    if (!normalizedRecipeName) return;
+    setReloadNonce((n) => n + 1);
+  }, [normalizedRecipeName]);
+
   useEffect(() => {
-    if (!currentRecipeName) return;
+    const seq = ++loadRequestSeqRef.current;
+
+    // 切页、空 ID 或重试前立即清旧配方、旧密钥与表单态，防止常驻保活宿主下串显上一个配方
+    setRecipe(null);
+    setSecretsData(null);
+    setShowSecretsModal(false);
+    setFormValues({});
+    setValidationErrors({});
+    setLoadErrorKind(null);
+
+    if (!normalizedRecipeName) {
+      setIsLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    let timedOut = false;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
     setIsLoading(true);
-    getRecipeDetail(currentRecipeName)
-      .then(setRecipe)
-      .catch((err) => {
+
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        const err = new Error('Recipe detail request timed out');
+        err.name = 'TimeoutError';
+        reject(err);
+      }, RECIPE_DETAIL_TIMEOUT_MS);
+    });
+
+    const load = async () => {
+      try {
+        const data = await Promise.race([
+          getRecipeDetail(normalizedRecipeName, { signal: controller.signal }),
+          timeoutPromise,
+        ]);
+        if (cancelled || loadRequestSeqRef.current !== seq) return;
+        setRecipe(data);
+        setLoadErrorKind(null);
+        setIsLoading(false);
+      } catch (err) {
+        if (cancelled || loadRequestSeqRef.current !== seq) return;
+
+        const status = extractHttpStatus(err);
+        const isTimeout = timedOut || isTimeoutError(err);
+        const isNetworkError =
+          !isTimeout &&
+          status === null &&
+          (isLikelyNetworkError(err) || !useConnectionStore.getState().reachable);
+
+        const kind = classifyRecipeDetailLoadError({
+          status,
+          isTimeout,
+          isNetworkError,
+        });
+
         console.error('Failed to load recipe:', err);
-        showToast(t('recipes.failedToLoad'), 'error');
-      })
-      .finally(() => setIsLoading(false));
-  }, [currentRecipeName, showToast, t]);
+        setRecipe(null);
+        setSecretsData(null);
+        setLoadErrorKind(kind);
+        setIsLoading(false);
+
+        if (kind === 'timeout' && getApiMode() === 'http') {
+          void useConnectionStore.getState().probeNow();
+        }
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      }
+    };
+
+    void load();
+
+    return () => {
+      cancelled = true;
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      controller.abort();
+    };
+  }, [normalizedRecipeName, reloadNonce]);
+
+  // 后端重连恢复后，对可恢复错误态自动重拉当前配方详情
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onReconnected = () => {
+      if (!normalizedRecipeName) return;
+      if (isRecoverableRecipeDetailLoadError(loadErrorKind)) {
+        setReloadNonce((n) => n + 1);
+      }
+    };
+    window.addEventListener(RECONNECTED_EVENT, onReconnected);
+    return () => window.removeEventListener(RECONNECTED_EVENT, onReconnected);
+  }, [normalizedRecipeName, loadErrorKind]);
 
   // Initialize form values and interactive mode from recipe
   useEffect(() => {
@@ -75,26 +217,49 @@ export function useRecipeDetail() {
         });
         setFormValues(initialValues);
         setValidationErrors({});
+      } else {
+        setFormValues({});
+        setValidationErrors({});
       }
     }
   }, [recipe]);
 
-  // Fetch secrets when recipe loads
+  // Fetch secrets when recipe loads (with abort guard to prevent stale cross-recipe bleed)
   useEffect(() => {
-    if (!recipe) return;
+    if (!recipe) {
+      setSecretsData(null);
+      return;
+    }
 
-    getRecipeSecrets(recipe.name)
-      .then(setSecretsData)
+    const controller = new AbortController();
+    let cancelled = false;
+    const targetName = recipe.name;
+
+    getRecipeSecrets(targetName, { signal: controller.signal })
+      .then((data) => {
+        if (!cancelled) {
+          setSecretsData(data);
+        }
+      })
       .catch((err) => {
+        if (cancelled || isAbortError(err)) return;
         console.error('Failed to load recipe secrets:', err);
       });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [recipe]);
 
   const refreshSecrets = async () => {
     if (!recipe) return;
+    const targetName = recipe.name;
     try {
-      const data = await getRecipeSecrets(recipe.name);
-      setSecretsData(data);
+      const data = await getRecipeSecrets(targetName);
+      if (activeRecipeNameRef.current === targetName) {
+        setSecretsData(data);
+      }
     } catch (err) {
       console.error('Failed to refresh recipe secrets:', err);
     }
@@ -219,7 +384,7 @@ export function useRecipeDetail() {
   };
 
   const handleRun = async () => {
-    if (!currentRecipeName || isRunning) return;
+    if (!normalizedRecipeName || isRunning) return;
 
     const missingRequired = secretsData?.fields.filter(
       f => f.required && !f.has_value
@@ -241,12 +406,12 @@ export function useRecipeDetail() {
     try {
       const recipeParams = Object.keys(params).length > 0 ? params : undefined;
       if (isInteractiveMode) {
-        const started = await runRecipeAsync(currentRecipeName, recipeParams);
+        const started = await runRecipeAsync(normalizedRecipeName, recipeParams);
         showToast(t('recipes.startedAsync'), 'success');
         // 不等它跑完再放开按钮——交互式配方可能要跑很久。结局在后台盯着，出来了再说。
         void reportOutcome(started.execution_id);
       } else {
-        const result = await runRecipe(currentRecipeName, recipeParams);
+        const result = await runRecipe(normalizedRecipeName, recipeParams);
         const refusal = result.status === 'ok' ? refusalOf(result.data) : null;
         if (refusal) {
           showToast(refusal.message, 'warning');
@@ -266,10 +431,13 @@ export function useRecipeDetail() {
 
   return {
     t,
+    currentRecipeName: normalizedRecipeName,
     switchPage,
     showToast,
     recipe,
     isLoading,
+    loadErrorKind,
+    retry,
     isRunning,
     formValues,
     validationErrors,

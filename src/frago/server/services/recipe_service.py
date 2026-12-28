@@ -41,13 +41,9 @@ class RecipeService:
         """
         recipes = []
         try:
-            from frago.recipes.registry import get_registry, invalidate_registry
+            from frago.recipes.registry import get_fresh_registry
 
-            registry = get_registry()
-            # Check if registry needs refresh due to file changes
-            if registry.needs_rescan():
-                invalidate_registry()
-                registry = get_registry()
+            registry = get_fresh_registry()
 
             for recipe in registry.list_all():
                 recipes.append({
@@ -119,12 +115,9 @@ class RecipeService:
             Recipe dictionary or None if not found.
         """
         try:
-            from frago.recipes.registry import get_registry, invalidate_registry
+            from frago.recipes.registry import get_fresh_registry
 
-            registry = get_registry()
-            if registry.needs_rescan():
-                invalidate_registry()
-                registry = get_registry()
+            registry = get_fresh_registry()
             recipe = registry.find(name)
 
             m = recipe.metadata

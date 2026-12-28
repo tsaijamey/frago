@@ -11,6 +11,11 @@ from .exceptions import MetadataParseError, RecipeValidationError
 
 logger = logging.getLogger(__name__)
 
+#: Prefer libyaml's C-backed SafeLoader when compiled PyYAML extensions are
+#: installed (~12x faster with much shorter GIL hold time), transparently
+#: falling back to pure-Python SafeLoader everywhere else.
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 #: Frontmatter keys that no longer mean anything, and what to write instead.
 #: Kept as data so the refusal names the replacement rather than only the
 #: mistake — a message that says "this is gone" and stops there sends the
@@ -232,7 +237,7 @@ def parse_metadata_file(path: Path) -> RecipeMetadata:
 
     # Parse YAML
     try:
-        data = yaml.safe_load(yaml_content)
+        data = yaml.load(yaml_content, Loader=_YAML_SAFE_LOADER)
     except yaml.YAMLError as e:
         raise MetadataParseError(str(path), f"YAML parsing failed: {e}") from e
 

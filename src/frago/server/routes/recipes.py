@@ -3,6 +3,7 @@
 Provides endpoints for listing, viewing, and executing recipes.
 """
 
+import asyncio
 from typing import List
 
 from fastapi import APIRouter, HTTPException
@@ -33,46 +34,41 @@ from frago.server.routes.app_pages import has_page
 router = APIRouter()
 
 
-@router.get("/recipes", response_model=List[RecipeItemResponse])
-async def list_recipes() -> List[RecipeItemResponse]:
-    """List all available recipes.
+def _refresh_registry_for_list(last_generation: int | None = None) -> bool:
+    """Atomically refresh RecipeRegistry if disk changed; return True if StateManager is stale."""
+    from frago.recipes.registry import get_registry_generation, refresh_registry_if_needed
 
-    Returns a list of all recipes from both atomic and workflow categories.
-    Checks registry for disk changes on each request to pick up new recipes.
-    """
-    state_manager = StateManager.get_instance()
+    _, rescanned = refresh_registry_if_needed()
+    if rescanned:
+        return True
+    if last_generation is not None and last_generation >= 0:
+        return get_registry_generation() != last_generation
+    return False
 
-    if state_manager.is_initialized():
-        # Check if recipe directories changed since last StateManager load
-        try:
-            from frago.recipes.registry import get_registry, invalidate_registry
-            registry = get_registry()
-            if registry.needs_rescan():
-                invalidate_registry()
-                await state_manager.refresh_recipes(broadcast=True)
-        except Exception:
-            pass
 
-        recipes = state_manager.get_recipes()
-        filed = folders.assignments()
-        return [
-            RecipeItemResponse(
-                name=r.name,
-                title=r.title,
-                folder=filed.get(r.name),
-                description=r.description,
-                category=r.category,
-                icon=r.icon,
-                tags=r.tags,
-                path=r.path,
-                source=r.source,
-                runtime=r.runtime,
-                has_page=has_page(r.name),
-            )
-            for r in recipes
-        ]
+def _build_state_recipe_responses(recipes) -> List[RecipeItemResponse]:
+    """Assemble RecipeItemResponse list from StateManager snapshots off the event loop."""
+    filed = folders.assignments()
+    return [
+        RecipeItemResponse(
+            name=r.name,
+            title=r.title,
+            folder=filed.get(r.name),
+            description=r.description,
+            category=r.category,
+            icon=r.icon,
+            tags=r.tags,
+            path=r.path,
+            source=r.source,
+            runtime=r.runtime,
+            has_page=has_page(r.name),
+        )
+        for r in recipes
+    ]
 
-    # Fallback to direct service call
+
+def _load_fallback_recipe_responses() -> List[RecipeItemResponse]:
+    """Load recipes directly from RecipeService off the event loop when StateManager is uninitialized."""
     recipes = RecipeService.get_recipes()
     filed = folders.assignments()
     return [
@@ -91,6 +87,32 @@ async def list_recipes() -> List[RecipeItemResponse]:
         )
         for r in recipes
     ]
+
+
+@router.get("/recipes", response_model=List[RecipeItemResponse])
+async def list_recipes() -> List[RecipeItemResponse]:
+    """List all available recipes.
+
+    Returns a list of all recipes from both atomic and workflow categories.
+    Checks registry for disk changes off the event loop to pick up new recipes.
+    """
+    state_manager = StateManager.get_instance()
+
+    if state_manager.is_initialized():
+        # Check if recipe directories changed since last StateManager load
+        try:
+            last_gen = getattr(state_manager, "recipes_registry_generation", None)
+            needs_refresh = await asyncio.to_thread(_refresh_registry_for_list, last_gen)
+            if needs_refresh:
+                await state_manager.refresh_recipes(broadcast=True)
+        except Exception:
+            pass
+
+        recipes = state_manager.get_recipes()
+        return await asyncio.to_thread(_build_state_recipe_responses, recipes)
+
+    # Fallback to direct service call (off the event loop)
+    return await asyncio.to_thread(_load_fallback_recipe_responses)
 
 
 # ── 文件夹 ──────────────────────────────────────────────────────────────
@@ -272,12 +294,10 @@ async def run_recipe(name: str, request: RecipeRunRequest = None):
     Raises:
         HTTPException: 404 if recipe not found
     """
-    # Verify recipe exists
-    recipe = RecipeService.get_recipe(name)
+    # Verify recipe exists (off the event loop)
+    recipe = await asyncio.to_thread(RecipeService.get_recipe, name)
     if recipe is None:
         raise HTTPException(status_code=404, detail=f"Recipe '{name}' not found")
-
-    import asyncio
 
     params = request.params if request else None
     timeout = request.timeout if request else 300
@@ -293,7 +313,7 @@ async def run_recipe(name: str, request: RecipeRunRequest = None):
     # Record usage for dashboard Quick Recipes
     try:
         from frago.recipes.usage_tracker import record_usage
-        record_usage(name)
+        await asyncio.to_thread(record_usage, name)
     except Exception:
         pass
 
@@ -452,7 +472,7 @@ async def show_recipe_app(name: str, request: RecipeAppShowRequest | None = None
     except InvalidSlotName as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
 
-    if not has_page(name):
+    if not await asyncio.to_thread(has_page, name):
         raise HTTPException(status_code=404, detail=f"Recipe '{name}' has no page to show")
 
     if manager.connection_count == 0:

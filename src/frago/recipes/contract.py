@@ -182,11 +182,11 @@ def surface_of(name: str, wanted: str | None = None) -> Surface | None:
     is already correct from the snapshot.
     """
     from frago.recipes.exceptions import RecipeNotFoundError
-    from frago.recipes.registry import get_registry, invalidate_registry
+    from frago.recipes.registry import get_fresh_registry, get_registry
 
-    def _look() -> Surface | None:
+    def _look(registry) -> Surface | None:
         try:
-            recipe = get_registry().find(name)
+            recipe = registry.find(name)
         except (RecipeNotFoundError, OSError):
             return None
         script = getattr(recipe, "script_path", None)
@@ -197,15 +197,17 @@ def surface_of(name: str, wanted: str | None = None) -> Surface | None:
         except OSError:
             return None
 
-    found = _look()
+    initial = get_registry()
+    found = _look(initial)
     if found is None or (wanted is not None and wanted not in found.modes):
         try:
-            invalidate_registry()
+            refreshed = get_fresh_registry()
         except OSError:
             logger.warning("could not rescan recipes before answering about %s",
                            name, exc_info=True)
             return found
-        found = _look()
+        if refreshed is not initial:
+            found = _look(refreshed)
     return found
 
 

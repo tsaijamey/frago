@@ -118,9 +118,13 @@ export const refreshRecipes = withMode(
 );
 
 export const getRecipeDetail = withMode(
-  async (name: string): Promise<RecipeDetail> => {
+  async (name: string, options?: { signal?: AbortSignal }): Promise<RecipeDetail> => {
     // HTTP API returns extended recipe data
-    const recipe = await httpApi.getRecipe(name) as unknown as Record<string, unknown>;
+    const recipe = (
+      options
+        ? await httpApi.getRecipe(name, options)
+        : await httpApi.getRecipe(name)
+    ) as unknown as Record<string, unknown>;
     return {
       ...normalizeRecipeItem({
         name: recipe.name as string,
@@ -152,7 +156,8 @@ export const getRecipeDetail = withMode(
       flow: recipe.flow as RecipeDetail['flow'],
     };
   },
-  (name: string): Promise<RecipeDetail> => pywebviewApi.getRecipeDetail(name),
+  (name: string, _options?: { signal?: AbortSignal }): Promise<RecipeDetail> =>
+    pywebviewApi.getRecipeDetail(name),
 );
 
 export const runRecipe = withMode(
@@ -579,9 +584,14 @@ export const updateAuthMethod = withMode(
 // ============================================================
 
 export const getRecipeSecrets = withMode(
-  async (recipeName: string): Promise<RecipeSecretsResponse> => {
+  async (
+    recipeName: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<RecipeSecretsResponse> => {
     // HTTP API
-    const result = await httpApi.getRecipeSecrets(recipeName);
+    const result = options
+      ? await httpApi.getRecipeSecrets(recipeName, options)
+      : await httpApi.getRecipeSecrets(recipeName);
     return {
       recipe_name: result.recipe_name,
       fields: result.fields.map((f) => ({
@@ -596,7 +606,8 @@ export const getRecipeSecrets = withMode(
       ref_target: result.ref_target,
     };
   },
-  (recipeName: string): Promise<RecipeSecretsResponse> => pywebviewApi.getRecipeSecrets(recipeName),
+  (recipeName: string, _options?: { signal?: AbortSignal }): Promise<RecipeSecretsResponse> =>
+    pywebviewApi.getRecipeSecrets(recipeName),
 );
 
 export const updateRecipeSecrets = withMode(

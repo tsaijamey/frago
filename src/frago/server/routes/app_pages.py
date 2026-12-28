@@ -126,19 +126,15 @@ def _assets_dir(name: str) -> Path:
         return Path(str(built_in()))
 
     from frago.recipes.exceptions import RecipeNotFoundError
-    from frago.recipes.registry import get_registry, invalidate_registry
+    from frago.recipes.registry import get_fresh_registry, get_registry
 
     try:
         recipe = get_registry().find(name)
     except RecipeNotFoundError:
-        # Not in the list the server took when it started. Every recipe created
-        # after that is in this position, so its page 404s the first time
-        # anybody opens it — and says the recipe does not exist, which sends
-        # the reader looking for a recipe that is sitting right there on disk.
-        # Look again before answering.
+        # Not in the snapshot taken earlier. Refresh atomically only if disk
+        # changed (single-flight swap, never clearing the global singleton).
         try:
-            invalidate_registry()
-            recipe = get_registry().find(name)
+            recipe = get_fresh_registry().find(name)
         except RecipeNotFoundError as err:
             raise HTTPException(
                 status_code=404, detail=f"Recipe '{name}' not found"
@@ -379,8 +375,9 @@ async def serve_app_api(name: str, mode: str, request: Request):
     from frago.server.security import serves_recipe_slot
 
     method = (request.method or "").upper()
-    exports = exports_of(name, mode) or ()
-    actions = page_actions_of(name) or ()
+    exports, actions = await asyncio.to_thread(
+        lambda: (exports_of(name, mode) or (), page_actions_of(name) or ())
+    )
     # A shared reading subtracts every button, the same way `serve_app_config`
     # subtracts them from the page. The exposure decides *who is looking*, and
     # this is that same decision applied to the other door.

@@ -295,7 +295,7 @@ async def bus_ask(req: AskRequest, request: Request):
 
     from frago.recipes.contract import exports_of
 
-    exports = exports_of(req.recipe, req.mode)
+    exports = await asyncio.to_thread(exports_of, req.recipe, req.mode)
 
     if exports is None:
         _record_edge(caller, req.recipe, req.mode, False, "callee-is-not-a-module")

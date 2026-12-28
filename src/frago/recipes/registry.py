@@ -1,4 +1,5 @@
 """Recipe registry"""
+import logging
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,28 +8,123 @@ from typing import Optional
 from .exceptions import RecipeNotFoundError
 from .metadata import RecipeMetadata, parse_metadata_file, validate_metadata
 
+logger = logging.getLogger(__name__)
+
 
 # Source priority order (highest to lowest)
 SOURCE_PRIORITY = ['User', 'Community', 'Official']
 
 # Module-level singleton for RecipeRegistry
 _registry_instance: Optional["RecipeRegistry"] = None
+_registry_generation: int = 0
 _registry_lock = threading.Lock()
+
+
+def get_registry_generation() -> int:
+    """Return the monotonic snapshot generation counter of the global registry."""
+    return _registry_generation
+
+
+def _build_registry() -> "RecipeRegistry":
+    """Construct and completely scan a fresh RecipeRegistry snapshot."""
+    fresh = RecipeRegistry()
+    fresh.scan()
+    return fresh
 
 
 def get_registry() -> "RecipeRegistry":
     """Get or create singleton RecipeRegistry.
 
     This function provides a cached registry instance that avoids
-    re-scanning the filesystem on every call.
+    re-scanning the filesystem on every call. The new snapshot is
+    published only after ``scan()`` finishes so concurrent readers
+    never observe a partially scanned instance.
     """
-    global _registry_instance
-    if _registry_instance is None:
+    global _registry_instance, _registry_generation
+    instance = _registry_instance
+    if instance is None:
         with _registry_lock:
-            if _registry_instance is None:
-                _registry_instance = RecipeRegistry()
-                _registry_instance.scan()
-    return _registry_instance
+            instance = _registry_instance
+            if instance is None:
+                instance = _build_registry()
+                _registry_instance = instance
+                _registry_generation += 1
+    return instance
+
+
+_DEFAULT_GET_REGISTRY = get_registry
+
+
+def refresh_registry_if_needed(*, force: bool = False) -> tuple["RecipeRegistry", bool]:
+    """Return ``(registry, rescanned)`` using single-flight atomic snapshot swap.
+
+    Fast path (lock-free): checks ``needs_rescan()`` on the existing snapshot
+    without acquiring ``_registry_lock``. When nothing on disk changed, returns
+    ``(current, False)`` immediately.
+
+    Refresh path (single-flight under ``_registry_lock``): builds and scans a
+    brand-new ``RecipeRegistry`` instance, then atomically swaps
+    ``_registry_instance``. Concurrent readers of ``get_registry()`` keep
+    observing the previous complete snapshot during the scan instead of
+    blocking or seeing ``None``.
+    """
+    global _registry_instance, _registry_generation
+    if get_registry is not _DEFAULT_GET_REGISTRY:
+        registry = get_registry()
+        should_rescan = force
+        if not should_rescan:
+            needs_rescan = getattr(registry, "needs_rescan", None)
+            if callable(needs_rescan):
+                try:
+                    should_rescan = bool(needs_rescan())
+                except OSError:
+                    logger.warning(
+                        "could not check the recipe registry for changes",
+                        exc_info=True,
+                    )
+                    should_rescan = False
+        if should_rescan:
+            invalidate_registry()
+            return get_registry(), True
+        return registry, False
+
+    current = _registry_instance
+    if current is not None and not force:
+        try:
+            if not current.needs_rescan():
+                return current, False
+        except OSError:
+            logger.warning(
+                "could not check the recipe registry for changes",
+                exc_info=True,
+            )
+            return current, False
+
+    with _registry_lock:
+        latest = _registry_instance
+        if latest is not None and latest is not current:
+            # Another thread completed a fresh scan while we waited for the lock.
+            return latest, True
+        if latest is not None and not force:
+            try:
+                if not latest.needs_rescan():
+                    return latest, False
+            except OSError:
+                logger.warning(
+                    "could not check the recipe registry for changes",
+                    exc_info=True,
+                )
+                return latest, False
+        fresh = _build_registry()
+        _registry_instance = fresh
+        _registry_generation += 1
+        return fresh, True
+
+
+def get_fresh_registry(*, force: bool = False) -> "RecipeRegistry":
+    """Return an up-to-date RecipeRegistry snapshot via atomic swap."""
+    registry, _ = refresh_registry_if_needed(force=force)
+    return registry
 
 
 def invalidate_registry() -> None:
@@ -70,6 +166,9 @@ class RecipeRegistry:
         self.search_paths: list[Path] = []
         # Nested dictionary: {recipe_name: {source: Recipe}}
         self.recipes: dict[str, dict[str, Recipe]] = {}
+        # Read-only in-memory diagnostics for recipes skipped during scan
+        # (never persisted to disk as a sidecar state file).
+        self.invalid_recipes: dict[Path, str] = {}
         # Track modification times for cache invalidation
         self._last_scan_mtimes: dict[Path, float] = {}
         self._setup_search_paths()
@@ -131,42 +230,42 @@ class RecipeRegistry:
                     current_mtime = p.stat().st_mtime
                     if p not in self._last_scan_mtimes:
                         return True
-                    if current_mtime > self._last_scan_mtimes[p]:
+                    if current_mtime != self._last_scan_mtimes[p]:
                         return True
                 except OSError:
                     return True
         return False
 
+    def _record_mtime(self, path: Path) -> None:
+        """Record a path's current mtime for subsequent ``needs_rescan()`` checks."""
+        try:
+            self._last_scan_mtimes[path] = path.stat().st_mtime
+        except OSError:
+            pass
+
     def scan(self) -> None:
         """Scan all search_paths, parse metadata and build index"""
         self.recipes.clear()
+        self.invalid_recipes.clear()
         self._last_scan_mtimes.clear()
 
         for search_path in self.search_paths:
             # Record mtime for top-level path, subdirectories, and recipe dirs
             if search_path.exists():
-                try:
-                    self._last_scan_mtimes[search_path] = search_path.stat().st_mtime
-                except OSError:
-                    pass
+                self._record_mtime(search_path)
                 for subdir in ['atomic/chrome', 'atomic/system', 'workflows']:
                     sub = search_path / subdir
                     if sub.exists():
-                        try:
-                            self._last_scan_mtimes[sub] = sub.stat().st_mtime
-                        except OSError:
-                            pass
-                        # Record mtime for each recipe directory
-                        # NOTE: recipe.md file mtime is recorded in _register_recipe()
-                        # only on successful parse. Failed parses leave no mtime record,
-                        # so needs_rescan() will trigger a re-scan next time.
+                        self._record_mtime(sub)
+                        # Record mtime for each recipe directory. Individual
+                        # recipe.md mtimes are recorded in _register_recipe()
+                        # regardless of parse/validation outcome so an unedited
+                        # invalid recipe never triggers a perpetual rescan loop,
+                        # while editing it updates mtime and triggers hot reload.
                         try:
                             for recipe_dir in sub.iterdir():
                                 if recipe_dir.is_dir():
-                                    try:
-                                        self._last_scan_mtimes[recipe_dir] = recipe_dir.stat().st_mtime
-                                    except OSError:
-                                        pass
+                                    self._record_mtime(recipe_dir)
                         except OSError:
                             pass
             source = self._get_source_label(search_path)
@@ -202,6 +301,10 @@ class RecipeRegistry:
 
     def _register_recipe(self, metadata_path: Path, source: str, base_dir: Path) -> None:
         """Register a single Recipe (directory-based)"""
+        # Record mtime before reading so both valid and invalid recipe.md files
+        # are tracked (preventing perpetual rescan loops on unedited bad recipes),
+        # while any concurrent or later edit advances mtime and triggers rescan.
+        self._record_mtime(metadata_path)
         try:
             # Parse metadata
             metadata = parse_metadata_file(metadata_path)
@@ -212,7 +315,11 @@ class RecipeRegistry:
             # Find corresponding script file (search for recipe.py/js/sh in recipe directory)
             script_path = self._find_script_file(base_dir, metadata.runtime)
             if not script_path:
-                # Script file does not exist, skip
+                # Script file does not exist; record diagnostic and skip.
+                # Adding the script later updates base_dir mtime and triggers rescan.
+                self.invalid_recipes[metadata_path] = (
+                    f"Missing script file for runtime '{metadata.runtime}'"
+                )
                 return
 
             # Create Recipe object
@@ -231,18 +338,12 @@ class RecipeRegistry:
             # Store by source (same-name recipes under the same source still override)
             self.recipes[metadata.name][source] = recipe
 
-            # Record recipe.md mtime only after successful registration.
-            # If parse/validation failed, we intentionally skip this so that
-            # needs_rescan() detects the unrecorded file and triggers re-scan.
-            try:
-                self._last_scan_mtimes[metadata_path] = metadata_path.stat().st_mtime
-            except OSError:
-                pass
-
-        except Exception:
-            # Parse or validation failed, skip this Recipe.
-            # recipe.md mtime is NOT recorded, so next needs_rescan() will retry.
-            pass
+        except Exception as exc:
+            # Parse or validation failed: keep in-memory diagnostic and skip.
+            # metadata_path mtime is already recorded above so unedited invalid
+            # files do not cause needs_rescan() to return True forever.
+            self.invalid_recipes[metadata_path] = str(exc)
+            logger.debug("Skipping invalid recipe %s: %s", metadata_path, exc)
 
     def _find_script_file(self, recipe_dir: Path, runtime: str) -> Optional[Path]:
         """Find script file in recipe directory based on runtime type"""
