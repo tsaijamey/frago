@@ -841,7 +841,12 @@ def create_app(
     # vibe teaming（3B 隔离原则），落在默认 token 安全区（仅主人可访问）。
     from frago.server.routes.whisper import router as whisper_router
 
-    app.include_router(whisper_router, prefix="/api", tags=["whisper"])
+    app.include_router(
+        whisper_router,
+        prefix="/api",
+        tags=["whisper"],
+        include_in_schema=False,
+    )
 
     # 会话页右栏读槽位
     from frago.server.routes.session_observer import router as session_observer_router

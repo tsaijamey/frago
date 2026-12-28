@@ -22,7 +22,7 @@ from .agent_friendly import AgentFriendlyGroup, validate_cdp_port
 COMMAND_GROUPS = OrderedDict([
     ("Daily Use", ["start", "calendar", "browser", "desktop", "recipe", "skill", "book", "def", "todo", "context", "view", "server", "serve", "app"]),
     ("Files", ["cp", "mv", "rm"]),
-    ("Session & Intelligence", ["session", "agent", "agent-status", "employee", "model-ranking", "usage", "reply", "channel", "daemon", "remote", "friends", "assist", "whisper", "team"]),
+    ("Session & Intelligence", ["session", "agent", "agent-status", "employee", "model-ranking", "usage", "reply", "channel", "daemon", "remote", "assist", "team"]),
     ("Cloud", ["login", "logout", "whoami", "config", "market", "install"]),
     ("Environment", ["init", "doctor", "status", "workspace", "update", "autostart"]),
     ("Developer", ["dev", "init-dirs"]),
@@ -38,6 +38,10 @@ EXPAND_SUBCOMMANDS = ["browser", "calendar", "recipe", "dev", "session", "app", 
 COMMAND_ALIASES = {
     "sessions": "session",
 }
+
+# Dormant/internal lazy subcommands: accepted when invoked directly, omitted
+# from --help, shell completion, and typo-suggestion listings.
+HIDDEN_LAZY_SUBCOMMANDS: frozenset[str] = frozenset({"friends", "whisper"})
 
 # Chrome subcommand groups
 BROWSER_SUBGROUPS = OrderedDict([
@@ -135,19 +139,29 @@ class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
         *args,
         lazy_subcommands: dict[str, tuple[str, str]] | None = None,
         lazy_short_help: dict[str, str] | None = None,
+        hidden_lazy_subcommands: frozenset[str] | set[str] | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.lazy_subcommands: dict[str, tuple[str, str]] = dict(lazy_subcommands or {})
         self.lazy_short_help: dict[str, str] = dict(lazy_short_help or {})
+        self.hidden_lazy_subcommands: frozenset[str] = frozenset(
+            hidden_lazy_subcommands or ()
+        )
 
     def _builtin_command_names(self) -> list[str]:
-        names = list(self.commands.keys())
-        seen = set(names)
+        names: list[str] = []
+        seen: set[str] = set()
+        for name, cmd in self.commands.items():
+            if cmd.hidden or name in self.hidden_lazy_subcommands:
+                continue
+            names.append(name)
+            seen.add(name)
         for name in self.lazy_subcommands:
-            if name not in seen:
-                names.append(name)
-                seen.add(name)
+            if name in self.hidden_lazy_subcommands or name in seen:
+                continue
+            names.append(name)
+            seen.add(name)
         return sorted(names)
 
     def _load_lazy_command(self, cmd_name: str) -> click.Command | None:
@@ -171,8 +185,8 @@ class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
         try:
             from frago.def_.registry import load_registry
             registered = sorted(load_registry().keys())
-            # Exclude names that collide with built-in commands
-            builtin_set = set(builtin)
+            # Exclude names that collide with built-in commands (including hidden)
+            builtin_set = set(builtin) | set(self.lazy_subcommands) | set(self.commands)
             dynamic = [n for n in registered if n not in builtin_set]
             return builtin + dynamic
         except Exception:
@@ -220,6 +234,8 @@ class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
                     (subcommand, loaded.get_short_help_str(limit=formatter.width), loaded)
                 )
             elif subcommand in self.lazy_subcommands:
+                if subcommand in self.hidden_lazy_subcommands:
+                    continue
                 help_str = self.lazy_short_help.get(subcommand, "")
                 if len(help_str) > formatter.width:
                     help_str = help_str[: max(0, formatter.width - 3)] + "..."
@@ -314,6 +330,7 @@ class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
     cls=AgentFriendlyGroupedGroup,
     lazy_subcommands=LAZY_SUBCOMMANDS,
     lazy_short_help=LAZY_SHORT_HELP,
+    hidden_lazy_subcommands=HIDDEN_LAZY_SUBCOMMANDS,
     invoke_without_command=True,
 )
 @click.version_option(version=__version__, prog_name="frago")

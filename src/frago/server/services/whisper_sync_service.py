@@ -47,7 +47,7 @@ class WhisperSyncService:
             return
         self._stop_event.clear()
         self._task = asyncio.create_task(self._run_loop())
-        logger.info("frago whisper 后台同步循环已启动")
+        logger.debug("frago whisper 后台同步循环已启动")
 
     async def stop(self) -> None:
         if self._task is None or self._task.done():
@@ -57,7 +57,7 @@ class WhisperSyncService:
         with contextlib.suppress(asyncio.CancelledError):
             await self._task
         self._task = None
-        logger.info("frago whisper 后台同步循环已停止")
+        logger.debug("frago whisper 后台同步循环已停止")
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():

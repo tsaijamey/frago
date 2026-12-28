@@ -96,7 +96,7 @@ def _extract_session_id_from_payload(payload: dict[str, object]) -> str | None:
     return None
 
 
-@click.group(name="whisper")
+@click.group(name="whisper", hidden=True)
 def whisper_group() -> None:
     """隔空加密私语：基于 GitHub 私密 Gist 的无服务器端到端加密通道。
 
@@ -832,7 +832,7 @@ whisper_group.add_command(open_cmd, name="add")
 whisper_group.add_command(join_cmd, name="accept")
 
 
-@click.group(name="friends")
+@click.group(name="friends", hidden=True)
 def friends_group() -> None:
     """好友（Friends）：加懂行的朋友，1 对 1 交流请教、指导彼此的代理干活。
 
