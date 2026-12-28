@@ -82,16 +82,21 @@ TROUBLE_BUSY = "busy"
 def _classify(err: Exception) -> str:
     """这次失败属于哪一类。
 
-    判据取自本机同一份代码抛出来的那几句话（见 ``frago/team/relay.py``），不是外面
-    来的文本。对不上的落到「够不着中继」——那一类的说法最不武断，给的也是「再试
-    一次」，不会把人引到改码那条错路上。
+    优先依据结构化异常类型（``RelayNotFound`` / ``RelayUnreachable``）判定，其次退回
+    本机抛出文案判定；绝不把网络瞬态故障误标成改码错误。
     """
+    from frago.team.relay import RelayNotFound, RelayUnreachable
+
     said = str(err)
     if "限流" in said:
         return TROUBLE_BUSY
+    if isinstance(err, RelayNotFound):
+        return TROUBLE_BAD_CODE
+    if isinstance(err, RelayUnreachable):
+        return TROUBLE_RELAY_DOWN
     if "连不上中继" in said or "看不懂" in said:
         return TROUBLE_RELAY_DOWN
-    if "连接码" in said or "不可用" in said:
+    if "连接码" in said or "协助码" in said or "不可用" in said:
         return TROUBLE_BAD_CODE
     return TROUBLE_RELAY_DOWN
 
@@ -110,30 +115,40 @@ def _refuse(err: Exception) -> HTTPException:
     )
 
 
+@router.get("/assist")
 @router.get("/pair")
 @router.get("/team")
 def read_pair_state() -> dict[str, Any]:
-    """本机参加了哪些 pair / team、中继配好了没有。不联网。
+    """本机参加了哪些远程协助 / pair / team、中继配好了没有。不联网。
 
     界面第一屏就要它，所以它不能去敲中继——中继连不上时这一屏还得画得出来，
     不然人连「中继没配」这件事都看不见。
     """
     from dataclasses import asdict
 
+    from frago.server.services.team_sync_service import TeamSyncService
     from frago.team.state import PUSH_TROUBLE_AFTER_ROUNDS, ensure_member
 
-    state = ensure_member()
+    with TeamSyncService._sync_lock:
+        state = ensure_member()
     pairs_list = [
         {
             "code": one.code,
             "session_id": one.session_id,
             "side": one.side,
+            "assist_role": one.assist_role,
             "active": one.active,
             "pushed_seq": one.pushed_seq,
-            # 断一两轮下一轮就补上了，界面不该为它亮提示；连续够了轮数才交出去。
+            "relay_health": one.relay_health if one.active else "disconnected",
+            "consecutive_not_found": one.consecutive_not_found,
+            "next_sync_after": one.next_sync_after,
+            # 断一两轮下一轮就补上了，界面不该为它亮提示；过期/失效或连续够了轮数才交出去。
             "push_trouble": (
                 one.push_trouble
-                if one.push_fail_rounds >= PUSH_TROUBLE_AFTER_ROUNDS
+                if (
+                    one.relay_health == "expired_or_invalid"
+                    or one.push_fail_rounds >= PUSH_TROUBLE_AFTER_ROUNDS
+                )
                 else ""
             ),
             "push_trouble_transient": one.push_trouble_transient,
@@ -147,22 +162,20 @@ def read_pair_state() -> dict[str, Any]:
         "prefix": state.prefix,
         "interval_seconds": state.interval_seconds,
         "request_rules": asdict(state.request_rules),
+        "assists": pairs_list,
         "pairs": pairs_list,
         "teams": pairs_list,
     }
 
 
+@router.put("/assist/request-rules")
 @router.put("/pair/request-rules")
 @router.put("/team/request-rules")
 def save_request_rules(body: RequestRulesBody) -> dict[str, Any]:
-    """改本机「队友的请求怎么处理」。不联网，下一轮同步随 push 带给中继。
-
-    只读档两种取值、改动档三种；取值不在清单上回 400，NEVER 悄悄换成缺省——人以为自己
-    改成了「拒绝」，实际落成了「直接做」，这比报错糟得多。第三档（秘密、不可恢复的
-    删除）没有设置项，永远不做。
-    """
+    """改本机「对方可以怎么操作我的 Frago」。不联网，持有同步互斥锁落盘。"""
     from dataclasses import asdict
 
+    from frago.server.services.team_sync_service import TeamSyncService
     from frago.team.state import (
         CHANGE_CHOICES,
         READ_CHOICES,
@@ -179,64 +192,92 @@ def save_request_rules(body: RequestRulesBody) -> dict[str, Any]:
                 f"{'/'.join(CHANGE_CHOICES)}；这次给的是 read={body.read!r} change={body.change!r}"
             ),
         )
-    state = load_state()
-    state.request_rules = RequestRules(read=body.read, change=body.change)
-    save_state(state)
+    with TeamSyncService._sync_lock:
+        state = load_state()
+        state.request_rules = RequestRules(read=body.read, change=body.change)
+        save_state(state)
+    TeamSyncService.get_instance().wake_now()
     return {"request_rules": asdict(state.request_rules)}
 
 
+@router.post("/assist/open")
 @router.post("/pair/open")
 @router.post("/team/open")
 async def open_pair(request: OpenRequest) -> dict[str, Any]:
-    """发起一个结对 (pair)，返回连接码。"""
+    """发起一次远程协助（请人帮我操作），返回 10 位协助码。"""
+    from frago.server.services.team_sync_service import TeamSyncService
     from frago.team import sync as team_sync
     from frago.team.state import load_state
 
-    state = load_state()
+    def _run() -> Any:
+        with TeamSyncService._sync_lock:
+            state = load_state()
+            return team_sync.open_team(state, request.session_id)
+
     try:
-        binding = await asyncio.to_thread(team_sync.open_team, state, request.session_id)
+        binding = await asyncio.to_thread(_run)
     except Exception as err:  # noqa: BLE001
         raise _refuse(err) from err
-    return {"code": binding.code, "side": binding.side}
+    TeamSyncService.get_instance().wake_now(binding.code)
+    return {
+        "code": binding.code,
+        "side": binding.side,
+        "assist_role": binding.assist_role,
+        "relay_health": binding.relay_health,
+    }
 
 
+@router.post("/assist/join")
 @router.post("/pair/join")
 @router.post("/team/join")
 async def join_pair(request: JoinRequest) -> dict[str, Any]:
-    """用连接码加入结对。"""
+    """用 10 位协助码加入远程协助（帮对方操作）。"""
+    from frago.server.services.team_sync_service import TeamSyncService
     from frago.team import sync as team_sync
     from frago.team.state import load_state
 
-    state = load_state()
+    def _run() -> Any:
+        with TeamSyncService._sync_lock:
+            state = load_state()
+            return team_sync.join_team(state, request.code, request.session_id)
+
     try:
-        binding = await asyncio.to_thread(
-            team_sync.join_team, state, request.code, request.session_id
-        )
+        binding = await asyncio.to_thread(_run)
     except Exception as err:  # noqa: BLE001
         raise _refuse(err) from err
-    return {"code": binding.code, "side": binding.side}
+    TeamSyncService.get_instance().wake_now(binding.code)
+    return {
+        "code": binding.code,
+        "side": binding.side,
+        "assist_role": binding.assist_role,
+        "relay_health": binding.relay_health,
+    }
 
 
+@router.post("/assist/{code}/leave")
 @router.post("/pair/{code}/leave")
 @router.post("/team/{code}/leave")
 async def leave_pair(code: str) -> dict[str, Any]:
-    """退出结对。**本机这一侧一定退得掉。**
-
-    ``reach`` 说的是中继那边知不知道这件事：``done`` 两边都知道了，``local-only``
-    只有本机知道（中继连不上、或者它早把这个码扫掉了）。两种都算退出成功——界面据此
-    决定要不要补一句「对方那边可能还显示你在」，NEVER 据此判失败。
-    """
+    """立即断开远程协助。本机先在同步锁内落定，再异步通知中继并关闭长连接。"""
+    from frago.server.services.team_sync_service import TeamSyncService
     from frago.team import sync as team_sync
     from frago.team.state import load_state
 
-    state = load_state()
+    def _run() -> str:
+        with TeamSyncService._sync_lock:
+            state = load_state()
+            reach = team_sync.leave_team(state, code)
+        TeamSyncService.get_instance().close_link(code.strip().upper())
+        return reach
+
     try:
-        reach = await asyncio.to_thread(team_sync.leave_team, state, code)
+        reach = await asyncio.to_thread(_run)
     except Exception as err:  # noqa: BLE001 — 本机压根没有这个码，才是真失败
         raise _refuse(err) from err
     return {"left": code, "reach": reach}
 
 
+@router.get("/assist/{code}/status")
 @router.get("/pair/{code}/status")
 @router.get("/team/{code}/status")
 async def pair_status(code: str) -> dict[str, Any]:
@@ -244,13 +285,11 @@ async def pair_status(code: str) -> dict[str, Any]:
     from frago.team.state import load_state
 
     state = load_state()
+    binding = state.teams.get(code.strip().upper())
     try:
         got = await asyncio.to_thread(team_sync.team_status, state, code)
     except Exception as err:  # noqa: BLE001
         raise _refuse(err) from err
-    # 对方主人设的处理方式，中继从对方每轮 push 里存下来的。只在中继真给了时才交出去：
-    # 旧中继或对方还是旧版时没有它，界面据此退回「frago's rules」——NEVER 在这里补一份
-    # 缺省值冒充对方的设置。给了就按本机的取值清单过一遍，认不出的值不往界面上摆。
     from dataclasses import asdict
 
     from frago.team.state import RequestRules
@@ -258,18 +297,17 @@ async def pair_status(code: str) -> dict[str, Any]:
     raw = got.pop("peer_rules", None) if isinstance(got, dict) else None
     if isinstance(raw, dict):
         got["peer_rules"] = asdict(RequestRules.from_raw(raw))
+    if isinstance(got, dict) and binding is not None:
+        got["assist_role"] = binding.assist_role
+        got["relay_health"] = "connected" if got.get("exists", True) else "expired_or_invalid"
     return got
 
 
+@router.get("/assist/{code}/records")
 @router.get("/pair/{code}/records")
 @router.get("/team/{code}/records")
 async def peer_records(code: str, limit: int = 80, after_seq: int | None = None) -> dict[str, Any]:
-    """右边那一列：对方会话的记录。
-
-    形状与工作台左边那列一样（同一种统一记录），所以界面能拿同一个卡片组件去画
-    两边——这是双列视图成立的前提，不是巧合：两家会话的记录在进入界面之前就已经
-    被翻译成同一种形状了。
-    """
+    """右边那一列：对方会话的记录。"""
     from frago.team import sync as team_sync
     from frago.team.state import load_state
 
@@ -283,10 +321,11 @@ async def peer_records(code: str, limit: int = 80, after_seq: int | None = None)
     return {"records": records}
 
 
+@router.post("/assist/{code}/send")
 @router.post("/pair/{code}/send")
 @router.post("/team/{code}/send")
 async def send_to_peer(code: str, request: SendRequest) -> dict[str, Any]:
-    """往对方的会话投一条消息。"""
+    """往对方的会话投一条操作指令。"""
     from frago.team import sync as team_sync
     from frago.team.state import load_state
 
@@ -297,19 +336,14 @@ async def send_to_peer(code: str, request: SendRequest) -> dict[str, Any]:
         )
     except Exception as err:  # noqa: BLE001
         raise _refuse(err) from err
-    # 编号就是对方会话里那条发言核实行上的那一个。界面按它认「送到了没有」，同一句话
-    # 发两次也认不混。
     return {"sent": True, "message_id": message_id}
 
 
+@router.get("/assist/{code}/verify")
 @router.get("/pair/{code}/verify")
 @router.get("/team/{code}/verify")
 def verify_message(code: str, message: str) -> dict[str, Any]:
-    """核实本机会话里一条自称来自队友的发言。**不联网**，查的是本机自己的投递账。
-
-    与 ``frago team verify`` 同一个判据：界面凭它在队友请求块上写「verified」。它只证明
-    来路（经中继、从这个码的对侧投进来），不证明更多——处理照旧由 agent 按规矩判。
-    """
+    """核实本机会话里一条自称来自协助对端的发言。**不联网**，查的是本机自己的投递账。"""
     from frago.team import sync as team_sync
     from frago.team.state import load_state
 

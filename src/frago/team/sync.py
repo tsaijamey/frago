@@ -25,13 +25,14 @@ import json
 import logging
 import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from frago.session import record_reader
 from frago.session.session_index import _BOOKKEEPING_KINDS
-from frago.team.relay import RelayClient, RelayError, RelayUnreachable
+from frago.team.relay import RelayClient, RelayError, RelayNotFound, RelayUnreachable
 from frago.team.state import (
     DEFAULT_PUSH_BATCH,
     DELIVERED_KEPT,
@@ -57,6 +58,9 @@ MAX_PUSH_ROUNDS = 8
 
 #: 记录哪些连接码在本批推送后还有未推完的尾部记录。
 _more_to_push: set[str] = set()
+
+#: 记录每个 (code, secret) 最近一次成功推送到中继的 request_rules，供 WS 喊醒轮次判定是否需跳过空心跳 push。
+_last_pushed_rules: dict[tuple[str, str], dict[str, str]] = {}
 
 __all__ = [
     "SyncOutcome",
@@ -137,7 +141,12 @@ def open_team(state: TeamState, session_id: str) -> TeamBinding:
     if not code:
         raise TeamRefused("中继没给出连接码，这个地址可能不是一台 frago 中继")
     binding = TeamBinding(
-        code=code, session_id=session_id, side="A", secret=str(got.get("secret") or "")
+        code=code,
+        session_id=session_id,
+        side="A",
+        secret=str(got.get("secret") or ""),
+        assist_role="requester",
+        relay_health="connected",
     )
     state.teams[code] = binding
     save_state(state)
@@ -167,6 +176,8 @@ def join_team(state: TeamState, code: str, session_id: str) -> TeamBinding:
         session_id=session_id,
         side=str(side),
         secret=str(got.get("secret") or ""),
+        assist_role="requester" if side == "A" else "helper",
+        relay_health="connected",
     )
     state.teams[code] = binding
     save_state(state)
@@ -195,6 +206,8 @@ def leave_team(state: TeamState, code: str) -> str:
     """
     binding = state.require(code)
     binding.active = False
+    binding.relay_health = "disconnected"
+    binding.next_sync_after = 0.0
     save_state(state)
 
     try:
@@ -589,69 +602,129 @@ def message_landed(session_id: str, message_id: str) -> bool:
     )
 
 
+def _not_found_backoff_seconds(consecutive_not_found: int) -> float:
+    """中继返回 404（过期/失效）时的指数退避：30s → 60s → 120s … 封顶 3600s。"""
+    step = max(consecutive_not_found - 1, 0)
+    return float(min(30 * (2 ** min(step, 7)), 3600))
+
+
+def _record_relay_trouble(
+    state: TeamState,
+    binding: TeamBinding,
+    err: RelayError,
+    outcome: SyncOutcome,
+    *,
+    now: float,
+) -> None:
+    outcome.note = str(err)
+    binding.push_trouble = outcome.note
+    binding.push_fail_rounds += 1
+    if isinstance(err, RelayNotFound):
+        binding.push_trouble_transient = False
+        binding.relay_health = "expired_or_invalid"
+        binding.consecutive_not_found += 1
+        binding.next_sync_after = now + _not_found_backoff_seconds(binding.consecutive_not_found)
+    elif isinstance(err, RelayUnreachable):
+        binding.push_trouble_transient = True
+        binding.relay_health = "transient_retrying"
+    else:
+        binding.push_trouble_transient = False
+        binding.relay_health = "transient_retrying"
+    save_state(state)
+
+
 def sync_once(
     state: TeamState,
     binding: TeamBinding,
     deliver: Deliver,
     *,
     batch: int = DEFAULT_PUSH_BATCH,
+    now: float | None = None,
+    push_heartbeat: bool = True,
 ) -> SyncOutcome:
     """跑一轮：先把自己这边的新记录推上去，再取对方投来的消息，逐条交给 ``deliver``。
 
     ``deliver(prompt, landed)`` 收到的是**已经加好前缀的整段话**和一个核对动作，回
     :data:`LANDED` / :data:`HANDED` / :data:`NOT_NOW` 之一。消息按到达顺序一条一条送：
     前一条没进会话，后面的不越过它——对方常是一条接着一条补充，顺序乱了意思就变了。
+
+    即使中继瞬态不可达或协助码已过期（404），也绝不跳过 ``_drain``——已拉回本机的
+    ``binding.pending`` 待投递消息照常投递，且对 404 过期码执行指数退避避免 15s 刷屏。
     """
+    current_ts = float(now if now is not None else time.time())
     outcome = SyncOutcome(code=binding.code)
 
+    if binding.next_sync_after > current_ts:
+        _drain(state, binding, deliver, outcome)
+        outcome.waiting = len(binding.pending)
+        return outcome
+
     _more_to_push.discard(binding.code)
+    push_err: RelayError | None = None
     try:
         pushed_total = 0
-        for _ in range(MAX_PUSH_ROUNDS):
-            pushed_total += _push_records(state, binding, batch)
+        for round_idx in range(MAX_PUSH_ROUNDS):
+            pushed_total += _push_records(
+                state,
+                binding,
+                batch,
+                push_heartbeat=push_heartbeat and round_idx == 0,
+            )
             if binding.code not in _more_to_push:
                 break
         outcome.pushed = pushed_total
         outcome.has_more = binding.code in _more_to_push
     except RelayError as err:
+        push_err = err
         # 推不上去不该让收消息那一半也停——对方可能正等着这边回话。但原因要记下来：
         # 收消息照常，这一侧看起来一切正常，只有对方看得到「空的」。连续几轮、哪一类，
         # 界面凭这两样决定亮不亮、亮多重。
-        outcome.note = str(err)
-        binding.push_trouble = outcome.note
-        binding.push_trouble_transient = isinstance(err, RelayUnreachable)
-        binding.push_fail_rounds += 1
-        save_state(state)
+        _record_relay_trouble(state, binding, err, outcome, now=current_ts)
     else:
-        if binding.push_trouble or binding.push_fail_rounds:
+        if (
+            binding.push_trouble
+            or binding.push_fail_rounds
+            or binding.consecutive_not_found
+            or binding.next_sync_after
+            or binding.relay_health != "connected"
+        ):
             binding.push_trouble = ""
             binding.push_trouble_transient = False
             binding.push_fail_rounds = 0
+            binding.consecutive_not_found = 0
+            binding.next_sync_after = 0.0
+            binding.relay_health = "connected"
             save_state(state)
 
-    got = _call(state, binding, "pull")
-    messages = got.get("messages")
-    outcome.peer_present = bool(got.get("peer_present", True))
+    if not isinstance(push_err, RelayNotFound):
+        try:
+            got = _call(state, binding, "pull")
+        except RelayError as err:
+            if push_err is None or isinstance(err, RelayNotFound):
+                _record_relay_trouble(state, binding, err, outcome, now=current_ts)
+        else:
+            messages = got.get("messages")
+            outcome.peer_present = bool(got.get("peer_present", True))
 
-    # 取下来的先进待送清单并当场落盘：中继取信即删，这一轮送不进去、或者进程在送的
-    # 途中退了，本机不留一份这条消息就再也找不回来。
-    known = set(binding.delivered) | {one["id"] for one in binding.pending}
-    fresh = False
-    for one in messages if isinstance(messages, list) else []:
-        if not isinstance(one, dict):
-            continue
-        mid = str(one.get("id") or "")
-        text = str(one.get("text") or "")
-        if not mid or not text:
-            continue
-        if mid in known:
-            outcome.skipped += 1
-            continue
-        binding.pending.append({"id": mid, "text": text, "handed": False})
-        known.add(mid)
-        fresh = True
-    if fresh:
-        save_state(state)
+            # 取下来的先进待送清单并当场落盘：中继取信即删，这一轮送不进去、或者进程在送的
+            # 途中退了，本机不留一份这条消息就再也找不回来。
+            known = set(binding.delivered) | {one["id"] for one in binding.pending}
+            fresh = False
+            for one in messages if isinstance(messages, list) else []:
+                if not isinstance(one, dict):
+                    continue
+                mid = str(one.get("id") or "")
+                text = str(one.get("text") or "")
+                if not mid or not text:
+                    continue
+                if mid in known:
+                    outcome.skipped += 1
+                    continue
+                binding.pending.append({"id": mid, "text": text, "handed": False})
+                known.add(mid)
+                fresh = True
+            if fresh:
+                save_state(state)
 
     _drain(state, binding, deliver, outcome)
     outcome.waiting = len(binding.pending)
@@ -710,7 +783,13 @@ def _mark_delivered(state: TeamState, binding: TeamBinding, outcome: SyncOutcome
     save_state(state)
 
 
-def _push_records(state: TeamState, binding: TeamBinding, batch: int) -> int:
+def _push_records(
+    state: TeamState,
+    binding: TeamBinding,
+    batch: int,
+    *,
+    push_heartbeat: bool = True,
+) -> int:
     """把本机这场会话从上次推到哪儿之后的新记录送上去，返回送了几条。
 
     游标是记录在会话里的序号，不是下标——会话被重新解析后序号会变，所以中继那边按
@@ -720,8 +799,9 @@ def _push_records(state: TeamState, binding: TeamBinding, batch: int) -> int:
     中继只留最近 500 条，从第 0 条搬上万条历史既会被中继挤掉，又让对方在前几十分钟里
     只能看旧片段。
 
-    **一条新记录都没有时也要敲一下。** 心跳就搭在这上面，不发的话中继二十四小时后
-    会把这个 team 当成没人要的清掉。
+    **定时主循环（``push_heartbeat=True``）下，一条新记录都没有时也要敲一下保活心跳；**
+    但由对端 WebSocket ``peer_activity`` 喊醒的即时轮次（``push_heartbeat=False``）在
+    既无新记录也无规则变更时跳过空 ``push``，彻底杜绝双端空心跳经长连接形成 0.15s 乒乓风暴。
 
     **每一次都带上本机主人的设置**（``rules``）。对方界面右下那三格要显示「对方主人设的
     处理方式」，它只能从中继那里读到；搭在 push 上而不另开一个动作，是因为中继门口的
@@ -731,6 +811,8 @@ def _push_records(state: TeamState, binding: TeamBinding, batch: int) -> int:
     """
     _more_to_push.discard(binding.code)
     rules = asdict(state.request_rules)
+    rule_key = (binding.code, binding.secret)
+    rules_changed = _last_pushed_rules.get(rule_key) != rules
     window = max(batch, TAIL_WINDOW)
     try:
         if binding.pushed_seq < 0:
@@ -749,15 +831,19 @@ def _push_records(state: TeamState, binding: TeamBinding, batch: int) -> int:
                     records = tail
     except Exception:
         # 会话被删了、编号形状不认得了——这一侧推不上去，但收消息那一半还能用，
-        # 所以这个 team 不该因此被判死。心跳照发。
+        # 所以这个 team 不该因此被判死。定时轮次或规则变更时心跳照发，WS 喊醒空轮次跳过。
         logger.warning(
             "team %s：读不到会话 %s 的记录",
             binding.code, binding.session_id, exc_info=True,
         )
-        _call(state, binding, "push", records=[], rules=rules)
+        if push_heartbeat or rules_changed:
+            _call(state, binding, "push", records=[], rules=rules)
+            _last_pushed_rules[rule_key] = dict(rules)
         return 0
     if not records:
-        _call(state, binding, "push", records=[], rules=rules)
+        if push_heartbeat or rules_changed:
+            _call(state, binding, "push", records=[], rules=rules)
+            _last_pushed_rules[rule_key] = dict(rules)
         return 0
 
     # 按条数与字节切批。中继那头把整批塞进一个命令行参数，Linux 对单个参数卡
@@ -770,6 +856,7 @@ def _push_records(state: TeamState, binding: TeamBinding, batch: int) -> int:
     if len(payload) < len(records) or len(records) >= batch:
         _more_to_push.add(binding.code)
     _call(state, binding, "push", records=payload, rules=rules)
+    _last_pushed_rules[rule_key] = dict(rules)
     binding.pushed_seq = max(one["seq"] for one in payload)
     save_state(state)
     return len(payload)

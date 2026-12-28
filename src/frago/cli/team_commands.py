@@ -446,3 +446,15 @@ def sync_cmd(code) -> None:
         )
         if outcome.note:
             click.echo(f"  {outcome.note}")
+
+
+@click.group(name="assist")
+def assist_group() -> None:
+    """远程协助（Remote Assist）：用 10 位协助码连上对方 Frago，手把手代操与排障。
+
+    与 `frago team` 完全等价，保留全部子命令与兼容语义。
+    """
+
+
+for _sub_name, _sub_cmd in team_group.commands.items():
+    assist_group.add_command(_sub_cmd, name=_sub_name)

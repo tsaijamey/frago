@@ -116,6 +116,15 @@ DELIVERED_KEPT = 50
 #: 的一次请求撑到几十兆——所以推的是增量，而且每轮有上限，没推完的下一轮接着推。
 DEFAULT_PUSH_BATCH = 60
 
+#: 远程协助角色（requester=请人帮我操作，helper=帮对方操作）与中继连接健康态枚举。
+ASSIST_ROLES = ("requester", "helper")
+RELAY_HEALTH_STATES = (
+    "connected",
+    "transient_retrying",
+    "expired_or_invalid",
+    "disconnected",
+)
+
 #: 连续推不上去几轮，界面才亮提示。按默认节奏约一分钟：网络抖一下、握手被掐一次，
 #: 下一轮就补上了，不值得惊动人；持续一分钟还不通，才是人该知道的事。
 PUSH_TROUBLE_AFTER_ROUNDS = 4
@@ -192,9 +201,26 @@ class TeamBinding:
     **这一格是必需的**：中继取信即删，取下之后送不进会话，本机不留一份就永远丢了。
     每轮同步先查它们进没进会话，没进的等会话空闲时再送。"""
 
+    assist_role: str = ""
+    """远程协助角色：``requester``（请人帮我操作）或 ``helper``（帮对方操作）。
+    旧状态缺省时按 side 推导：A 侧为 requester，B 侧为 helper。"""
+
+    relay_health: str = "connected"
+    """结构化中继连接健康态：``connected`` | ``transient_retrying`` | ``expired_or_invalid`` | ``disconnected``。"""
+
+    consecutive_not_found: int = 0
+    """中继连续返回 404（失效/过期）的轮次计数，用于指数退避，防止 15 秒无限刷屏。"""
+
+    next_sync_after: float = 0.0
+    """下次允许访问中继的 Unix 时间戳（退避窗口内跳过网络访问，但仍排空本地 pending）。"""
+
     def __post_init__(self) -> None:
         if self.side not in ("A", "B"):
             raise ValueError(f"team 只有 A、B 两侧，收到 {self.side!r}")
+        if self.assist_role not in ASSIST_ROLES:
+            self.assist_role = "requester" if self.side == "A" else "helper"
+        if self.relay_health not in RELAY_HEALTH_STATES:
+            self.relay_health = "connected" if self.active else "disconnected"
 
 
 @dataclass
@@ -435,6 +461,10 @@ def load_state() -> TeamState:
             # 手改文件改坏的那一条，跳过而不是让整份状态读不出来——另一个 team
             # 还在正常运转，不该被这一条拖垮。
             continue
+        active_flag = bool(one.get("active", True))
+        raw_assist_role = str(one.get("assist_role") or "").strip().lower()
+        raw_health = str(one.get("relay_health") or "").strip().lower()
+        default_health = "connected" if active_flag else "disconnected"
         teams[str(code)] = TeamBinding(
             code=str(code),
             session_id=str(one.get("session_id", "")),
@@ -444,13 +474,19 @@ def load_state() -> TeamState:
             push_trouble=str(one.get("push_trouble") or ""),
             push_fail_rounds=int(one.get("push_fail_rounds") or 0),
             push_trouble_transient=bool(one.get("push_trouble_transient", False)),
-            active=bool(one.get("active", True)),
+            active=active_flag,
             delivered=[str(x) for x in (one.get("delivered") or [])][-DELIVERED_KEPT:],
             pending=[
                 {"id": str(x["id"]), "text": str(x["text"]), "handed": bool(x.get("handed"))}
                 for x in (one.get("pending") or [])
                 if isinstance(x, dict) and x.get("id") and x.get("text")
             ],
+            assist_role=raw_assist_role if raw_assist_role in ASSIST_ROLES else (
+                "requester" if side == "A" else "helper"
+            ),
+            relay_health=raw_health if raw_health in RELAY_HEALTH_STATES else default_health,
+            consecutive_not_found=max(int(one.get("consecutive_not_found") or 0), 0),
+            next_sync_after=float(one.get("next_sync_after") or 0.0),
         )
 
     interval = int(raw.get("interval_seconds") or DEFAULT_INTERVAL_SECONDS)

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
@@ -37,6 +38,10 @@ router = APIRouter()
 
 #: 中继那张配方叫什么。这一层不认识它的数据，只认识它的名字。
 RELAY_RECIPE = "vibe_teaming_relay"
+
+#: 合法协助码/连接码门口基本形状（10 位大写字母数字）；精确字符表由中继配方返回
+#: ``refused`` 统一转 404，既挡住恶意/畸形入参不启子进程，也兼容测试桩码形。
+_VALID_CODE_RE = re.compile(r"^[A-Z0-9]{10}$")
 
 #: 这扇门收哪几个动作。封闭清单，不是转发一切——把 ``mode`` 原样递给配方，等于让
 #: 外面的人挑这台机器上那张配方的任何一个入口。
@@ -113,6 +118,12 @@ async def _nudge_peer(code: str, action: str, data: dict[str, Any]) -> None:
     ``send`` 回的是消息投进了谁的信箱（那就是要通知的那一侧）。
     """
     if action == "push":
+        # 只有真正写入了新记录，或本侧授权规则发生变化时，才喊醒对端长连接；
+        # 纯空心跳 push 绝不回射 peer_activity，彻底杜绝双端 0.15s 乒乓风暴。
+        stored = int(data.get("stored") or 0)
+        rules_changed = bool(data.get("rules_changed"))
+        if stored <= 0 and not rules_changed:
+            return
         # push 回的是发起这一侧，要喊的是它对面。
         actor = str(data.get("side") or "")
         if actor not in ("A", "B"):
@@ -155,6 +166,11 @@ async def teaming(request: Request):
         return _no_such_team()
 
     code = str(body.get("code") or "").strip().upper()
+    if action != "open":
+        if not _VALID_CODE_RE.fullmatch(code):
+            return _no_such_team()
+    elif code and not _VALID_CODE_RE.fullmatch(code):
+        return _no_such_team()
     if code and not ident.allow_teaming_code(code):
         return _too_many()
 
@@ -185,10 +201,12 @@ async def teaming(request: Request):
         # 指示。从前这里也翻成那个 404，于是一侧的推送因为参数过大连续两个多小时起不来，
         # 两边看到的都只是「码不可用」。
         detail = str(result.get("error") or "中继处理这一下失败了")
+        # 避免将底层 Linux/macOS 沙盒诊断提示或路径暴露给外部调用方
+        first_line = detail.splitlines()[0].strip() if detail else "中继处理这一下失败了"
         logger.warning("teaming: %s 失败：%s", action, detail)
         return JSONResponse(
             status_code=502,
-            content={"error": "relay_failed", "detail": detail[:500]},
+            content={"error": "relay_failed", "detail": first_line[:300]},
         )
     if not isinstance(data, dict):
         return _no_such_team()
@@ -227,7 +245,10 @@ async def teaming_live(websocket: WebSocket) -> None:
 
     query = websocket.query_params
     code = str(query.get("code") or "").strip().upper()
-    if not code or not ident.allow_teaming_code(code):
+    if not code or not _VALID_CODE_RE.fullmatch(code):
+        await websocket.close(code=4404)
+        return
+    if not ident.allow_teaming_code(code):
         await websocket.close(code=4429)
         return
 

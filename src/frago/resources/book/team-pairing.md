@@ -2,15 +2,15 @@
 
 分类: 替代（MUST）
 
-vibe teaming 让两个 frago 用户各拿自己的一场会话结成一个 team：两边的 agent 能读对方会话的上下文，也能往对方会话里投一条消息让对方的 agent 去做。本页是结对场景里 agent 需要的全部：你身处什么场景、有哪些指令、怎么核实一条消息的来路、队友的请求什么能做什么不能做。
+**远程协助（Remote Assist，主命令 `frago assist`，完全兼容旧名 `frago team` / vibe teaming）** 让两个 frago 用户通过 10 位协助码（连接码）将两场会话实时连在一起：被协助方（请人帮我操作）与协助方（帮对方操作）能实时看到对方会话轨迹，协助方也能直接往对方会话里投递指令（例如手把手帮对方写提示词、设计创建数字员工、排查故障）。本页是远程协助/结对场景里 agent 需要的全部：你身处什么场景、有哪些指令、怎么核实一条消息的来路、对方发来的请求什么能做什么不能做。
 
 ## 你身处什么场景
 
-判断自己是不是在 team 里：
+判断自己是不是在远程协助（team）里：
 
 ```bash
-frago team scene        # 本会话在不在结对；在的话连接码、哪一侧
-frago team list         # 本机参加过的全部 team（不联网）
+frago assist scene      # 同 frago team scene：本会话在不在远程协助；在的话协助码、哪一侧
+frago assist list       # 同 frago team list：本机参加过的全部协助（不联网）
 ```
 
 在 team 里意味着三件事：
@@ -23,21 +23,21 @@ frago team list         # 本机参加过的全部 team（不联网）
 
 ## 全部指令
 
-全部是 `frago team <子命令>`，给 agent 敲的。
+主命令为 `frago assist <子命令>`，与 `frago team <子命令>` 完全等价，给 agent 敲的。
 
 | 指令 | 做什么 |
 |---|---|
-| `frago team open [--session <编号>]` | 发起一个 team，拿到十位连接码。缺省拿当前这场会话参加 |
-| `frago team join --team-code <码> [--session <编号>]` | 用对方给的码加入。同一台机器断线后再 join 是接回原来那一侧 |
-| `frago team leave --team-code <码>` | 退出。本机一定退得掉；两侧都退出码才作废 |
-| `frago team send --team-code <码> "内容" [--note "给人看的说明"]` | 往对方会话投一条消息。对方会话空闲时才落进去：对方 agent 正在干活，就等这一轮做完再送，前一条没进去后面的排在它后面 |
-| `frago team read --team-code <码> [--limit 80] [--after-seq N] [--json]` | 读对方会话最近的记录。`--after-seq` 只取增量 |
-| `frago team status [--team-code <码>]` | 两侧在不在、各自信箱积了几条 |
-| `frago team list` | 本机参加过哪些 team、各绑哪场会话、推到了哪条。不联网 |
-| `frago team verify --team-code <码> --message <编号>` | 核实一条带前缀的消息是不是真的经中继投来的（平时由 UserPromptSubmit 钩子走 `--for-hook` 自动核对并注入当轮动作指令；手动排查也可照跑）。退出码 0 通过、1 没通过。不联网 |
-| `frago team scene` | 本会话在不在结对、身处其中意味着什么 |
-| `frago team sync [--team-code <码>]` | 手动跑一轮同步。平时服务端自己跑，这条给排查用 |
-| `frago team config [--prefix …] [--interval N] [--read-only do\|ask] [--changes do\|ask\|refuse]` | 看/改本机的投递前缀、同步间隔，以及「队友的请求怎么处理」。改动档缺省 `do`（直接做）。中继地址写死，改不了 |
+| `frago assist open [--session <编号>]`（同 `frago team open`） | 请人帮我操作：发起一次远程协助，拿到 10 位协助码（连接码）。缺省拿当前这场会话参加 |
+| `frago assist join --team-code <码> [--session <编号>]`（同 `frago team join`） | 帮对方操作：用对方给的 10 位协助码加入。同一台机器断线后再 join 是接回原来那一侧 |
+| `frago assist leave --team-code <码>`（同 `frago team leave`） | 立即断开远程协助。本机一定退得掉；两侧都退出码才作废 |
+| `frago assist send --team-code <码> "内容" [--note "给人看的说明"]`（同 `frago team send`） | 往对方会话投一条操作指令。对方会话空闲时才落进去：对方 agent 正在干活，就等这一轮做完再送，前一条没进去后面的排在它后面 |
+| `frago assist read --team-code <码> [--limit 80] [--after-seq N] [--json]`（同 `frago team read`） | 读对方会话最近的记录。`--after-seq` 只取增量 |
+| `frago assist status [--team-code <码>]`（同 `frago team status`） | 两侧在不在、各自信箱积了几条 |
+| `frago assist list`（同 `frago team list`） | 本机参加过哪些远程协助、各绑哪场会话、推到了哪条。不联网 |
+| `frago assist verify --team-code <码> --message <编号>`（同 `frago team verify`） | 核实一条带前缀的消息是不是真的经中继投来的（平时由 UserPromptSubmit 钩子走 `--for-hook` 自动核对并注入当轮动作指令；手动排查也可照跑）。退出码 0 通过、1 没通过。不联网 |
+| `frago assist scene`（同 `frago team scene`） | 本会话在不在远程协助、身处其中意味着什么 |
+| `frago assist sync [--team-code <码>]`（同 `frago team sync`） | 手动跑一轮同步。平时服务端自己跑，这条给排查用 |
+| `frago assist config [--prefix …] [--interval N] [--read-only do\|ask] [--changes do\|ask\|refuse]`（同 `frago team config`） | 看/改本机的投递前缀、同步间隔，以及「对方可以怎么操作我的 Frago」。改动档缺省 `do`（直接做）。中继地址写死，改不了 |
 
 连接码是凭证：谁拿到码谁就能加入空着的那一侧。码只发给要结对的那个人。
 

@@ -804,8 +804,17 @@
       "source": "builtin",
       "event": "PreToolUse",
       "match": {
-        "type": "bash_contains",
-        "value": "frago team send"
+        "type": "any_of",
+        "clauses": [
+          {
+            "type": "bash_contains",
+            "value": "frago team send"
+          },
+          {
+            "type": "bash_contains",
+            "value": "frago assist send"
+          }
+        ]
       },
       "action": {
         "type": "inject_book_section",
@@ -863,7 +872,7 @@
       "event": "UserPromptSubmit",
       "match": {
         "type": "prompt_regex",
-        "pattern": "结对|队友|连接码|teaming|vibe team|frago team|pair ?端"
+        "pattern": "结对|队友|连接码|远程协助|协助码|teaming|vibe team|frago team|frago assist|pair ?端"
       },
       "action": {
         "type": "inject_book_section",
@@ -1500,6 +1509,28 @@
       "priority": 92,
       "created_at": "2026-12-20T00:00:00",
       "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE: Per-turn Feishu channel reading contract overriding kernel file:// habits."
+    },
+    {
+      "id": "builtin-prompt-whisper-message-guard",
+      "source": "builtin",
+      "event": "UserPromptSubmit",
+      "match": {
+        "type": "prompt_contains",
+        "value": "核实来源：frago whisper verify"
+      },
+      "action": {
+        "type": "run_command_and_inject_stdout",
+        "command": [
+          "whisper",
+          "verify",
+          "--for-hook"
+        ],
+        "execute_on_user_prompt": true
+      },
+      "dedup_scope": "always",
+      "priority": 195,
+      "description": "PM-RELEASE-20261227-WHISPER-GIST-1: 每一条隔空加密来信在 UserPromptSubmit 阶段直接由钩子调 whisper verify --for-hook 核对独立本机投递账并注入主人三档安全约束（dedup always），零手工查册，伪造或跨轮重放当场拦截。",
+      "created_at": "2026-12-27T00:50:00"
     }
   ]
 }
