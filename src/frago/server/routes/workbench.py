@@ -1070,7 +1070,50 @@ async def list_workbench_sessions(
     )
     if response is not None:
         response.headers["X-Frago-Total-Sessions"] = str(total_count)
+        with contextlib.suppress(Exception):
+            from frago.server.services.sync_service import SyncService
+
+            stalled_cnt = sum(
+                1 for r in rows if isinstance(r, dict) and r.get("liveness_tier") == "suspect_stalled"
+            )
+            health = SyncService.get_instance().get_index_health_snapshot(
+                stalled_total_count=stalled_cnt
+            )
+            response.headers["X-Frago-Index-Health-Status"] = str(health.get("status") or "healthy")
+            lag_val = health.get("lag_seconds")
+            response.headers["X-Frago-Index-Lag-Sec"] = str(int(lag_val)) if lag_val is not None else "0"
     return rows
+
+
+class WorkbenchIndexSyncRequest(BaseModel):
+    """POST /api/workbench/index/sync 请求体（Contract 2）。"""
+
+    mode: Literal["incremental", "full"] = "incremental"
+
+
+@router.get("/workbench/index-health")
+async def get_workbench_index_health() -> dict[str, Any]:
+    """Contract 2 (`SessionIndexHealthProjection`) 只读索引同步健康快照。"""
+    from frago.server.services.sync_service import SyncService
+
+    return await asyncio.to_thread(SyncService.get_instance().get_index_health_snapshot)
+
+
+@router.post("/workbench/index/sync")
+async def trigger_workbench_index_sync(
+    request: WorkbenchIndexSyncRequest | None = None,
+) -> dict[str, Any]:
+    """Contract 2 单飞增量/全量索引重同步，完成后广播 DATA_SESSION_INDEX_HEALTH_UPDATED。"""
+    from frago.server.services.sync_service import SyncService
+    from frago.server.websocket import broadcast_session_index_health_updated
+
+    req = request or WorkbenchIndexSyncRequest()
+    health = await asyncio.to_thread(
+        SyncService.get_instance().trigger_sync,
+        mode=req.mode,
+    )
+    await broadcast_session_index_health_updated(health)
+    return health
 
 
 async def collect_workbench_session_rows(
@@ -2184,9 +2227,28 @@ async def _finalize_workbench_rows(
                 else None
             )
 
+            from frago.ontology.projectors import project_session_liveness
             from frago.ontology.runtime import REASON_KERNEL_DISABLED, is_kernel_disabled
 
             is_readonly_family = is_kernel_disabled(card.family)
+            resolved_lc_val = lifecycle_state or (
+                "error"
+                if status == "error"
+                else ("running" if status == "running" else "completed")
+            )
+            liveness_proj = project_session_liveness(
+                session_id=card.session_id,
+                status=status,
+                lifecycle_state=resolved_lc_val,
+                is_alive=is_alive,
+                need_decision=need_decision,
+                has_running_worker=has_running_worker,
+                last_active_ms=card.last_active_at,
+                now_ms=now_ms,
+                extra=extra_dict,
+                step_count=int(getattr(onto_rec, "step_count", 0) or 0) if onto_rec is not None else 0,
+                has_transcript=True,
+            )
             row = {
                 **card_data,
                 "readonly": is_readonly_family,
@@ -2208,11 +2270,8 @@ async def _finalize_workbench_rows(
                 "host_session_id": _resolve_host_session_id(card),
                 "status": status,
                 "digest_stuck": card.digest_stuck if status == "error" else None,
-                "lifecycle_state": lifecycle_state or (
-                    "error"
-                    if status == "error"
-                    else ("running" if status == "running" else "completed")
-                ),
+                "lifecycle_state": resolved_lc_val,
+                **liveness_proj,
                 "waiting_reason": waiting_reason,
                 "last_kind": last_kind_val,
                 "tool_aborted": tool_aborted,
@@ -5744,10 +5803,16 @@ class SessionWatermarkItem(BaseModel):
 
 
 class SessionReconcileRequest(BaseModel):
-    """批量增量对账请求体（PM-RELEASE-20261216-SESSION-LEDGER-2）。"""
+    """批量增量对账 & Contract 1 停滞会话单飞核实归档请求体。"""
 
     client_boot_id: str | None = None
     sessions: list[SessionWatermarkItem] = []
+    action: Literal["watermarks", "close_stalled"] | None = None
+    session_ids: list[str] | None = None
+    all_stalled: bool = False
+
+
+_RECONCILE_STALLED_SINGLEFLIGHT_LOCK = threading.Lock()
 
 
 def _reconcile_sessions_core(
@@ -6096,18 +6161,91 @@ def _reconcile_sessions_sync(
     return _RECONCILE_ACTION_SINGLETON(client_boot_id=client_boot_id, watermarks=watermarks)
 
 
+def _reconcile_stalled_sessions_sync(
+    *,
+    session_ids: list[str] | None,
+    all_stalled: bool,
+) -> dict[str, Any]:
+    """Contract 1 单条/批量核实归档：服务端二次活体核验 + 单飞锁（严禁误关物理存活进程）。"""
+    from frago.server.services.sync_service import SyncService
+    from frago.server.websocket import get_server_boot_id
+    from frago.session.service import (
+        collect_live_runtime_probes,
+        get_default_session_service,
+    )
+
+    with _RECONCILE_STALLED_SINGLEFLIGHT_LOCK:
+        svc = get_default_session_service()
+        core_live: dict[str, bool] = {}
+        with contextlib.suppress(Exception):
+            core_live = {str(k): bool(v) for k, v in (coreagent_runner.live_states() or {}).items()}
+        probes = collect_live_runtime_probes(core_alive=core_live)
+        target_ids = None if all_stalled else list(session_ids or [])
+        res = svc.reconcile_zombies(
+            apply=True,
+            session_ids=target_ids,
+            live_tmux_ids=set(probes.live_tmux_ids) | set(probes.live_drive_pids),
+            core_alive={
+                **core_live,
+                **{sid: True for sid in probes.live_core_markers},
+            },
+            active_dispatch_targets=set(probes.live_dispatch_targets),
+        )
+        health = SyncService.get_instance().get_index_health_snapshot()
+        return {
+            "server_boot_id": get_server_boot_id(),
+            "action": "close_stalled",
+            "reconciled_ids": res["reconciled_ids"],
+            "reconciled_count": res["reconciled_count"],
+            "still_live_ids": res["skipped_live_ids"],
+            "skipped_fresh_ids": res["skipped_fresh_ids"],
+            "backup_path": res["backup_path"],
+            "tiers": res["tiers"],
+            "session_index_sync": health,
+        }
+
+
 @router.post("/workbench/sessions/reconcile")
 async def reconcile_workbench_sessions(request: SessionReconcileRequest) -> dict[str, Any]:
-    """只读批量增量对账接口（PM-RELEASE-20261216-SESSION-LEDGER-2 Phase 1）。"""
+    """只读批量增量对账接口 + Contract 1 停滞会话服务端二次活体核验单飞归档接口。"""
     from frago.ontology import ActionContractError
+
+    is_close_stalled = (
+        request.action == "close_stalled"
+        or request.all_stalled
+        or (request.session_ids is not None)
+    )
+    if is_close_stalled:
+        try:
+            result = await asyncio.to_thread(
+                _reconcile_stalled_sessions_sync,
+                session_ids=request.session_ids,
+                all_stalled=request.all_stalled,
+            )
+            _invalidate_session_rows_cache()
+            return result
+        except ActionContractError as e:
+            raise HTTPException(
+                status_code=400,
+                detail=_safe_error_detail(
+                    e,
+                    fallback="核实归档请求不符合协议约束，请刷新后重试。",
+                    log_context="reconcile_stalled contract rejected",
+                ),
+            ) from e
 
     watermarks = [item.model_dump() for item in request.sessions]
     try:
-        return await asyncio.to_thread(
+        resp = await asyncio.to_thread(
             _reconcile_sessions_sync,
             client_boot_id=request.client_boot_id,
             watermarks=watermarks,
         )
+        with contextlib.suppress(Exception):
+            from frago.server.services.sync_service import SyncService
+
+            resp["session_index_sync"] = SyncService.get_instance().get_index_health_snapshot()
+        return resp
     except ActionContractError as e:
         raise HTTPException(
             status_code=400,

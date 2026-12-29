@@ -3091,3 +3091,253 @@ class FivePillarShadowProjector:
         )
 
 
+# ---------------------------------------------------------------------------
+# Top-1 (PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1):
+# Contract 1 (SessionLivenessProjection) & Contract 2 (SessionIndexHealthProjection)
+# ---------------------------------------------------------------------------
+
+SESSION_LIVENESS_TIERS: tuple[str, ...] = (
+    "active_running",
+    "awaiting_decision",
+    "suspect_stalled",
+    "terminal",
+)
+STALLED_REASON_CODES: tuple[str, ...] = (
+    "no_live_process",
+    "heartbeat_stale",
+    "orphan_handle",
+    "handle_unclosed",
+)
+SESSION_INDEX_HEALTH_STATUSES: tuple[str, ...] = (
+    "healthy",
+    "lagging",
+    "stalled",
+    "syncing",
+)
+SESSION_INDEX_HEALTH_REASON_CODES: tuple[str, ...] = (
+    "index.healthy",
+    "index.lagging",
+    "index.syncDisabled",
+    "index.pollError",
+)
+_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
+    "webui-",
+    "emp-",
+    "sched-",
+    "handle-",
+    "tmp-handle-",
+)
+_TERMINAL_LIFECYCLE_SET: frozenset[str] = frozenset({"completed", "error", "cancelled"})
+
+
+def is_placeholder_session_handle(
+    session_id: str,
+    *,
+    extra: Mapping[str, Any] | None = None,
+    has_transcript: bool = True,
+    step_count: int = 0,
+) -> bool:
+    """Pure Gate 2 classifier identifying non-canonical placeholder handles."""
+    sid = str(session_id or "").strip()
+    ex = extra if isinstance(extra, Mapping) else {}
+    if ex.get("superseded_by"):
+        return True
+    if str(ex.get("close_reason") or "").strip() in {
+        "superseded_by_canonical",
+        "stale_unclaimed_placeholder",
+    }:
+        return True
+    if ex.get("is_placeholder_handle") is True:
+        return True
+    if sid.startswith(_PLACEHOLDER_PREFIXES) and (not has_transcript or int(step_count or 0) == 0):
+        return True
+    return False
+
+
+def project_session_liveness(
+    *,
+    session_id: str,
+    status: str | None = None,
+    lifecycle_state: str | None = None,
+    is_alive: bool = False,
+    need_decision: bool = False,
+    has_running_worker: bool = False,
+    last_active_ms: int | float | None = None,
+    now_ms: int | float | None = None,
+    extra: Mapping[str, Any] | None = None,
+    step_count: int = 0,
+    has_transcript: bool = True,
+    stale_threshold_s: int = 3600,
+) -> dict[str, Any]:
+    """Pure Gate 2 projection for Contract 1 (`SessionLivenessProjection`).
+
+    Single authoritative source of `liveness_tier`, `stalled_reason_code`,
+    `stalled_since_ms`, `silent_seconds`, `is_placeholder_handle`, and `can_reconcile_close`.
+    """
+    norm_status = str(status or "").strip().lower()
+    norm_lc = str(lifecycle_state or "").strip().lower()
+    ex = extra if isinstance(extra, Mapping) else {}
+    is_placeholder = is_placeholder_session_handle(
+        session_id,
+        extra=ex,
+        has_transcript=has_transcript,
+        step_count=step_count,
+    )
+
+    last_ms_int: int | None = None
+    if isinstance(last_active_ms, (int, float)) and not isinstance(last_active_ms, bool) and last_active_ms > 0:
+        last_ms_int = int(last_active_ms)
+    now_ms_int: int | None = None
+    if isinstance(now_ms, (int, float)) and not isinstance(now_ms, bool) and now_ms > 0:
+        now_ms_int = int(now_ms)
+
+    silent_seconds: int | None = None
+    if last_ms_int is not None and now_ms_int is not None:
+        silent_seconds = max(0, int((now_ms_int - last_ms_int) // 1000))
+
+    # Superseded / closed placeholder handles that remain marked active
+    is_marked_active = (
+        norm_lc in {"running", "queued"}
+        or norm_status in {"running", "queued"}
+        or bool(has_running_worker)
+    )
+
+    if norm_lc in _TERMINAL_LIFECYCLE_SET and not is_alive and not has_running_worker:
+        return {
+            "liveness_tier": "terminal",
+            "stalled_reason_code": None,
+            "stalled_since_ms": None,
+            "silent_seconds": silent_seconds,
+            "is_placeholder_handle": is_placeholder,
+            "can_reconcile_close": False,
+        }
+
+    if need_decision and not is_placeholder and norm_lc not in _TERMINAL_LIFECYCLE_SET:
+        return {
+            "liveness_tier": "awaiting_decision",
+            "stalled_reason_code": None,
+            "stalled_since_ms": None,
+            "silent_seconds": silent_seconds,
+            "is_placeholder_handle": False,
+            "can_reconcile_close": False,
+        }
+
+    if is_marked_active:
+        if is_placeholder and not is_alive:
+            reason = "handle_unclosed" if ex.get("superseded_by") else "orphan_handle"
+            return {
+                "liveness_tier": "suspect_stalled",
+                "stalled_reason_code": reason,
+                "stalled_since_ms": last_ms_int,
+                "silent_seconds": silent_seconds,
+                "is_placeholder_handle": True,
+                "can_reconcile_close": True,
+            }
+        if not is_alive and not has_running_worker:
+            reason = (
+                "heartbeat_stale"
+                if (silent_seconds is not None and silent_seconds >= int(stale_threshold_s))
+                else "no_live_process"
+            )
+            return {
+                "liveness_tier": "suspect_stalled",
+                "stalled_reason_code": reason,
+                "stalled_since_ms": last_ms_int,
+                "silent_seconds": silent_seconds,
+                "is_placeholder_handle": is_placeholder,
+                "can_reconcile_close": True,
+            }
+        return {
+            "liveness_tier": "active_running",
+            "stalled_reason_code": None,
+            "stalled_since_ms": None,
+            "silent_seconds": silent_seconds,
+            "is_placeholder_handle": is_placeholder,
+            "can_reconcile_close": False,
+        }
+
+    if norm_lc == "awaiting_input" and not is_placeholder:
+        return {
+            "liveness_tier": "awaiting_decision" if need_decision else "terminal",
+            "stalled_reason_code": None,
+            "stalled_since_ms": None,
+            "silent_seconds": silent_seconds,
+            "is_placeholder_handle": False,
+            "can_reconcile_close": False,
+        }
+
+    return {
+        "liveness_tier": "terminal",
+        "stalled_reason_code": None,
+        "stalled_since_ms": None,
+        "silent_seconds": silent_seconds,
+        "is_placeholder_handle": is_placeholder,
+        "can_reconcile_close": False,
+    }
+
+
+def project_session_index_health(
+    *,
+    server_boot_id: str,
+    sync_rev: int,
+    last_indexed_at: str | None = None,
+    lag_seconds: int | float | None = None,
+    missing_session_estimate: int = 0,
+    ledger_cursor_lagging: bool = False,
+    ledger_unclaimed_ratio_pct: float = 0.0,
+    stalled_total_count: int = 0,
+    syncing: bool = False,
+    sync_disabled: bool = False,
+    poll_error: bool = False,
+    lag_threshold_s: int = 600,
+    stall_threshold_s: int = 3600,
+) -> dict[str, Any]:
+    """Pure Gate 2 projection for Contract 2 (`SessionIndexHealthProjection`)."""
+    lag_int: int | None = None
+    if isinstance(lag_seconds, (int, float)) and not isinstance(lag_seconds, bool):
+        lag_int = max(0, int(lag_seconds))
+    missing_int = max(0, int(missing_session_estimate or 0))
+    stalled_int = max(0, int(stalled_total_count or 0))
+    unclaimed_pct = round(max(0.0, min(100.0, float(ledger_unclaimed_ratio_pct or 0.0))), 1)
+
+    if syncing:
+        status = "syncing"
+        reason_code = "index.lagging"
+    elif sync_disabled:
+        status = "stalled"
+        reason_code = "index.syncDisabled"
+    elif poll_error:
+        status = "stalled"
+        reason_code = "index.pollError"
+    elif (lag_int is not None and lag_int >= int(stall_threshold_s)) or (
+        missing_int >= 50 and lag_int is not None and lag_int >= int(lag_threshold_s)
+    ):
+        status = "stalled"
+        reason_code = "index.lagging"
+    elif (
+        (lag_int is not None and lag_int >= int(lag_threshold_s))
+        or missing_int > 0
+        or ledger_cursor_lagging
+    ):
+        status = "lagging"
+        reason_code = "index.lagging"
+    else:
+        status = "healthy"
+        reason_code = "index.healthy"
+
+    return {
+        "server_boot_id": str(server_boot_id),
+        "sync_rev": int(sync_rev),
+        "status": status,
+        "reason_code": reason_code,
+        "lag_seconds": lag_int,
+        "last_indexed_at": last_indexed_at,
+        "missing_session_estimate": missing_int,
+        "ledger_cursor_lagging": bool(ledger_cursor_lagging),
+        "ledger_unclaimed_ratio_pct": unclaimed_pct,
+        "stalled_total_count": stalled_int,
+        "can_trigger_sync": not syncing,
+    }
+
+
+

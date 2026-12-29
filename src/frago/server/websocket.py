@@ -176,6 +176,7 @@ class MessageType:
     DATA_UPDATE_STATUS = "data_update_status"  # Self-update status
     DATA_MODEL_RANKING_UPDATED = "data_model_ranking_updated"
     DATA_HARNESS_SUBSCRIPTIONS_UPDATED = "data_harness_subscriptions_updated"
+    DATA_SESSION_INDEX_HEALTH_UPDATED = "data_session_index_health_updated"
 
     # PA event stream (real-time PA decision visibility for Timeline)
     PA_INGESTION = "pa_ingestion"
@@ -415,3 +416,14 @@ async def broadcast_harness_subscriptions_updated(
     message = create_message(MessageType.DATA_HARNESS_SUBSCRIPTIONS_UPDATED, payload)
     await manager.broadcast(message)
     return payload
+
+
+async def broadcast_session_index_health_updated(
+    health: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播会话索引健康投影更新事件（Contract 2，含单调 sync_rev 与 server_boot_id）。"""
+    snap = dict(health or {})
+    snap.setdefault("server_boot_id", get_server_boot_id())
+    message = create_message(MessageType.DATA_SESSION_INDEX_HEALTH_UPDATED, snap)
+    await manager.broadcast(message)
+    return snap

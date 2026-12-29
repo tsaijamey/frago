@@ -1659,3 +1659,47 @@ def send_cmd(
     else:
         click.echo(f"已发送指令到会话 {sid_short}。")
 
+
+@session_group.command("reconcile-zombies", cls=AgentFriendlyCommand)
+@click.option(
+    "--apply/--dry-run",
+    "apply_changes",
+    default=False,
+    help="Apply 3-tier zombie reconciliation after automatic DB backup (default: --dry-run).",
+)
+@click.option(
+    "--min-age-hours",
+    type=float,
+    default=24.0,
+    help="Minimum idle age in hours for Tier 2/3 stalled candidates (default: 24).",
+)
+@click.option("--json", "json_output", is_flag=True, help="Output result as JSON.")
+def reconcile_zombies_cmd(
+    apply_changes: bool,
+    min_age_hours: float,
+    json_output: bool,
+) -> None:
+    """Three-tier stalled/zombie session reconciliation with automatic DB backup and live-process exemption."""
+    from frago.session.service import get_default_session_service
+
+    svc = get_default_session_service()
+    res = svc.reconcile_zombies(
+        apply=apply_changes,
+        min_age_s=max(0.0, float(min_age_hours)) * 3600.0,
+    )
+    if json_output:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    mode_label = "APPLY" if apply_changes else "DRY-RUN"
+    click.echo(
+        f"[{mode_label}] candidates={res['total_candidates']} "
+        f"reconciled={res['reconciled_count']} "
+        f"live_exempt={len(res['skipped_live_ids'])}"
+    )
+    if res.get("backup_path"):
+        click.echo(f"Backup snapshot: {res['backup_path']}")
+    for tier_name, items in (res.get("tiers") or {}).items():
+        click.echo(f"  {tier_name}: {len(items)}")
+
+

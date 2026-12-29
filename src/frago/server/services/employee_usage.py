@@ -765,8 +765,28 @@ def _compute_usage_counts_and_work_summary(
             except Exception:  # noqa: BLE001
                 need_decision = False
 
-        is_active = (
-            resolved_status == "running"
+        from frago.ontology.projectors import project_session_liveness
+
+        liveness_fields = project_session_liveness(
+            session_id=sid,
+            status=resolved_status,
+            lifecycle_state=resolved_lifecycle,
+            is_alive=is_alive,
+            need_decision=need_decision,
+            has_running_worker=has_running_worker,
+            last_active_ms=ts_ms,
+            now_ms=now_ms,
+            extra=extra_dict,
+            step_count=int(getattr(onto_rec, "step_count", 0) or 0) if onto_rec is not None else 0,
+            has_transcript=True,
+        )
+        is_stalled_or_placeholder = (
+            liveness_fields["liveness_tier"] == "suspect_stalled"
+            or bool(liveness_fields["is_placeholder_handle"])
+        )
+        is_active = (not is_stalled_or_placeholder) and (
+            liveness_fields["liveness_tier"] == "active_running"
+            or resolved_status == "running"
             or resolved_lifecycle in ("running", "queued")
             or has_running_worker
         )
@@ -775,10 +795,10 @@ def _compute_usage_counts_and_work_summary(
             active_sids_by_emp.setdefault(emp_id, []).append(sid)
             emp_running_workers_set.setdefault(emp_id, set()).update(plain_workers)
             emp_running_collabs_set.setdefault(emp_id, set()).update(collab_workers)
-        if need_decision:
+        if need_decision and not is_stalled_or_placeholder:
             pending_decisions_by_emp[emp_id] = pending_decisions_by_emp.get(emp_id, 0) + 1
 
-        if is_active or need_decision:
+        if (is_active or (need_decision and not is_stalled_or_placeholder)):
             caller_employee_id: str | None = None
             caller_employee_title: str | None = None
             if not is_clone:
@@ -889,6 +909,7 @@ def _compute_usage_counts_and_work_summary(
                     "running_worker_count": len(plain_workers),
                     "running_collab_count": len(collab_workers),
                     "last_active_at": ts_ms,
+                    **liveness_fields,
                 }
             )
 
@@ -1014,6 +1035,24 @@ def _compute_usage_counts_and_work_summary(
                         unflushed_waiting_reason = (
                             str(unflushed_raw_wr).strip() or None if unflushed_raw_wr else None
                         )
+                        from frago.ontology.projectors import project_session_liveness
+
+                        u_liveness = project_session_liveness(
+                            session_id=sid,
+                            status="running",
+                            lifecycle_state=unflushed_lc,
+                            is_alive=True,
+                            need_decision=False,
+                            has_running_worker=False,
+                            last_active_ms=now_ms,
+                            now_ms=now_ms,
+                            extra=unflushed_extra,
+                            step_count=int(getattr(onto_rec, "step_count", 0) or 0) if onto_rec is not None else 0,
+                            has_transcript=False,
+                        )
+                        if u_liveness["is_placeholder_handle"] or u_liveness["liveness_tier"] == "suspect_stalled":
+                            bucket["active"] = max(0, bucket["active"] - 1)
+                            continue
                         active_tasks_by_emp.setdefault(emp_id, []).append(
                             {
                                 "session_id": sid,
@@ -1040,6 +1079,7 @@ def _compute_usage_counts_and_work_summary(
                                 "running_worker_count": 0,
                                 "running_collab_count": 0,
                                 "last_active_at": now_ms,
+                                **u_liveness,
                             }
                         )
 

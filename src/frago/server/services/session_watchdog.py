@@ -160,6 +160,24 @@ class SessionWatchdog:
             })
         return done
 
+    def inspect_active_ontology_subset(
+        self,
+        *,
+        live_ids: set[str] | None = None,
+    ) -> dict[str, list[str]]:
+        """O(活跃数) 活体对账：仅扫描本体库 running/queued 活跃子集并核对物理活体。"""
+        from frago.session.service import get_default_session_service
+
+        svc = get_default_session_service()
+        active_ids = sorted(svc.list_running_session_ids())
+        live_map = set(live_ids) if live_ids is not None else set(self._live().keys())
+        alive_subset = [sid for sid in active_ids if sid in live_map]
+        stalled_subset = [sid for sid in active_ids if sid not in live_map]
+        return {
+            "active_running": alive_subset,
+            "suspect_stalled": stalled_subset,
+        }
+
 
 def _cards() -> list[Any]:
     from frago.session import record_reader

@@ -246,6 +246,11 @@ async def list_employees(
 
 
 def _is_session_active(row: dict[str, Any]) -> bool:
+    # Contract 1 (Top-1): 严禁将 suspect_stalled 与占位句柄计入活跃数
+    if row.get("liveness_tier") == "suspect_stalled" or bool(row.get("is_placeholder_handle")):
+        return False
+    if row.get("liveness_tier") == "active_running":
+        return True
     return (
         row.get("status") == "running"
         or row.get("lifecycle_state") in ("running", "queued")

@@ -4054,3 +4054,117 @@ def channel_auto_supersedes_decision_cards(
 
     profile = profiles.get(family) or profiles.get("default") or {}
     return bool(profile.get("decision_card_auto_supersede_on_new_message", family == "webui"))
+
+
+def build_reconcile_placeholder_handle_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build `reconcile_placeholder_handle` kinetic contract (Top-1 Gate 3)."""
+
+    def _not_same(args: Mapping[str, Any]) -> bool:
+        h = str(args.get("handle_id") or "").strip()
+        c = str(args.get("canonical_session_id") or "").strip()
+        return bool(h and c and h != c)
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "reconcile_placeholder_handle",
+        preconditions=(
+            ConditionCheck(
+                description="handle_id and canonical_session_id MUST be non-empty and distinct.",
+                predicate=_not_same,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Old placeholder handle transitions to terminal cancelled state and never overwrites a terminal canonical session.",
+                predicate=lambda ctx: "result" not in ctx
+                or (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("handle_closed_state") in {"cancelled", "not_found", "already_terminal"}
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns structured closure receipt.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and bool(ctx["result"].get("canonical_session_id")),
+            ),
+        ),
+        input_types={"handle_id": str, "canonical_session_id": str},
+        return_type=dict,
+    )
+
+
+def build_sync_session_index_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build `sync_session_index` kinetic contract (Top-1 Gate 3)."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "sync_session_index",
+        preconditions=(
+            ConditionCheck(
+                description="mode MUST be 'incremental' or 'full'.",
+                predicate=lambda args: str(args.get("mode") or "").strip() in {"incremental", "full"},
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Projected health status MUST stay in closed set.",
+                predicate=lambda ctx: "result" not in ctx
+                or (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("status") in {"healthy", "lagging", "stalled", "syncing"}
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns SessionIndexHealthProjection dict with monotonic sync_rev.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and isinstance(ctx["result"].get("sync_rev"), int),
+            ),
+        ),
+        input_types={"mode": str},
+        return_type=dict,
+    )
+
+
+def build_reconcile_stalled_sessions_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build `reconcile_stalled_sessions` kinetic contract (Top-1 Gate 3)."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "reconcile_stalled_sessions",
+        preconditions=(
+            ConditionCheck(
+                description="apply flag MUST be a boolean.",
+                predicate=lambda args: isinstance(args.get("apply"), bool),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Physically live sessions are 100% exempt from zombie closure.",
+                predicate=lambda ctx: "result" not in ctx
+                or (
+                    isinstance(ctx.get("result"), Mapping)
+                    and not (
+                        set(ctx["result"].get("reconciled_ids") or ())
+                        & set(ctx["result"].get("skipped_live_ids") or ())
+                    )
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns structured 3-tier reconciliation summary.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and isinstance(ctx["result"].get("tiers"), Mapping),
+            ),
+        ),
+        input_types={"apply": bool},
+        return_type=dict,
+    )

@@ -1553,6 +1553,52 @@
           "src/frago/ontology/projectors.py#SERVERLESS_CHANNEL_STATES"
         ],
         "description": "隔空加密通道运行态属性层（~R，通过 exhibits_state 挂载于 ServerlessGistChannel）：awaiting_handshake 待握手、awaiting_confirmation 开放模式待主人确认、active 已激活互通、closed 已关闭清零、revoked 拒收作废、expired 邀请已过期。"
+      },
+      {
+        "class_id": "SessionLivenessState",
+        "pillar": "3. 记忆与召回",
+        "rigidity": "~R",
+        "bearer_type": "AgentSessionProcess",
+        "allowed_values": [
+          "active_running",
+          "awaiting_decision",
+          "suspect_stalled",
+          "terminal"
+        ],
+        "stalled_reason_codes": [
+          "no_live_process",
+          "heartbeat_stale",
+          "orphan_handle",
+          "handle_unclosed"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_session_liveness",
+          "src/frago/server/routes/workbench.py#list_workbench_sessions",
+          "src/frago/server/routes/employees.py#list_employee_sessions"
+        ],
+        "description": "依附于 AgentSessionProcess（+R）的反刚性实时运行活性分层态（~R，PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）：后端唯一权威投影 active_running / awaiting_decision / suspect_stalled / terminal 与 is_placeholder_handle，同步下发至工作台顶层数组、员工会话列表与员工 work_summary。"
+      },
+      {
+        "class_id": "SessionIndexHealthState",
+        "pillar": "3. 记忆与召回",
+        "rigidity": "~R",
+        "bearer_type": "MachineRuntimeConfig",
+        "allowed_values": [
+          "healthy",
+          "lagging",
+          "stalled",
+          "syncing"
+        ],
+        "watermark_fields": [
+          "server_boot_id",
+          "sync_rev"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_session_index_health",
+          "src/frago/server/services/sync_service.py#SyncService",
+          "src/frago/server/routes/workbench.py#get_workbench_index_health"
+        ],
+        "description": "依附于 MachineRuntimeConfig（+R）的反刚性会话索引同步健康投影态（~R，PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）：携带单调水标 (server_boot_id, sync_rev)、滞后秒数、缺席会话估算、员工账本游标滞后与停滞总数，支持单飞增量重同步与 WS 事件推送。"
       }
     ],
     "Occurrent.Process": [
@@ -4745,6 +4791,114 @@
         "side_effects": {
           "mutates": [
             "ServerlessGistChannel"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "reconcile_placeholder_handle",
+      "lifecycle_status": "active",
+      "parameters": [
+        "handle_id",
+        "canonical_session_id"
+      ],
+      "signature": {
+        "initiator_domain": "AgentKernel | PrimarySchedulerRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "handle_id": "str",
+          "canonical_session_id": "str"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "handle_id and canonical_session_id MUST be non-empty and distinct."
+        ],
+        "postconditions": [
+          "Placeholder handle metadata (origin, employee_id, parent_session_id) is migrated to canonical_session_id and old handle transitions to cancelled (superseded_by_canonical)."
+        ],
+        "invariants": [
+          "Old placeholder handle MUST enter terminal cancelled state and NEVER overwrite an already-terminal canonical session."
+        ],
+        "side_effects": {
+          "mutates": [
+            "AgentSessionProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "sync_session_index",
+      "lifecycle_status": "active",
+      "parameters": [
+        "mode"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "MachineRuntimeConfig",
+        "input_types": {
+          "mode": "str"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "mode MUST be 'incremental' or 'full'."
+        ],
+        "postconditions": [
+          "Persists incremental sync watermarks, advances sync_rev, broadcasts DATA_SESSION_INDEX_HEALTH_UPDATED, and returns SessionIndexHealthProjection."
+        ],
+        "invariants": [
+          "Single-flight mutual exclusion prevents concurrent scan storms and never blocks read-only session listing."
+        ],
+        "side_effects": {
+          "mutates": [
+            "MachineRuntimeConfig"
+          ],
+          "emits": [
+            "TelemetryEvent"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "reconcile_stalled_sessions",
+      "lifecycle_status": "active",
+      "parameters": [
+        "apply"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "apply": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "apply MUST be a bool; apply=True performs automatic DB snapshot backup before modifying any row."
+        ],
+        "postconditions": [
+          "Converges stalled sessions across 3 precise tiers (bound placeholder, >24h empty unclaimed handle, >24h dead session with transcript-derived terminal state)."
+        ],
+        "invariants": [
+          "Physically live sessions (active tmux / running coreagent / live dispatch target) are 100% exempt from closure."
+        ],
+        "side_effects": {
+          "mutates": [
+            "AgentSessionProcess"
           ]
         }
       }

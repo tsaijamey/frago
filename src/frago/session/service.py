@@ -56,6 +56,8 @@ from frago.ontology.runtime import (
     build_enqueue_or_dispatch_next_task_contract,
     build_interrupt_and_restart_send_contract,
     build_launch_agent_session_contract,
+    build_reconcile_placeholder_handle_contract,
+    build_reconcile_stalled_sessions_contract,
     build_record_session_step_contract,
     build_rollover_channel_session_contract,
     build_terminate_agent_session_contract,
@@ -308,6 +310,25 @@ _INTERRUPT_AND_RESTART_SEND_CONTRACT = build_interrupt_and_restart_send_contract
 _ROLLOVER_CHANNEL_SESSION_CONTRACT = build_rollover_channel_session_contract(
     _SESSION_ACTION_CONTRACTS
 )
+_RECONCILE_PLACEHOLDER_HANDLE_CONTRACT = build_reconcile_placeholder_handle_contract(
+    _SESSION_ACTION_CONTRACTS
+)
+_RECONCILE_STALLED_SESSIONS_CONTRACT = build_reconcile_stalled_sessions_contract(
+    _SESSION_ACTION_CONTRACTS
+)
+
+_TERMINATION_ARCHIVE_HOOKS: list[Any] = []
+
+
+def register_termination_archive_hook(callback: Any) -> None:
+    """Register an event-driven O(1) single-session archive callback invoked on session termination."""
+    if callable(callback) and callback not in _TERMINATION_ARCHIVE_HOOKS:
+        _TERMINATION_ARCHIVE_HOOKS.append(callback)
+
+
+def clear_termination_archive_hooks() -> None:
+    """Test helper: clear registered termination archive callbacks."""
+    _TERMINATION_ARCHIVE_HOOKS.clear()
 
 
 class SessionOntologyService:
@@ -576,7 +597,280 @@ class SessionOntologyService:
             raise ActionContractError(
                 f"Session '{clean_sid}' disappeared from the store while terminating as '{clean_status}'."
             )
+        for hook_cb in tuple(_TERMINATION_ARCHIVE_HOOKS):
+            with contextlib.suppress(Exception):
+                hook_cb(clean_sid, updated.agent_kernel)
         return updated
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Top-1 Ring 3 Actions: reconcile_placeholder_handle & reconcile_zombies
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @ontological_action(_RECONCILE_PLACEHOLDER_HANDLE_CONTRACT)
+    def reconcile_placeholder_handle(
+        self,
+        *,
+        handle_id: str,
+        canonical_session_id: str,
+        agent_kernel: str | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically migrate placeholder handle attribution to canonical_session_id and close old handle."""
+        clean_handle = str(handle_id or "").strip()
+        clean_canon = str(canonical_session_id or "").strip()
+        if not clean_handle or not clean_canon or clean_handle == clean_canon:
+            raise ActionContractError(
+                "handle_id and canonical_session_id MUST be non-empty and distinct."
+            )
+
+        handle_rec = self._store.get(clean_handle)
+        canon_rec = self._store.get(clean_canon)
+
+        migrated_fields: list[str] = []
+        if handle_rec is not None:
+            if canon_rec is None:
+                new_extra = dict(handle_rec.extra or {})
+                new_extra["claimed_from_handle"] = clean_handle
+                canon_rec = SessionOntologyRecord(
+                    session_id=clean_canon,
+                    agent_kernel=agent_kernel or handle_rec.agent_kernel,
+                    origin=handle_rec.origin,
+                    lifecycle_state=(
+                        "running"
+                        if handle_rec.lifecycle_state in {"running", "queued"}
+                        else handle_rec.lifecycle_state
+                    ),
+                    is_worker=handle_rec.is_worker,
+                    parent_session_id=handle_rec.parent_session_id,
+                    relation_kind=handle_rec.relation_kind,
+                    cwd=cwd or handle_rec.cwd,
+                    employee_id=handle_rec.employee_id,
+                    prompt_head=handle_rec.prompt_head,
+                    clone_depth=handle_rec.clone_depth,
+                    extra=new_extra,
+                )
+                self._store.save(canon_rec)
+                migrated_fields.extend(["origin", "employee_id", "parent_session_id", "cwd"])
+            else:
+                # Invariant: NEVER overwrite terminal lifecycle_state on canonical session!
+                changed = False
+                if not canon_rec.employee_id and handle_rec.employee_id:
+                    canon_rec.employee_id = handle_rec.employee_id
+                    migrated_fields.append("employee_id")
+                    changed = True
+                if not canon_rec.parent_session_id and handle_rec.parent_session_id and handle_rec.parent_session_id != clean_canon:
+                    canon_rec.parent_session_id = handle_rec.parent_session_id
+                    if not canon_rec.relation_kind:
+                        canon_rec.relation_kind = handle_rec.relation_kind or (
+                            "dispatch" if handle_rec.is_worker else "clone"
+                        )
+                    if handle_rec.is_worker and not canon_rec.is_worker:
+                        canon_rec.is_worker = True
+                    if handle_rec.clone_depth and not canon_rec.clone_depth:
+                        canon_rec.clone_depth = handle_rec.clone_depth
+                    migrated_fields.append("parent_session_id")
+                    changed = True
+                if (not canon_rec.origin or canon_rec.origin == "terminal") and handle_rec.origin:
+                    canon_rec.origin = handle_rec.origin
+                    migrated_fields.append("origin")
+                    changed = True
+                if not canon_rec.cwd and (cwd or handle_rec.cwd):
+                    canon_rec.cwd = cwd or handle_rec.cwd
+                    migrated_fields.append("cwd")
+                    changed = True
+                if not canon_rec.relation_kind and handle_rec.relation_kind:
+                    canon_rec.relation_kind = handle_rec.relation_kind
+                    changed = True
+                if changed:
+                    canon_rec.extra = dict(canon_rec.extra or {})
+                    canon_rec.extra.setdefault("claimed_from_handle", clean_handle)
+                    self._store.save(canon_rec)
+
+            if handle_rec.lifecycle_state not in TERMINAL_STATES:
+                handle_rec.lifecycle_state = "cancelled"
+                handle_rec.summary = f"superseded_by_canonical:{clean_canon}"
+                handle_rec.extra = dict(handle_rec.extra or {})
+                handle_rec.extra["close_reason"] = "superseded_by_canonical"
+                handle_rec.extra["superseded_by"] = clean_canon
+                handle_rec.extra["is_placeholder_handle"] = True
+                self._store.save(handle_rec)
+                handle_closed_state = "cancelled"
+            else:
+                handle_rec.extra = dict(handle_rec.extra or {})
+                handle_rec.extra.setdefault("close_reason", "superseded_by_canonical")
+                handle_rec.extra.setdefault("superseded_by", clean_canon)
+                handle_rec.extra["is_placeholder_handle"] = True
+                self._store.save(handle_rec)
+                handle_closed_state = "already_terminal"
+        else:
+            handle_closed_state = "not_found"
+
+        return {
+            "handle_id": clean_handle,
+            "canonical_session_id": clean_canon,
+            "handle_closed_state": handle_closed_state,
+            "migrated_fields": migrated_fields,
+        }
+
+    @ontological_action(_RECONCILE_STALLED_SESSIONS_CONTRACT)
+    def reconcile_zombies(
+        self,
+        *,
+        apply: bool = False,
+        session_ids: Sequence[str] | None = None,
+        live_tmux_ids: set[str] | frozenset[str] | None = None,
+        core_alive: Mapping[str, bool] | None = None,
+        active_dispatch_targets: set[str] | frozenset[str] | None = None,
+        backup_dir: Path | None = None,
+        now_s: float | None = None,
+        min_age_s: float = 86400.0,
+        transcript_status_resolver: Any = None,
+    ) -> dict[str, Any]:
+        """Three-tier precise zombie convergence with automatic DB snapshot backup & triple live-process exemption."""
+        import shutil
+
+        from frago.ontology.projectors import is_placeholder_session_handle
+
+        cur_s = float(now_s if now_s is not None else time.time())
+        target_filter = {str(s).strip() for s in session_ids if str(s or "").strip()} if session_ids else None
+
+        # Triple live-process whitelist (tmux ∪ coreagent ∪ active dispatch targets)
+        live_set: set[str] = set()
+        if live_tmux_ids is not None:
+            live_set.update(str(s) for s in live_tmux_ids if s)
+        if core_alive is not None:
+            live_set.update(str(s) for s, alive in core_alive.items() if alive)
+        if active_dispatch_targets is not None:
+            live_set.update(str(s) for s in active_dispatch_targets if s)
+
+        if live_tmux_ids is None and core_alive is None and active_dispatch_targets is None:
+            with contextlib.suppress(Exception):
+                probes = collect_live_runtime_probes(now_s=cur_s)
+                live_set.update(probes.live_tmux_ids)
+                live_set.update(probes.live_drive_pids)
+                live_set.update(probes.live_core_markers)
+                live_set.update(probes.live_dispatch_targets)
+
+        all_recs = self._store.list_all()
+        by_sid = {r.session_id: r for r in all_recs if r.session_id}
+
+        tiers: dict[str, list[dict[str, Any]]] = {
+            "tier1_bound_placeholder": [],
+            "tier2_empty_unclaimed": [],
+            "tier3_dead_with_steps": [],
+        }
+        skipped_live_ids: list[str] = []
+        skipped_fresh_ids: list[str] = []
+        planned: list[tuple[SessionOntologyRecord, str, str, str]] = []
+
+        def _default_derive_tier3_status(rec: SessionOntologyRecord) -> str:
+            if callable(transcript_status_resolver):
+                resolved = str(transcript_status_resolver(rec) or "").strip().lower()
+                if resolved in {"completed", "error", "cancelled"}:
+                    return resolved
+            try:
+                from frago.session import record_reader
+
+                recs = record_reader.read_records(rec.session_id, tail=True, limit=10)
+                if recs:
+                    last = recs[-1]
+                    if last.kind == "error":
+                        return "error"
+                    if last.kind in {"tool.call", "agent.think", "user.say"}:
+                        return "error"
+                    if last.kind == "agent.say":
+                        return "completed"
+            except Exception:
+                pass
+            return "error"
+
+        for rec in all_recs:
+            sid = rec.session_id
+            if target_filter is not None and sid not in target_filter:
+                continue
+            lc = str(rec.lifecycle_state or "").strip().lower()
+            if lc not in {"running", "queued"}:
+                continue
+            if sid in live_set:
+                skipped_live_ids.append(sid)
+                continue
+
+            extra = rec.extra if isinstance(rec.extra, dict) else {}
+            superseded_by = str(extra.get("superseded_by") or "").strip()
+            canon_target = by_sid.get(superseded_by) if superseded_by else None
+            raw_upd = rec.updated_at if rec.updated_at else rec.created_at
+            if isinstance(raw_upd, (int, float)) and not isinstance(raw_upd, bool) and raw_upd > 0:
+                updated_s = float(raw_upd)
+            else:
+                updated_s = _parse_iso_epoch(raw_upd) or 0.0
+            age_s = max(0.0, cur_s - updated_s) if updated_s > 0 else float(min_age_s)
+
+            # Tier 1: bound placeholder whose canonical session exists/terminal
+            if superseded_by and (
+                canon_target is None
+                or str(canon_target.lifecycle_state or "").strip().lower() in TERMINAL_STATES
+                or superseded_by != sid
+            ):
+                planned.append((rec, "cancelled", "superseded_by_canonical", "tier1_bound_placeholder"))
+                tiers["tier1_bound_placeholder"].append(
+                    {"session_id": sid, "target_state": "cancelled", "reason": "superseded_by_canonical", "superseded_by": superseded_by}
+                )
+                continue
+
+            # Explicit single/batch request bypasses 24h threshold if not live; global sweep enforces min_age_s
+            effective_min_age = 0.0 if target_filter is not None else float(min_age_s)
+            if age_s < effective_min_age:
+                skipped_fresh_ids.append(sid)
+                continue
+
+            # Tier 2: >24h unclaimed empty handle (step_count == 0, no live process)
+            if int(rec.step_count or 0) == 0 or is_placeholder_session_handle(
+                sid, extra=extra, has_transcript=False, step_count=int(rec.step_count or 0)
+            ):
+                planned.append((rec, "cancelled", "stale_unclaimed_placeholder", "tier2_empty_unclaimed"))
+                tiers["tier2_empty_unclaimed"].append(
+                    {"session_id": sid, "target_state": "cancelled", "reason": "stale_unclaimed_placeholder", "age_s": int(age_s)}
+                )
+                continue
+
+            # Tier 3: >24h with real steps & dead process -> inspect native transcript
+            derived_state = _default_derive_tier3_status(rec)
+            reason = "transcript_derived_completed" if derived_state == "completed" else "transcript_derived_error"
+            planned.append((rec, derived_state, reason, "tier3_dead_with_steps"))
+            tiers["tier3_dead_with_steps"].append(
+                {"session_id": sid, "target_state": derived_state, "reason": reason, "age_s": int(age_s)}
+            )
+
+        backup_path_str: str | None = None
+        reconciled_ids: list[str] = []
+        if apply and planned:
+            db_path = Path(self._store.store_path)
+            if db_path.exists():
+                bdir = Path(backup_dir) if backup_dir is not None else db_path.parent
+                bdir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                backup_file = bdir / f"{db_path.stem}.backup-{stamp}{db_path.suffix}"
+                shutil.copy2(db_path, backup_file)
+                backup_path_str = str(backup_file)
+            for rec, target_state, reason, _tier_key in planned:
+                rec.lifecycle_state = target_state
+                rec.summary = reason
+                rec.extra = dict(rec.extra or {})
+                rec.extra["close_reason"] = reason
+                self._store.save(rec)
+                reconciled_ids.append(rec.session_id)
+
+        return {
+            "apply": bool(apply),
+            "dry_run": not apply,
+            "backup_path": backup_path_str,
+            "total_candidates": len(planned),
+            "reconciled_count": len(reconciled_ids),
+            "reconciled_ids": reconciled_ids,
+            "skipped_live_ids": skipped_live_ids,
+            "skipped_fresh_ids": skipped_fresh_ids,
+            "tiers": tiers,
+        }
 
     # ──────────────────────────────────────────────────────────────────────────
     # Ring 3 Action 5: adopt_existing_session

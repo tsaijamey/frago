@@ -48,6 +48,10 @@ async def get_status() -> SystemStatusResponse:
         browser_connected=status.get("browser_connected", False),
         projects_count=status.get("projects_count", 0),
         tasks_running=status.get("tasks_running", 0),
+        tasks_awaiting_decision=status.get("tasks_awaiting_decision", 0),
+        tasks_stalled_suspected=status.get("tasks_stalled_suspected", 0),
+        session_counts_by_tier=status.get("session_counts_by_tier") or {},
+        session_index_sync=status.get("session_index_sync"),
         tab_count=status.get("tab_count", 0),
     )
 

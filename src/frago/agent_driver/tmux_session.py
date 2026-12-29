@@ -2287,6 +2287,7 @@ class SessionLauncher:
             model=model,
             tmux_target=tmux_target,
         )
+        result: TurnResult | None = None
         try:
             result = session.send(prompt, timeout_s=timeout_s)
             if persist_turn:
@@ -2305,6 +2306,33 @@ class SessionLauncher:
                     )
             return result
         finally:
+            # Top-1 非派发入口占位句柄闭合：若认领到与初始占位 handle 不同的规范会话编号，立即原子收敛旧句柄。
+            with contextlib.suppress(Exception):
+                from frago.session.service import can_write_ontology_store, get_default_session_service
+
+                svc = get_default_session_service()
+                if can_write_ontology_store(svc):
+                    real_sid = (
+                        str(getattr(result, "session_id", "") or "").strip()
+                        if result is not None
+                        else ""
+                    )
+                    if real_sid and real_sid != session_id:
+                        svc.reconcile_placeholder_handle(
+                            handle_id=session_id,
+                            canonical_session_id=real_sid,
+                            agent_kernel=agent_type,
+                            cwd=cwd,
+                        )
+                    elif not keep_alive:
+                        rec = svc.get_session(session_id)
+                        if rec is not None and rec.lifecycle_state in {"running", "queued"}:
+                            term_st = "error" if (result is None or getattr(result, "error", None)) else "completed"
+                            svc.terminate_agent_session(
+                                session_id=session_id,
+                                terminal_status=term_st,
+                                summary="launcher_run_closed",
+                            )
             if not keep_alive:
                 with contextlib.suppress(Exception):
                     session.close()

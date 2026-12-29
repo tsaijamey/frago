@@ -414,6 +414,20 @@ def _bind_launch_handle(payload: dict[str, Any]) -> None:
     )
     if not agy_store.put_binding(handle, cid, cwd):
         return
+    # Top-1 占位句柄原子闭合：一旦 handle 认领到真实 canonical conversationId，
+    # 立即将占位句柄上的元数据迁移至真实会话并将旧占位句柄闭合为 cancelled (superseded_by_canonical)。
+    if handle != cid:
+        with contextlib.suppress(Exception):
+            from frago.session.service import can_write_ontology_store, get_default_session_service
+
+            svc = get_default_session_service()
+            if can_write_ontology_store(svc):
+                svc.reconcile_placeholder_handle(
+                    handle_id=handle,
+                    canonical_session_id=cid,
+                    agent_kernel="agy",
+                    cwd=cwd,
+                )
     if not handle.startswith("webui-"):
         with contextlib.suppress(Exception):
             from frago.session.session_origin import record_attributed_dispatch
