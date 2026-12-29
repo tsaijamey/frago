@@ -357,6 +357,58 @@ def _build_card_trigger_response(toast_type: str, toast_content: str, card_dict:
         return out
 
 
+class _SilentUnsubscribedEventDispatcher:
+    """静默忽略未订阅的飞书事件（如已读回执/表情回应），返回 None（HTTP 200 ACK）且零错误日志。"""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._total_ignored = 0
+        self._ignored_by_type: dict[str, int] = {}
+
+    def _event_identity(self, payload: bytes) -> tuple[str, str]:
+        try:
+            raw = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            return "", ""
+        if not isinstance(raw, dict):
+            return "", ""
+        if raw.get("schema"):
+            hdr = raw.get("header")
+            ev_type = str(hdr.get("event_type") or "").strip() if isinstance(hdr, dict) else ""
+            return (f"p2.{ev_type}" if ev_type else ""), ev_type
+        if raw.get("uuid"):
+            ev = raw.get("event")
+            ev_type = str(ev.get("type") or "").strip() if isinstance(ev, dict) else ""
+            return (f"p1.{ev_type}" if ev_type else ""), ev_type
+        return "", ""
+
+    def _do_without_validation(self, payload: bytes):
+        event_key, event_type = self._event_identity(payload)
+        cb_map = getattr(self._inner, "_callback_processor_map", None) or {}
+        ev_map = getattr(self._inner, "_processorMap", None) or {}
+        if not event_key or (event_key not in cb_map and event_key not in ev_map):
+            self._total_ignored += 1
+            bucket = event_type or event_key or "unknown"
+            if bucket in self._ignored_by_type or len(self._ignored_by_type) < 256:
+                self._ignored_by_type[bucket] = self._ignored_by_type.get(bucket, 0) + 1
+            else:
+                self._ignored_by_type["_other"] = self._ignored_by_type.get("_other", 0) + 1
+            return None
+        return self._inner._do_without_validation(payload)
+
+    def do_without_validation(self, payload: bytes):
+        return self._do_without_validation(payload)
+
+    def stats(self) -> dict:
+        return {
+            "total_ignored": self._total_ignored,
+            "by_event_type": dict(self._ignored_by_type),
+        }
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
 class FeishuStreamMessages(Recipe):
     """飞书长连接消息流：命中的消息一行 JSON 打到真 stdout，进程常驻。"""
 
@@ -441,7 +493,7 @@ class FeishuStreamMessages(Recipe):
             builder = builder.register_p2_card_action_trigger(self._on_card_action)
         else:
             self.warn("当前 lark-oapi 版本不支持 register_p2_card_action_trigger，卡片回调已降级跳过")
-        dispatcher = builder.build()
+        dispatcher = _SilentUnsubscribedEventDispatcher(builder.build())
 
         ws_client = lark.ws.Client(
             app_id, app_secret,

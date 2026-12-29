@@ -586,9 +586,7 @@ def is_managed_cft_process(
     if exe_or_cmd0 and _is_under_path(exe_or_cmd0, cft_tools):
         return True
     cmd_low = _cmd_str(proc).lower()
-    if "chrome-for-testing" in cmd_low and ".frago" in cmd_low:
-        return True
-    return False
+    return "chrome-for-testing" in cmd_low and ".frago" in cmd_low
 
 
 def _classify_frago_control_plane(proc: ProcessRecord) -> str | None:
@@ -675,9 +673,7 @@ def _is_agent_kernel_runtime(proc: ProcessRecord) -> bool:
     if comm in AGENT_KERNEL_NAMES:
         return True
     low = _cmd_str(proc).lower()
-    if any(tok in low for tok in ("antigravity", "claude-code", "@anthropic-ai/claude", "codex", "opencode")):
-        return True
-    return False
+    return any(tok in low for tok in ("antigravity", "claude-code", "@anthropic-ai/claude", "codex", "opencode"))
 
 
 def _mark_subtree_external(

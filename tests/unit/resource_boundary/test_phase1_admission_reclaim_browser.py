@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from frago.browser.extension.native_host import Daemon
-from frago.browser.extension.protocol import encode_frame, read_frame_async
+from frago.browser.extension.protocol import read_frame_async
 from frago.ontology import ActionContractError
 from frago.resource_boundary.admission import (
     PressureContext,

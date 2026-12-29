@@ -497,7 +497,9 @@
           "src/frago/cli/channel_commands.py",
           "src/frago/cli/reply_command.py",
           "src/frago/server/services/channel_policy.py",
-          "src/frago/server/services/primary/outbound_formatter.py"
+          "src/frago/server/services/primary/outbound_formatter.py",
+          "src/frago/server/services/ingestion/scheduler.py",
+          "src/frago/server/services/ingestion/feishu_pool.py"
         ],
         "description": "跨边界通信管道：外部消息进件与回传渠道（飞书、邮件、Slack）或结对中继服务器；通过 has_capability 挂载反刚性能力切面 ChannelRenderingCapability（~R），并受 ChannelDeliveryFormatPolicy 治理出站渲染与三级降级回退链。"
       },
@@ -1724,6 +1726,7 @@
         "current_code_locations": [
           "src/frago/session/async_dispatch.py",
           "src/frago/cli/session_commands.py",
+          "src/frago/server/services/dispatch_runtime_service.py",
           "src/frago/server/services/workbench_queue.py",
           "src/frago/server/services/workbench_queue_patrol_service.py",
           "src/frago/server/services/callback_inbox_dispatcher.py"
@@ -1828,6 +1831,7 @@
         "current_code_locations": [
           "src/frago/ontology/projectors.py#project_dispatch_run_dict",
           "src/frago/session/async_dispatch.py#AsyncDispatchJob",
+          "src/frago/server/services/dispatch_runtime_service.py",
           "src/frago/server/routes/workbench.py"
         ],
         "description": "一次会话内派遣动作（同岗分身 clone / 跨岗员工 employee / 后台执行器 worker / 常驻发送 drive_send）从发起落盘、认领真实目标会话编号、执行与阻塞演化到回传送达或终态收口的完整过程（+R），以派发单号 job_id 为全局稳定唯一身份，与 CallbackDeliveryProcess 共享物理账本（~/.frago/sessions/async_dispatches/<job_id>.json，零影子文件）。通过 exhibits_state 挂载 DispatchRunState 驱动会话过程流派遣卡片与「运行中 = 尚未回传」子会话清单；向外部投影严格遵循白名单并硬性禁止透传 env_list 等敏感凭据字段。"
@@ -1934,7 +1938,8 @@
         ],
         "current_code_locations": [
           "src/frago/recipes/background.py",
-          "src/frago/cli/daemon_commands.py"
+          "src/frago/cli/daemon_commands.py",
+          "src/frago/server/services/ingestion/feishu_pool.py"
         ],
         "description": "声明了 daemon: true 的常驻守护配方过程（frago daemon），按 restart_policy 自动拉起与纳管。"
       },

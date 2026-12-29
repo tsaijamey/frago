@@ -5079,6 +5079,71 @@ def _evaluate_background_dispatch_admission(
     }
 
 
+def execute_dispatch_turn_in_process(job: AsyncDispatchJob) -> tuple[int, str, str]:
+    """在主服务事件循环线程池内执行单轮目标回合（严禁修改全局 ``os.environ``，保证多线程并发安全）。"""
+    if job.kind == "clone":
+        return _execute_clone_job(job)
+    if job.kind == "employee":
+        return _execute_employee_job(job)
+    if job.kind == "drive_send":
+        return _execute_drive_send_job(job)
+    return _execute_worker_job(job)
+
+
+def _try_handoff_to_server_event_loop(job_path: Path) -> bool:
+    """优先将异步派发单交由主服务常驻事件循环托管，消除每单独立 Python 守候子进程。"""
+    if os.environ.get("FRAGO_ASYNC_DISPATCH_FORCE_SUBPROCESS") == "1":
+        return False
+    job = load_dispatch_job(job_path)
+    if job is None:
+        return False
+
+    # 1. 同进程内主服务事件循环正在运行：直接投递协程（0 子进程、0 网络开销）
+    with contextlib.suppress(Exception):
+        from frago.server.services.dispatch_runtime_service import (
+            AsyncDispatchRuntimeService,
+        )
+
+        if AsyncDispatchRuntimeService.is_active_runtime():
+            if AsyncDispatchRuntimeService.get_instance().submit_job(job.job_id):
+                return True
+
+    # 2. 外部 CLI 进程：通知本机主服务接管托管，收到 hosted_in_server_loop=True 后即免起守候子进程
+    port = _lightweight_local_server_port()
+    if port is None:
+        return False
+    try:
+        import urllib.parse
+        import urllib.request
+
+        cid = (job.caller_session_id or "system").strip() or "system"
+        url = (
+            f"http://127.0.0.1:{port}/api/workbench/sessions/"
+            f"{urllib.parse.quote(cid, safe='')}/dispatches/notify"
+        )
+        body = json.dumps(
+            {
+                "job_id": job.job_id,
+                "run_in_server_loop": True,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8") or "{}")
+                if isinstance(payload, dict) and payload.get("hosted_in_server_loop") is True:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def _spawn_detached_watcher(
     job_path: Path,
     *,
@@ -5086,13 +5151,17 @@ def _spawn_detached_watcher(
     target_employee_id: str | None = None,
     clone_depth: int = 0,
 ) -> None:
-    """拉起脱离父进程会话组的后台 watcher 进程。"""
+    """将派发单交由主服务事件循环托管；仅离线无主服务时回落至脱离父进程组的后台 watcher。"""
     if _async_spawner_override is not None:
         _async_spawner_override(job_path)
         return
 
     if os.environ.get("FRAGO_ASYNC_DISPATCH_INLINE") == "1":
         execute_dispatch_job(job_path)
+        return
+
+    # Phase 2: 优先收归主服务事件循环单点协程托管，衍生独立守候进程数 = 0
+    if _try_handoff_to_server_event_loop(job_path):
         return
 
     child_env = sanitize_child_env(
@@ -6936,6 +7005,17 @@ def _get_process_start_time(pid: int) -> float | None:
 
 
 def _is_watcher_alive(job: AsyncDispatchJob) -> bool:
+    if getattr(job, "watcher_mode", None) == "server_loop":
+        with contextlib.suppress(Exception):
+            from frago.server.services.dispatch_runtime_service import (
+                AsyncDispatchRuntimeService,
+            )
+
+            if AsyncDispatchRuntimeService.is_job_hosted(job.job_id):
+                return True
+            # 若当前就是记录的 server 进程但任务已不在事件循环活跃集中，判定 watcher 已结束
+            if job.watcher_pid == os.getpid() and AsyncDispatchRuntimeService.is_active_runtime():
+                return False
     wpid = getattr(job, "watcher_pid", None)
     if not (isinstance(wpid, int) and wpid > 0):
         return False

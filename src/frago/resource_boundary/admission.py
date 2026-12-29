@@ -33,7 +33,6 @@ from typing import Any
 from frago.ontology.contracts import ontological_action
 from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY
 from frago.ontology.runtime import (
-    DISPATCH_ADMISSION_PRIORITIES,
     DISPATCH_CONTROLLED_PRIORITIES,
     DISPATCH_EXEMPT_PRIORITIES,
     HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS,
@@ -141,9 +140,7 @@ def is_system_self_protect_schedule(schedule: Mapping[str, Any]) -> bool:
     if bool(schedule.get("self_protect_whitelist")):
         return True
     # Daily zero-token model ranking schedule registered by server
-    if str(schedule.get("id") or "").startswith("sch_model_ranking"):
-        return True
-    return False
+    return str(schedule.get("id") or "").startswith("sch_model_ranking")
 
 
 def infer_caller_dispatch_depth(

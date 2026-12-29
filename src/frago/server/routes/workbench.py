@@ -5763,6 +5763,7 @@ async def get_workbench_session_dispatches(sid: str) -> dict[str, Any]:
 class DispatchNotifyRequest(BaseModel):
     job_id: str | None = None
     dispatch_rev: int | None = None
+    run_in_server_loop: bool = False
 
 
 @router.post("/workbench/sessions/{sid}/dispatches/notify")
@@ -5770,7 +5771,8 @@ async def notify_workbench_session_dispatches(
     sid: str,
     body: DispatchNotifyRequest | None = None,
 ) -> dict[str, Any]:
-    """供 CLI / 后台 watcher 在派遣关键状态节点轻量唤醒服务端广播 WS ``dispatch_updated``。"""
+    """供 CLI / 后台 watcher 轻量唤醒服务端广播 WS ``dispatch_updated``，并在二期托管至事件循环。"""
+    from frago.server.services.dispatch_runtime_service import AsyncDispatchRuntimeService
     from frago.session import async_dispatch
 
     rev = (
@@ -5779,12 +5781,27 @@ async def notify_workbench_session_dispatches(
         else await asyncio.to_thread(async_dispatch.get_caller_dispatch_rev, sid)
     )
     job_id = body.job_id if body is not None else None
+    hosted_in_server_loop = False
+    if (
+        body is not None
+        and body.run_in_server_loop
+        and job_id
+        and AsyncDispatchRuntimeService.is_active_runtime()
+    ):
+        hosted_in_server_loop = AsyncDispatchRuntimeService.get_instance().submit_job(job_id)
+
     await callback_inbox_dispatcher.broadcast_dispatch_updated_async(
         sid,
         job_id=job_id,
         dispatch_rev=rev,
     )
-    return {"ok": True, "session_id": sid, "job_id": job_id, "dispatch_rev": rev}
+    return {
+        "ok": True,
+        "session_id": sid,
+        "job_id": job_id,
+        "dispatch_rev": rev,
+        "hosted_in_server_loop": hosted_in_server_loop,
+    }
 
 
 class SessionWatermarkItem(BaseModel):

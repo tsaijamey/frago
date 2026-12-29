@@ -235,9 +235,20 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
     # Start host resource boundary 5s pressure monitor (phys_footprint + L0-L3 hysteresis + CfT sleep)
     from frago.resource_boundary.pressure_monitor import HostResourceMonitorService
+    from frago.server.services.dispatch_runtime_service import AsyncDispatchRuntimeService
 
     resource_monitor = HostResourceMonitorService.get_instance()
     await resource_monitor.start()
+
+    # Phase 2: host all async_dispatch lifecycles in the single server event loop (0 watcher subprocesses)
+    dispatch_runtime = AsyncDispatchRuntimeService.get_instance()
+    await dispatch_runtime.start()
+    resource_monitor.register_tick_hook(
+        lambda _res: dispatch_runtime.drain_queued_dispatches()
+    )
+    resource_monitor.register_tick_hook(
+        lambda _res: scheduler.drain_queued_schedules()
+    )
 
     # Start WebUI session idle-reclaim service (periodic eviction of idle tmux
     # claude sessions driven from the claude-sessions page).
@@ -530,6 +541,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         set_ingestion_scheduler(None)
     await tab_cleanup.stop()
     await ui_session_lifecycle.stop()
+    await dispatch_runtime.stop()
     await resource_monitor.stop()
     await virtual_os.stop()
     await orphan_cleanup.stop()

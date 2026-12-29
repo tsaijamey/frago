@@ -55,11 +55,15 @@ class IngestionScheduler:
     def __init__(
         self,
         channels: list[ChannelConfig],
+        *,
+        use_feishu_pool: bool = True,
     ) -> None:
         self._channels = channels
         self._channel_tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_event = asyncio.Event()
         self._lock = asyncio.Lock()
+        self._use_feishu_pool = bool(use_feishu_pool)
+        self._feishu_pool: Any = None
         # Phase 3 (去账本) + #175 (CommunicationChannel 实例隔离):
         # 按通道实例名 channel_name 维护独立 FIFO 有界去重桶，既防单通道 lark WS /
         # email 重投，又避免同群多机器人跨通道互相误吞及高流量通道挤出低流量通道历史。
@@ -71,6 +75,48 @@ class IngestionScheduler:
         from frago.recipes.runner import RecipeRunner
         self._runner = RecipeRunner()
 
+    def _uses_feishu_pool(self, ch: ChannelConfig) -> bool:
+        """Route Feishu stream channels into the single-process async pool (Phase 2)."""
+        return (
+            self._use_feishu_pool
+            and ch.mode == "stream"
+            and ch.poll_recipe == "feishu_stream_messages"
+            and type(self)._stream_loop is IngestionScheduler._stream_loop
+        )
+
+    def _ensure_feishu_pool(self):
+        if self._feishu_pool is None:
+            from frago.server.services.ingestion.feishu_pool import (
+                FeishuMultiStreamManager,
+            )
+
+            async def _dispatch_card(payload: dict[str, Any]) -> dict[str, Any]:
+                from frago.server.services.channel_card_coordinator import (
+                    handle_card_action,
+                )
+
+                return await handle_card_action(payload)
+
+            self._feishu_pool = FeishuMultiStreamManager(
+                on_message=self.ingest_message,
+                on_card_action=_dispatch_card,
+            )
+        return self._feishu_pool
+
+    def get_feishu_pool_status(self) -> dict[str, Any]:
+        """Return runtime status and ignored-event metrics of the single-process Feishu pool."""
+        if self._feishu_pool is None:
+            return {
+                "process_count": 1,
+                "spawned_subprocess_count": 0,
+                "channel_count": 0,
+                "connected_count": 0,
+                "ignored_events_total": 0,
+                "ignored_events_by_type": {},
+                "channels": [],
+            }
+        return self._feishu_pool.get_status()
+
     def set_pa_enqueue(self, enqueue_fn: object) -> None:
         """Register the PA message queue enqueue function.
 
@@ -80,11 +126,15 @@ class IngestionScheduler:
         self._pa_enqueue = enqueue_fn
 
     async def start(self) -> None:
-        if self._channel_tasks:
+        if self.is_running:
             logger.warning("IngestionScheduler already running")
             return
         self._stop_event.clear()
-        for ch in self._channels:
+        feishu_chs = [ch for ch in self._channels if self._uses_feishu_pool(ch)]
+        other_chs = [ch for ch in self._channels if not self._uses_feishu_pool(ch)]
+        if feishu_chs:
+            await self._ensure_feishu_pool().start(feishu_chs)
+        for ch in other_chs:
             if ch.mode == "stream":
                 task = asyncio.create_task(
                     self._stream_loop(ch),
@@ -97,28 +147,38 @@ class IngestionScheduler:
                 )
             self._channel_tasks[ch.name] = task
         logger.info(
-            "IngestionScheduler started (channels=%s)",
+            "IngestionScheduler started (channels=%s, feishu_pooled=%d)",
             [c.name for c in self._channels],
+            len(feishu_chs),
         )
 
     async def stop(self) -> None:
-        if not self._channel_tasks:
+        if not self.is_running:
             return
         self._stop_event.set()
+        if self._feishu_pool is not None:
+            await self._feishu_pool.stop()
         tasks_to_cancel = list(self._channel_tasks.values())
         for task in tasks_to_cancel:
             task.cancel()
-        await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
         self._channel_tasks.clear()
         logger.info("IngestionScheduler stopped")
 
     @property
     def is_running(self) -> bool:
-        return bool(self._channel_tasks)
+        pool_running = self._feishu_pool is not None and self._feishu_pool.is_running
+        return bool(self._channel_tasks) or pool_running
 
     @property
     def active_channel_names(self) -> list[str]:
-        return list(self._channel_tasks.keys())
+        names = list(self._channel_tasks.keys())
+        if self._feishu_pool is not None:
+            for ch_name in self._feishu_pool.active_channel_names:
+                if ch_name not in names:
+                    names.append(ch_name)
+        return names
 
     def _prune_seen_buckets(self, active_channels: list[ChannelConfig]) -> None:
         """清理 reload 后已移除或停用通道的残留去重桶，保留仍在用通道的幂等历史。"""
@@ -134,21 +194,56 @@ class IngestionScheduler:
         enabled: bool,
         channels: list[ChannelConfig],
     ) -> dict[str, Any]:
-        """热重载任务摄入调度器：按最新配置停止旧循环并按需拉起启用通道。"""
+        """热重载任务摄入调度器：按最新配置停止旧循环并按需拉起启用通道。
+
+        飞书流式通道通过 FeishuMultiStreamManager 差异热重载：未变更的通道保持长连接不中断。
+        """
         async with self._lock:
-            await self.stop()
             active = [c for c in channels if c.enabled]
             self._channels = active
             self._prune_seen_buckets(active if enabled else [])
-            if enabled and active:
-                await self.start()
+
+            if not enabled or not active:
+                await self.stop()
                 return {
-                    "running": True,
-                    "active_channels": [c.name for c in active],
+                    "running": False,
+                    "active_channels": [],
                 }
+
+            self._stop_event.clear()
+            feishu_chs = [ch for ch in active if self._uses_feishu_pool(ch)]
+            other_chs = [ch for ch in active if not self._uses_feishu_pool(ch)]
+
+            # Diff-based reload for pooled Feishu channels (keeps unchanged WS connections warm)
+            if feishu_chs:
+                await self._ensure_feishu_pool().reload(feishu_chs)
+            elif self._feishu_pool is not None:
+                await self._feishu_pool.stop()
+
+            # Restart non-pooled channels cleanly
+            old_tasks = list(self._channel_tasks.values())
+            for task in old_tasks:
+                task.cancel()
+            if old_tasks:
+                await asyncio.gather(*old_tasks, return_exceptions=True)
+            self._channel_tasks.clear()
+
+            for ch in other_chs:
+                if ch.mode == "stream":
+                    task = asyncio.create_task(
+                        self._stream_loop(ch),
+                        name=f"ingestion-stream-{ch.name}",
+                    )
+                else:
+                    task = asyncio.create_task(
+                        self._channel_loop(ch),
+                        name=f"ingestion-{ch.name}",
+                    )
+                self._channel_tasks[ch.name] = task
+
             return {
-                "running": False,
-                "active_channels": [],
+                "running": self.is_running,
+                "active_channels": [c.name for c in active],
             }
 
     async def restart_recipe_streams(
@@ -160,7 +255,7 @@ class IngestionScheduler:
         if not target:
             return []
         async with self._lock:
-            if not self._channel_tasks:
+            if not self.is_running:
                 return []
             restarted: list[str] = []
             for ch in self._channels:
@@ -170,6 +265,10 @@ class IngestionScheduler:
                     continue
                 ch_profile = (ch.secret_profile or "").strip()
                 if target_profile is not None and ch_profile != target_profile:
+                    continue
+                if self._uses_feishu_pool(ch) and self._feishu_pool is not None:
+                    if await self._feishu_pool.restart_channel(ch.name, ch):
+                        restarted.append(ch.name)
                     continue
                 old_task = self._channel_tasks.pop(ch.name, None)
                 if old_task is None:
