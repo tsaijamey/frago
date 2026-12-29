@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import functools
 import importlib.resources
+import inspect
 import logging
 import re
 import time
@@ -35,11 +36,18 @@ from frago.decision_inbox import (
     build_outbound_decision_card,
     format_decision_answer,
     get_decision_inbox_service,
+    parse_human_answer_text,
+)
+from frago.decision_inbox.feishu_card_builder import (
+    build_decision_card_2_0,
+    build_frozen_card_from_item,
+    load_feishu_decision_card_limits,
 )
 
 logger = logging.getLogger(__name__)
 
 _BACKGROUND_PATCH_TASKS: set[asyncio.Task[Any]] = set()
+_AUTO_SELECT_LOOP_TASK: asyncio.Task[Any] | None = None
 
 
 def _track_bg_task(task: asyncio.Task[Any]) -> None:
@@ -498,13 +506,56 @@ async def _dispatch_wakeup(
     return False
 
 
+def _is_feishu_channel(channel: str | None) -> bool:
+    clean = str(channel or "").strip().lower()
+    if not clean:
+        return False
+    base = clean.split(":", 1)[0].strip()
+    return base in {"feishu", "lark"} or base.startswith("feishu")
+
+
+def _extract_raw_action_name(payload: dict[str, Any]) -> str:
+    sub = payload.get("submission") if isinstance(payload.get("submission"), dict) else {}
+    raw_val = sub.get("raw_value") if isinstance(sub.get("raw_value"), dict) else {}
+    return str(
+        raw_val.get("action")
+        or sub.get("action")
+        or sub.get("action_kind")
+        or payload.get("action")
+        or ""
+    ).strip()
+
+
+def resolve_conv_key_for_session(session_id: str) -> str | None:
+    """经 SessionOntologyService 反查该 ``session_id`` 绑定的外部渠道 ``conv_key``（失败返回 None）。"""
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid:
+        return None
+    try:
+        from frago.session.service import get_default_session_service
+
+        onto_svc = get_default_session_service()
+        for row in onto_svc.list_channel_conversations():
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("active_session_id") or "").strip() == clean_sid:
+                ck = str(row.get("conv_key") or "").strip()
+                if ck:
+                    return ck
+    except Exception:
+        logger.debug("resolve_conv_key_for_session failed for sid=%s", clean_sid, exc_info=True)
+    return None
+
+
 async def patch_card_for_item(
     item: dict[str, Any],
     *,
     status: str,
-    summary_text: str,
+    summary_text: str = "",
+    card_json: dict[str, Any] | None = None,
+    source_surface: str | None = None,
 ) -> dict[str, Any] | None:
-    """调用渠道 notify_recipe(mode='patch_card') 异步刷新历史卡片为冻结态（非致命）。"""
+    """调用渠道 notify_recipe(mode='patch_card') 异步刷新历史卡片（单一权威构建器，非致命）。"""
     ext_id = str(item.get("external_message_id") or "").strip()
     channel = str(item.get("channel") or "").strip()
     if not ext_id or not channel or channel == "cli":
@@ -525,12 +576,16 @@ async def patch_card_for_item(
             or None
         )
 
-        runner = RecipeRunner()
-        frozen_card_json: dict[str, Any] | None = None
-        with contextlib.suppress(Exception):
-            frozen_card_json = _build_frozen_feishu_card(
-                item, status=status, summary_text=summary_text
+        effective_card_json = card_json
+        if effective_card_json is None and _is_feishu_channel(channel):
+            effective_card_json = build_frozen_card_from_item(
+                item,
+                status=status,
+                source_surface=source_surface,
+                summary_text=summary_text,
             )
+
+        runner = RecipeRunner()
         params: dict[str, Any] = {
             "mode": "patch_card",
             "message_id": ext_id,
@@ -538,8 +593,8 @@ async def patch_card_for_item(
             "summary_text": summary_text,
             "title": str(item.get("title") or ""),
         }
-        if frozen_card_json:
-            params["card_json"] = frozen_card_json
+        if isinstance(effective_card_json, dict) and effective_card_json:
+            params["card_json"] = effective_card_json
         return await asyncio.to_thread(
             TaskLifecycle._invoke_runner,
             runner,
@@ -562,9 +617,11 @@ def trigger_patch_card_for_items(
     items: list[dict[str, Any]],
     *,
     status: str,
-    summary_text: str,
+    summary_text: str = "",
+    card_json: dict[str, Any] | None = None,
+    source_surface: str | None = None,
 ) -> None:
-    """为一批带有 ``external_message_id`` 的渠道卡片调度异步 ``patch_card`` 冻结任务。"""
+    """为一批带有 ``external_message_id`` 的渠道卡片调度异步 ``patch_card`` 刷新/冻结任务。"""
     eligible = [
         item
         for item in items
@@ -579,11 +636,142 @@ def trigger_patch_card_for_items(
     except RuntimeError:
         return
 
+    try:
+        sig = inspect.signature(patch_card_for_item)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+
     for item in eligible:
-        task = loop.create_task(
-            patch_card_for_item(item, status=status, summary_text=summary_text)
-        )
+        call_kwargs: dict[str, Any] = {
+            "status": status,
+            "summary_text": summary_text,
+        }
+        if has_var_kw or "card_json" in params:
+            call_kwargs["card_json"] = card_json
+        if has_var_kw or "source_surface" in params:
+            call_kwargs["source_surface"] = source_surface
+        task = loop.create_task(patch_card_for_item(item, **call_kwargs))
         _track_bg_task(task)
+
+
+async def sync_external_cards_after_session_reply(
+    session_id: str,
+    *,
+    text: str,
+    is_decision_answer: bool = False,
+    actor: str = "webui",
+    svc: DecisionInboxService | None = None,
+) -> dict[str, int]:
+    """WebUI 会话页点卡或发送普通消息后，同步跃迁并冻结关联飞书旧卡（无挂起卡 O(1) 早退）。"""
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid:
+        return {"resolved": 0, "superseded": 0}
+
+    inbox_svc = svc if svc is not None else get_decision_inbox_service()
+    conv_key = await asyncio.to_thread(resolve_conv_key_for_session, clean_sid)
+
+    candidates: dict[str, dict[str, Any]] = {}
+    if conv_key:
+        for it in await asyncio.to_thread(
+            inbox_svc.list_items, statuses=("pending", "snoozed"), conv_key=conv_key
+        ):
+            candidates[it["proposal_id"]] = it
+    for it in await asyncio.to_thread(
+        inbox_svc.list_items, statuses=("pending", "snoozed"), session_id=clean_sid
+    ):
+        candidates[it["proposal_id"]] = it
+
+    if not candidates:
+        return {"resolved": 0, "superseded": 0}
+
+    resolved_count = 0
+    superseded_items: list[dict[str, Any]] = []
+    resolved_item: dict[str, Any] | None = None
+
+    if is_decision_answer:
+        # 选取最新一条活跃渠道决策卡，尝试解析【answer】选项并正式落盘为 resolved
+        channel_cards = sorted(
+            [c for c in candidates.values() if c.get("source") == "channel_card"],
+            key=lambda x: float(x.get("created_at") or 0.0),
+            reverse=True,
+        )
+        target = channel_cards[0] if channel_cards else None
+        if target is not None:
+            parsed = parse_human_answer_text(
+                text,
+                options=target.get("options") or (),
+                action_type=str(target.get("action_type") or "single-choice"),
+            )
+            if parsed is not None:
+                try:
+                    resolved_item = await asyncio.to_thread(
+                        inbox_svc.resolve,
+                        target["proposal_id"],
+                        choice=parsed.get("choice"),
+                        choices=parsed.get("choices") or None,
+                        answer_text=parsed.get("answer_text"),
+                        note=parsed.get("note"),
+                        actor=actor,
+                    )
+                    resolved_count = 1
+                except (DecisionConflictError, InvalidDecisionTransitionError, DecisionNotFoundError):
+                    resolved_item = None
+
+    if resolved_item is not None:
+        trigger_patch_card_for_items(
+            [resolved_item],
+            status="answered",
+            source_surface="webui",
+        )
+        superseded_items = await asyncio.to_thread(
+            inbox_svc.supersede_pending_for_conv,
+            conv_key=conv_key,
+            session_id=clean_sid,
+            reason="已在工作台完成决策，更早挂起旧卡自动失效",
+            actor="system",
+            exclude_proposal_id=resolved_item["proposal_id"],
+        )
+        if superseded_items:
+            trigger_patch_card_for_items(
+                superseded_items,
+                status="superseded",
+                source_surface="new_decision",
+            )
+    else:
+        # 普通续聊消息，或自由编辑后的【answer】无法命中选项 key → 安全降级为 superseded 冻结旧卡
+        superseded_items = await asyncio.to_thread(
+            inbox_svc.supersede_pending_for_conv,
+            conv_key=conv_key,
+            session_id=clean_sid,
+            reason="已在工作台继续对话，本卡自动失效",
+            actor="system",
+        )
+        if superseded_items:
+            trigger_patch_card_for_items(
+                superseded_items,
+                status="superseded",
+                source_surface="webui",
+            )
+
+    if resolved_count > 0 or superseded_items:
+        with contextlib.suppress(Exception):
+            from frago.server.websocket import broadcast_decision_inbox_update
+
+            await broadcast_decision_inbox_update(
+                None,
+                action="resolve" if resolved_count > 0 else "supersede",
+                proposal_id=(
+                    resolved_item["proposal_id"]
+                    if resolved_item is not None
+                    else superseded_items[0]["proposal_id"]
+                ),
+                session_id=clean_sid,
+            )
+
+    return {"resolved": resolved_count, "superseded": len(superseded_items)}
 
 
 async def handle_card_action(
@@ -637,6 +825,63 @@ async def handle_card_action(
             "toast": {"type": "error", "content": forbid_msg or "无权操作该决策卡"},
         }
 
+    # 1b. 取消倒计时自动选分支（严禁误冻卡片：返回 status="pending" + 去倒计时活跃卡 card_override）
+    raw_action = _extract_raw_action_name(payload)
+    if raw_action == "cancel_auto_select":
+        cur_st = str(item.get("status") or "")
+        if cur_st in {"resolved", "rejected", "expired", "superseded"}:
+            frozen_card = build_frozen_card_from_item(item)
+            out_st = (
+                "auto_selected"
+                if cur_st == "resolved"
+                and (
+                    (item.get("resolution") or {}).get("mode") == "auto_select_countdown"
+                    or item.get("auto_select_state") == "triggered"
+                )
+                else ("answered" if cur_st == "resolved" else cur_st)
+            )
+            return 409, {
+                "ok": False,
+                "error_code": "ALREADY_RESOLVED",
+                "proposal_id": proposal_id,
+                "correlation_id": proposal_id,
+                "status": out_st,
+                "toast": {"type": "warning", "content": "该决策卡已处理完成，无法再取消倒计时"},
+                "resolved_summary": _resolved_summary_from_item(item),
+                "card_override": frozen_card,
+            }
+        cancel_outcome, updated_item = inbox_svc.cancel_auto_select(
+            proposal_id,
+            actor=display_name,
+            reason="human_cancelled",
+            now=ts,
+        )
+        active_card = build_decision_card_2_0(
+            build_outbound_decision_card(updated_item),
+            now=ts,
+        )
+        if cancel_outcome == "cancelled":
+            with contextlib.suppress(Exception):
+                from frago.server.websocket import broadcast_decision_inbox_update
+
+                await broadcast_decision_inbox_update(
+                    None, action="cancel_auto_select", proposal_id=proposal_id
+                )
+            toast_msg = "已取消自动选择，卡片将保留等待你手动决定"
+        else:
+            toast_msg = "自动选择倒计时已关闭，请直接选择选项"
+        return 200, {
+            "ok": True,
+            "error_code": None,
+            "proposal_id": proposal_id,
+            "correlation_id": proposal_id,
+            "status": "pending",
+            "auto_select_state": str(updated_item.get("auto_select_state") or "cancelled"),
+            "toast": {"type": "info", "content": toast_msg},
+            "card_override": active_card,
+            "dispatched": False,
+        }
+
     # 2. 幂等键重放检查（严禁重复唤醒原会话）
     if (
         idempotency_key
@@ -654,6 +899,7 @@ async def handle_card_action(
             "toast": {"type": "info", "content": "该操作已处理，无需重复提交"},
             "resolved_summary": summary,
             "frozen_card": _build_frozen_feishu_card(item, status="answered"),
+            "card_override": build_frozen_card_from_item(item, source_surface="feishu"),
             "dispatched": False,
         }
 
@@ -669,6 +915,7 @@ async def handle_card_action(
             "toast": {"type": "warning", "content": "该决策卡已超时失效"},
             "resolved_summary": _resolved_summary_from_item(item),
             "frozen_card": _build_frozen_feishu_card(item, status="expired"),
+            "card_override": build_frozen_card_from_item(item, status="expired"),
         }
     if cur_status == "superseded":
         return 409, {
@@ -680,9 +927,15 @@ async def handle_card_action(
             "toast": {"type": "warning", "content": "该决策卡已被新消息替代"},
             "resolved_summary": _resolved_summary_from_item(item),
             "frozen_card": _build_frozen_feishu_card(item, status="superseded"),
+            "card_override": build_frozen_card_from_item(item, status="superseded"),
         }
     if cur_status in {"resolved", "rejected"}:
-        out_status = "answered" if cur_status == "resolved" else "rejected"
+        res_mode = str((item.get("resolution") or {}).get("mode") or "").strip().lower()
+        out_status = (
+            "auto_selected"
+            if cur_status == "resolved" and res_mode == "auto_select_countdown"
+            else ("answered" if cur_status == "resolved" else "rejected")
+        )
         return 409, {
             "ok": False,
             "error_code": "ALREADY_RESOLVED",
@@ -692,6 +945,7 @@ async def handle_card_action(
             "toast": {"type": "warning", "content": "该决策卡已被其他终端处理"},
             "resolved_summary": _resolved_summary_from_item(item),
             "frozen_card": _build_frozen_feishu_card(item, status=out_status),
+            "card_override": build_frozen_card_from_item(item, status=out_status),
         }
 
     # 4. 提交载荷合法性校验（422）
@@ -890,7 +1144,16 @@ async def handle_card_action(
             err_code, out_status, msg = "CARD_SUPERSEDED", "superseded", "该决策卡已被新消息替代"
         else:
             err_code = "ALREADY_RESOLVED"
-            out_status = "answered" if latest_status == "resolved" else "rejected"
+            latest_mode = str((latest.get("resolution") or {}).get("mode") or "").strip().lower()
+            out_status = (
+                "auto_selected"
+                if latest_status == "resolved"
+                and (
+                    latest_mode == "auto_select_countdown"
+                    or latest.get("auto_select_state") == "triggered"
+                )
+                else ("answered" if latest_status == "resolved" else "rejected")
+            )
             msg = "该决策卡已被其他终端处理"
         return 409, {
             "ok": False,
@@ -900,6 +1163,7 @@ async def handle_card_action(
             "status": out_status,
             "toast": {"type": "warning", "content": msg},
             "resolved_summary": _resolved_summary_from_item(latest),
+            "card_override": build_frozen_card_from_item(latest, status=out_status),
         }
     except (InvalidDecisionTransitionError, DecisionNotFoundError) as exc:
         return 422, {
@@ -923,6 +1187,7 @@ async def handle_card_action(
             "toast": {"type": "info", "content": "该操作已处理，无需重复提交"},
             "resolved_summary": summary,
             "frozen_card": _build_frozen_feishu_card(updated, status="answered"),
+            "card_override": build_frozen_card_from_item(updated, source_surface="feishu"),
             "dispatched": False,
         }
 
@@ -939,7 +1204,7 @@ async def handle_card_action(
     superseded_others = inbox_svc.supersede_pending_for_conv(
         conv_key=updated.get("conv_key") or ctx.get("conv_key") or None,
         session_id=updated.get("session_id"),
-        reason="同会话已有新决策回执，旧卡自动失效",
+        reason="同会话已有新决策，本卡自动失效",
         actor="system",
         exclude_proposal_id=proposal_id,
         now=ts,
@@ -948,7 +1213,7 @@ async def handle_card_action(
         trigger_patch_card_for_items(
             superseded_others,
             status="superseded",
-            summary_text="同会话已有新决策回执，旧卡已失效",
+            source_surface="new_decision",
         )
 
     # 7. 非阻塞唤醒目标会话 + 刷新 WebUI 决策收件箱
@@ -981,5 +1246,195 @@ async def handle_card_action(
         "toast": {"type": "success", "content": f"已提交决策 {toast_suffix}"},
         "resolved_summary": summary,
         "frozen_card": _build_frozen_feishu_card(updated, status="answered"),
+        "card_override": build_frozen_card_from_item(updated, source_surface="feishu"),
         "dispatched": dispatched,
     }
+
+
+def _compute_countdown_milestones(
+    total_seconds: int,
+    base_milestones: tuple[int, ...],
+) -> tuple[int, ...]:
+    """按本体基线与总时长生成去重降序关键刷新节点（总时长超 300s 追加 300/180 节点，跳过紧邻总时长的冗余节点）。"""
+    nodes = list(base_milestones)
+    if total_seconds > 300:
+        for extra in (300, 180):
+            if extra not in nodes:
+                nodes.append(extra)
+    filtered = sorted({m for m in nodes if 0 < m <= total_seconds - 5}, reverse=True)
+    return tuple(filtered)
+
+
+def format_auto_select_wakeup_message(item: dict[str, Any], choice_key: str) -> str:
+    """构造倒计时到期自动选唤醒消息：明示系系统自动采纳可逆推荐项、非人类亲手确认。"""
+    base = format_decision_answer(item, approved=True, choice=choice_key)
+    return (
+        f"{base}\n\n"
+        "（系统提示：本项系倒计时归零自动采纳的可逆推荐项，非人类亲手确认，"
+        "后续遇不可逆操作仍须重新请示。）"
+    )
+
+
+async def run_auto_select_tick(
+    *,
+    svc: DecisionInboxService | None = None,
+    now: float | None = None,
+    patcher: Any | None = None,
+    waker: Any | None = None,
+) -> dict[str, int]:
+    """执行一次可见倒计时自动选巡检：阶梯刷新提醒、跨重启超窗退让与到期原子触发。"""
+    inbox_svc = svc if svc is not None else get_decision_inbox_service()
+    ts = float(now if now is not None else time.time())
+    patch_fn = patcher if patcher is not None else patch_card_for_item
+    wake_fn = waker if waker is not None else _dispatch_wakeup
+
+    caps = load_feishu_decision_card_limits()
+    base_milestones = tuple(int(x) for x in caps["countdown_patch_milestones_seconds"])
+    min_interval = float(caps["countdown_patch_min_interval_seconds"])
+
+    stats = {"checked": 0, "patched": 0, "triggered": 0, "offline_cancelled": 0}
+    armed_items = await asyncio.to_thread(inbox_svc.list_armed_auto_select)
+
+    for item in armed_items:
+        stats["checked"] += 1
+        pid = item["proposal_id"]
+        due_at = item.get("auto_select_at")
+        if due_at is None:
+            continue
+        remaining = float(due_at) - ts
+
+        if remaining <= 0:
+            outcome, saved = await asyncio.to_thread(
+                inbox_svc.trigger_auto_select_if_due, pid, now=ts
+            )
+            if outcome == "offline_cancelled" and saved is not None:
+                stats["offline_cancelled"] += 1
+                if saved.get("external_message_id") and _is_feishu_channel(saved.get("channel")):
+                    active_card = build_decision_card_2_0(
+                        build_outbound_decision_card(saved),
+                        now=ts,
+                    )
+                    with contextlib.suppress(Exception):
+                        await patch_fn(
+                            saved,
+                            status="pending",
+                            card_json=active_card,
+                        )
+                with contextlib.suppress(Exception):
+                    from frago.server.websocket import broadcast_decision_inbox_update
+
+                    await broadcast_decision_inbox_update(
+                        None, action="auto_select_cancelled", proposal_id=pid
+                    )
+            elif outcome == "triggered" and saved is not None:
+                stats["triggered"] += 1
+                chosen_key = str(
+                    (saved.get("resolution") or {}).get("choice")
+                    or saved.get("auto_select_option")
+                    or saved.get("recommended")
+                    or ""
+                ).strip()
+                # 1. 冻结同会话更早挂起旧卡
+                superseded_others = await asyncio.to_thread(
+                    inbox_svc.supersede_pending_for_conv,
+                    conv_key=saved.get("conv_key"),
+                    session_id=saved.get("session_id"),
+                    reason="同会话已有新决策，本卡自动失效",
+                    actor="system",
+                    exclude_proposal_id=pid,
+                    now=ts,
+                )
+                if superseded_others:
+                    trigger_patch_card_for_items(
+                        superseded_others,
+                        status="superseded",
+                        source_surface="new_decision",
+                    )
+                # 2. 原地冻结飞书本卡为青绿「已按倒计时自动选择」只读卡
+                if saved.get("external_message_id") and _is_feishu_channel(saved.get("channel")):
+                    frozen_card = build_frozen_card_from_item(saved, status="auto_selected")
+                    with contextlib.suppress(Exception):
+                        await patch_fn(
+                            saved,
+                            status="auto_selected",
+                            card_json=frozen_card,
+                        )
+                # 3. 唤醒原对话会话（明示系倒计时自动采纳，非人类亲手确认）
+                wakeup_text = format_auto_select_wakeup_message(saved, chosen_key)
+                with contextlib.suppress(Exception):
+                    await wake_fn(saved, canonical_answer=wakeup_text)
+                # 4. 实时广播 WebUI 决策收件箱状态更新
+                with contextlib.suppress(Exception):
+                    from frago.server.websocket import broadcast_decision_inbox_update
+
+                    await broadcast_decision_inbox_update(
+                        None, action="auto_select_triggered", proposal_id=pid
+                    )
+            continue
+
+        # 尚未到期：检查是否跨过飞书关键刷新节点（限频/失败非致命跳过，绝不阻断到期触发）
+        if not item.get("external_message_id") or not _is_feishu_channel(item.get("channel")):
+            continue
+        total_sec = int(item.get("auto_select_seconds") or 0)
+        if total_sec <= 0:
+            continue
+        milestones = _compute_countdown_milestones(total_sec, base_milestones)
+        if not milestones:
+            continue
+        created_ts = float(item.get("created_at") or (float(due_at) - total_sec))
+        last_patched = item.get("auto_select_last_patched_at")
+        anchor_ts = float(last_patched) if last_patched is not None else created_ts
+        if (ts - anchor_ts) < min_interval:
+            continue
+        prev_remaining = float(due_at) - anchor_ts
+        crossed = [m for m in milestones if remaining <= m < prev_remaining]
+        if not crossed:
+            continue
+
+        refreshed_card = build_decision_card_2_0(
+            build_outbound_decision_card(item),
+            now=ts,
+        )
+        try:
+            await patch_fn(item, status="pending", card_json=refreshed_card)
+            await asyncio.to_thread(inbox_svc.record_auto_select_patched, pid, ts)
+            stats["patched"] += 1
+        except Exception:
+            logger.debug(
+                "Countdown milestone patch skipped (non-fatal) for proposal=%s",
+                pid,
+                exc_info=True,
+            )
+
+    return stats
+
+
+def start_auto_select_loop(interval_s: float = 2.0) -> asyncio.Task[Any]:
+    """启动服务端常驻决策倒计时自动选后台循环（幂等）。"""
+    global _AUTO_SELECT_LOOP_TASK
+    if _AUTO_SELECT_LOOP_TASK is not None and not _AUTO_SELECT_LOOP_TASK.done():
+        return _AUTO_SELECT_LOOP_TASK
+
+    async def _loop() -> None:
+        while True:
+            try:
+                await run_auto_select_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("decision_auto_select_loop tick failed", exc_info=True)
+            await asyncio.sleep(interval_s)
+
+    _AUTO_SELECT_LOOP_TASK = asyncio.create_task(_loop(), name="decision-auto-select-loop")
+    return _AUTO_SELECT_LOOP_TASK
+
+
+async def stop_auto_select_loop() -> None:
+    """优雅停止服务端常驻决策倒计时自动选后台循环。"""
+    global _AUTO_SELECT_LOOP_TASK
+    task = _AUTO_SELECT_LOOP_TASK
+    _AUTO_SELECT_LOOP_TASK = None
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task

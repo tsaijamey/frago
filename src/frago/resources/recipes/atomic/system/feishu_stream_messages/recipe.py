@@ -152,7 +152,10 @@ def build_card_action_event(event, *, secret_profile: str = "") -> dict:
         if s not in selected_keys:
             selected_keys.append(s)
 
-    if raw_value.get("suggestion_text") is not None:
+    if _safe_str(raw_value.get("action")) == "cancel_auto_select":
+        action_kind = "cancel_auto_select"
+        text = ""
+    elif raw_value.get("suggestion_text") is not None:
         action_kind = "suggestion"
         text = _safe_str(raw_value.get("suggestion_text"))
     elif raw_form:
@@ -226,14 +229,21 @@ def _format_frozen_timestamp(raw_ts: str) -> str:
     return s
 
 
+def _sanitize_frozen_text(text: str) -> str:
+    s = _safe_str(text)
+    if not s:
+        return ""
+    s = re.sub(r"^\s*【answer】\s*", "", s)
+    s = re.sub(r"\bou_[0-9a-zA-Z]{8,}\b", "", s)
+    s = re.sub(r"(?i)\bWebUI\b", "工作台", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
+
+
 def build_frozen_card(resolved_summary: dict | None, status: str = "answered") -> dict:
     """构建冻结态只读 Card 2.0 兜底（满宽、剥离协议前缀、绝不露出 open_id）。"""
     summary = resolved_summary if isinstance(resolved_summary, dict) else {}
-    raw_answer = _safe_str(summary.get("answer_text"))
-    if raw_answer.startswith("【answer】"):
-        raw_answer = raw_answer[len("【answer】") :].strip()
-    raw_answer = re.sub(r"\bWebUI\b", "工作台", raw_answer)
-
+    raw_answer = _sanitize_frozen_text(summary.get("answer_text"))
     question = _safe_str(summary.get("question"))
     raw_actor = _safe_str(summary.get("display_actor") or summary.get("answered_by"))
     clean_actor = _clean_operator_name(raw_actor)
@@ -245,6 +255,8 @@ def build_frozen_card(resolved_summary: dict | None, status: str = "answered") -
 
     if st == "answered":
         title, template = "已提交决策", "green"
+    elif st == "auto_selected":
+        title, template = "已按倒计时自动选择", "turquoise"
     elif st == "rejected":
         title, template = "已驳回决策", "grey"
     elif st == "expired":
@@ -287,6 +299,8 @@ def build_frozen_card(resolved_summary: dict | None, status: str = "answered") -
                 body_md = f"**已提交内容**\n{raw_answer}"
     elif raw_answer:
         body_md = raw_answer
+    elif st == "auto_selected":
+        body_md = "已按倒计时自动采纳可逆推荐项。"
     else:
         body_md = "已确认本次决策。" if st == "answered" else f"当前状态：{st}"
 
@@ -1753,18 +1767,26 @@ class FeishuStreamMessages(Recipe):
         toast_content = (toast.get("content") if isinstance(toast, dict) else None) or (
             "已提交决策" if body.get("ok") else "该决策卡暂不可用"
         )
-        status = str(body.get("status") or "answered")
+        status = str(body.get("status") or "").strip().lower()
+        card_override = body.get("card_override") if isinstance(body, dict) else None
         updated_card = body.get("updated_card") if isinstance(body, dict) else None
         if status == "pending":
+            if isinstance(card_override, dict) and card_override:
+                return _build_card_trigger_response(toast_type, toast_content, card_override)
             if isinstance(updated_card, dict) and updated_card:
                 return _build_card_trigger_response(toast_type, toast_content, updated_card)
             return _build_card_trigger_response(toast_type, toast_content)
-        if status in ("answered", "rejected", "superseded", "expired") or body.get("ok"):
-            backend_frozen = body.get("frozen_card") if isinstance(body, dict) else None
-            if isinstance(backend_frozen, dict) and backend_frozen:
-                frozen = backend_frozen
-            else:
-                frozen = build_frozen_card(body.get("resolved_summary"), status=status)
+
+        backend_frozen = body.get("frozen_card") if isinstance(body, dict) else None
+        if status == "auto_selected" and isinstance(card_override, dict) and card_override:
+            return _build_card_trigger_response(toast_type, toast_content, card_override)
+        if isinstance(backend_frozen, dict) and backend_frozen:
+            return _build_card_trigger_response(toast_type, toast_content, backend_frozen)
+        if isinstance(card_override, dict) and card_override:
+            return _build_card_trigger_response(toast_type, toast_content, card_override)
+
+        if status in ("answered", "auto_selected", "superseded", "rejected", "expired") or body.get("ok"):
+            frozen = build_frozen_card(body.get("resolved_summary"), status=status or "answered")
             return _build_card_trigger_response(toast_type, toast_content, frozen)
         return _build_card_trigger_response(toast_type, toast_content)
 

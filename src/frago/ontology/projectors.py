@@ -1923,10 +1923,47 @@ DECISION_INBOX_TRANSITIONS: Mapping[tuple[str, str], str] = {
     ("snoozed", "superseded"): "supersede",
 }
 
+AUTO_SELECT_COUNTDOWN_STATES: frozenset[str] = frozenset(
+    {"none", "armed", "cancelled", "triggered", "superseded"}
+)
+
+AUTO_SELECT_COUNTDOWN_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"cancelled", "triggered", "superseded"}
+)
+
+AUTO_SELECT_COUNTDOWN_TRANSITIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("none", "armed"),
+        ("armed", "cancelled"),
+        ("armed", "triggered"),
+        ("armed", "superseded"),
+    }
+)
+
 
 def is_legal_decision_inbox_transition(from_state: str, to_state: str) -> bool:
     """Return True iff `(from_state, to_state)` is a legal edge of `DecisionInboxState`."""
     return (from_state, to_state) in DECISION_INBOX_TRANSITIONS
+
+
+def is_legal_auto_select_transition(from_state: str, to_state: str) -> bool:
+    """Return True iff `(from_state, to_state)` is a legal edge of `AutoSelectCountdownState`."""
+    return (from_state, to_state) in AUTO_SELECT_COUNTDOWN_TRANSITIONS
+
+
+def _is_human_decision_resolution(resolution: Mapping[str, Any]) -> bool:
+    """Return True iff resolution represents a human-signed approval/rejection (never system auto-select)."""
+    mode = str(resolution.get("mode") or "").strip().lower()
+    principal_kind = str(resolution.get("principal_kind") or "").strip().lower()
+    actor = str(resolution.get("actor") or "").strip().lower()
+    if mode in {
+        "auto_select_countdown",
+        "ttl_recommended_fallback",
+        "ttl_safe_hold",
+        "superseded",
+    }:
+        return False
+    return principal_kind != "system_auto_select" and actor != "system_auto_select"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1938,6 +1975,7 @@ class DecisionInboxProjection:
     state: QualityState
     receipt: InformationEntity | None
     graph: OntologyGraph
+    auto_select_state: QualityState | None = None
 
 
 def project_decision_inbox_item_dict(
@@ -1946,13 +1984,14 @@ def project_decision_inbox_item_dict(
     registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> DecisionInboxProjection:
-    """Project a decision inbox proposal dictionary into `DecisionInboxItem`, `PendingDecisionProcess`, and `DecisionInboxState`."""
+    """Project a decision inbox proposal dictionary into `DecisionInboxItem`, `PendingDecisionProcess`, `DecisionInboxState`, and optional `AutoSelectCountdownState`."""
     registry = registry if registry is not None else get_default_domain_registry()
     g = graph if graph is not None else OntologyGraph()
     proposal_id = str(raw_item.get("proposal_id", "")).strip()
     dedup_key = str(raw_item.get("dedup_key", "")).strip()
     title = str(raw_item.get("title") or raw_item.get("question") or "").strip()
     status = str(raw_item.get("status", "pending")).strip() or "pending"
+    auto_state_val = str(raw_item.get("auto_select_state") or "none").strip() or "none"
     if not proposal_id or not dedup_key or not title:
         raise ProjectionValidationError(
             "DecisionInboxItem JSON requires non-empty 'proposal_id', 'dedup_key', and 'title'."
@@ -1960,6 +1999,10 @@ def project_decision_inbox_item_dict(
     if status not in DECISION_INBOX_STATES:
         raise ProjectionValidationError(
             f"DecisionInboxState '{status}' is invalid; expected one of {sorted(DECISION_INBOX_STATES)}."
+        )
+    if auto_state_val not in AUTO_SELECT_COUNTDOWN_STATES:
+        raise ProjectionValidationError(
+            f"AutoSelectCountdownState '{auto_state_val}' is invalid; expected one of {sorted(AUTO_SELECT_COUNTDOWN_STATES)}."
         )
 
     item = registry.create("DecisionInboxItem", uid=f"decision_item:{proposal_id}")
@@ -1981,9 +2024,24 @@ def project_decision_inbox_item_dict(
     g.link(proc, "mutates", item)
     g.link(proc, "exhibits_state", state_obj)
 
+    auto_state_obj: QualityState | None = None
+    if auto_state_val != "none":
+        auto_state_obj = registry.create(
+            "AutoSelectCountdownState",
+            bearer_id=proc.ontological_id(),
+            context_id=f"{proc.ontological_id()}:auto_select",
+            value=auto_state_val,
+        )
+        assert isinstance(auto_state_obj, QualityState)
+        g.link(proc, "exhibits_state", auto_state_obj)
+
     receipt: InformationEntity | None = None
     resolution = raw_item.get("resolution")
-    if status in {"resolved", "rejected"} and isinstance(resolution, Mapping):
+    if (
+        status in {"resolved", "rejected"}
+        and isinstance(resolution, Mapping)
+        and _is_human_decision_resolution(resolution)
+    ):
         receipt_id = str(
             resolution.get("receipt_id") or f"decision_receipt:{proposal_id}"
         ).strip()
@@ -2011,6 +2069,7 @@ def project_decision_inbox_item_dict(
         state=state_obj,
         receipt=receipt,
         graph=g,
+        auto_select_state=auto_state_obj,
     )
 
 

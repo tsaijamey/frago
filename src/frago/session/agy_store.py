@@ -541,6 +541,35 @@ class AgyTurn:
     post_bg_tool_calls: bool = False
     """最近一次未销账普通后台任务启动后，模型是否已继续完成至少 1 次其他工具调用。"""
 
+    tool_decision_cards: tuple[dict[str, Any], ...] = ()
+    """本轮工具调用通过 ``frago (app )?ask`` 产出的结构化决策卡列表（按出现次序）。"""
+
+
+def _read_full_step_content(conversation_id: str, step_index: Any) -> str | None:
+    """定向回读 ``transcript_full.jsonl`` 中指定 ``step_index`` 的未截断 content；缺失或损坏时安全返回 None。"""
+    if step_index is None:
+        return None
+    full_path = full_transcript_path(conversation_id)
+    if not full_path.is_file():
+        return None
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"step_index"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("step_index") == step_index:
+                    val = rec.get("content")
+                    return val if isinstance(val, str) else None
+    except OSError:
+        return None
+    return None
+
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 _BG_TASK_CRON_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Cron:", re.IGNORECASE)
@@ -1236,6 +1265,14 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     planner_timer_durations: list[float] = []
     post_bg_tool_calls = False
     timer_grace_s = _timer_expiry_grace_s()
+    from frago.decision_inbox.card_parser import (
+        extract_tool_decision_card_if_valid,
+        is_frago_ask_command,
+    )
+
+    turn_tool_calls_by_id: dict[str, tuple[str, Any]] = {}
+    turn_cmd_call_queue: list[tuple[str, Any]] = []
+    turn_tool_cards: list[dict[str, Any]] = []
     for record in records[last_user_pos + 1 :]:
         record_type = record.get("type")
         is_daemon_hint = False
@@ -1257,6 +1294,15 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 if tc_is_collab and tc_id:
                     collab_call_ids.add(tc_id)
                 tc_name = str(tc.get("name") or "").strip().lower()
+                tc_args = tc.get("arguments")
+                if tc_args is None:
+                    tc_args = tc.get("args")
+                if tc_args is None:
+                    tc_args = tc.get("input")
+                if tc_id:
+                    turn_tool_calls_by_id[tc_id] = (tc_name, tc_args)
+                if "run_command" in tc_name or "bash" in tc_name or "ask" in tc_name:
+                    turn_cmd_call_queue.append((tc_name, tc_args))
                 if tc_name and tc_name not in _BG_POLL_ONLY_TOOLS:
                     has_non_poll_tool = True
                 if (
@@ -1300,6 +1346,40 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_cmd_collab_flags.pop(0)
             if pending_bg_tasks and str(record_type or "").strip().upper() not in _BG_POLL_ONLY_RECORD_TYPES:
                 post_bg_tool_calls = True
+            # 提取本轮通过 frago (app )?ask 产出的结构化决策卡（支持 truncated_fields 回读 full 转录）
+            rec_call_id = str(
+                record.get("tool_call_id") or record.get("call_id") or ""
+            ).strip()
+            paired_call: tuple[str, Any] | None = None
+            if rec_call_id and rec_call_id in turn_tool_calls_by_id:
+                paired_call = turn_tool_calls_by_id[rec_call_id]
+                if record_type == "RUN_COMMAND" and turn_cmd_call_queue:
+                    turn_cmd_call_queue.pop(0)
+            elif record_type == "RUN_COMMAND" and turn_cmd_call_queue:
+                paired_call = turn_cmd_call_queue.pop(0)
+            elif record_type == "RUN_COMMAND" and isinstance(record.get("command"), str):
+                paired_call = ("run_command", record.get("command"))
+            if paired_call is not None:
+                p_name, p_args = paired_call
+                rec_st_upper = str(record.get("status") or "").strip().upper()
+                step_is_err = rec_st_upper in (STATUS_ERROR, "FAILED", "CANCELED") or bool(
+                    record.get("is_error")
+                )
+                if not step_is_err and is_frago_ask_command(p_name, p_args):
+                    raw_out = record.get("content") if isinstance(record.get("content"), str) else ""
+                    trunc = record.get("truncated_fields")
+                    is_trunc = isinstance(trunc, list) and "content" in trunc
+                    if is_trunc:
+                        full_out = _read_full_step_content(
+                            conversation_id, record.get("step_index")
+                        )
+                        if full_out:
+                            raw_out = full_out
+                    card_detail = extract_tool_decision_card_if_valid(
+                        p_name, p_args, raw_out, is_error=False
+                    )
+                    if card_detail is not None:
+                        turn_tool_cards.append(card_detail)
 
         before_pending = set(pending_bg_tasks)
         before_timers = set(pending_timers)
@@ -1418,6 +1498,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         if future_deadlines:
             next_timer_expiry = min(future_deadlines)
 
+    cards_tuple = tuple(turn_tool_cards)
     marker = str(last_user_step) if last_user_step is not None else None
     if canceled:
         result = AgyTurn(
@@ -1428,6 +1509,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             pending_bg_tasks=False,
             canceled=True,
             turn_outcome="canceled",
+            tool_decision_cards=cards_tuple,
         )
     else:
         has_pending = bool(pending_bg_tasks or pending_timers)
@@ -1444,6 +1526,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_bg_has_collab=bool(pending_bg_tasks & pending_collab_ids),
                 has_pending_timers=bool(pending_timers),
                 post_bg_tool_calls=bool(post_bg_tool_calls and pending_bg_tasks),
+                tool_decision_cards=cards_tuple,
             )
         else:
             result = AgyTurn(
@@ -1454,6 +1537,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_bg_tasks=False,
                 canceled=False,
                 turn_outcome="completed",
+                tool_decision_cards=cards_tuple,
             )
     _latest_turn_cache_put(cache_key, stat_sig, next_timer_expiry, result)
     return result

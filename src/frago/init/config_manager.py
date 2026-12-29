@@ -25,6 +25,7 @@ from frago.file_guard import (
 from frago.init.models import (
     DESKTOP_NARRATION_MODES,
     Config,
+    DecisionAutoSelectConfig,
     DesktopConfig,
     NarrationMode,
 )
@@ -297,6 +298,20 @@ def _persist_role_kernel(role_id: str, kernel_id: str) -> None:
             config.main_agent_kernel = kernel_id
             config.agent_core = kernel_id
         save_config(config)
+
+
+def get_decision_auto_select_settings() -> DecisionAutoSelectConfig:
+    """读取决策卡全局默认倒计时自动选偏好（config.json -> decision_auto_select）。
+
+    零先验默认关闭（enabled=False, default_seconds=180）；读失败安全回退默认关闭态。
+    """
+    try:
+        cfg = load_config().decision_auto_select
+        if cfg is not None:
+            return cfg.model_copy()
+    except Exception:
+        pass
+    return DecisionAutoSelectConfig()
 
 
 def get_desktop_settings() -> DesktopConfig:

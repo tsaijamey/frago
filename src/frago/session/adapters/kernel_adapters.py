@@ -85,6 +85,7 @@ class TurnCompletionVerdict:
     canceled: bool = False
     turn_outcome: str = "running"
     stale_bg_converged: bool = False
+    tool_decision_cards: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -697,6 +698,7 @@ class ClaudeCodeSessionAdapter:
             stop_reason=verdict.stop_reason,
             final_text=verdict.final_text or "",
             unknown=False,
+            tool_decision_cards=tuple(getattr(verdict, "tool_decision_cards", ()) or ()),
         )
 
     def probe_context_watermark(
@@ -853,6 +855,7 @@ class CoreAgentSessionAdapter:
             stop_reason=verdict.stop_reason,
             final_text=verdict.final_text or "",
             unknown=False,
+            tool_decision_cards=tuple(getattr(verdict, "tool_decision_cards", ()) or ()),
         )
 
     def probe_context_watermark(
@@ -1048,6 +1051,7 @@ class AgySessionAdapter:
         turn_outcome = str(getattr(turn, "turn_outcome", None) or ("completed" if turn.done else "running"))
         final_text = getattr(turn, "text", "") or getattr(turn, "summary", "") or ""
         pending_bg = bool(getattr(turn, "pending_bg_tasks", False))
+        turn_cards = tuple(getattr(turn, "tool_decision_cards", ()) or ())
 
         if turn.done:
             stop_reason = "canceled" if turn_canceled else "end_turn"
@@ -1062,6 +1066,7 @@ class AgySessionAdapter:
                 canceled=turn_canceled,
                 turn_outcome=turn_outcome,
                 stale_bg_converged=False,
+                tool_decision_cards=turn_cards,
             )
 
         if pending_bg and not turn_error:
@@ -1110,6 +1115,7 @@ class AgySessionAdapter:
                             canceled=False,
                             turn_outcome="completed",
                             stale_bg_converged=True,
+                            tool_decision_cards=turn_cards,
                         )
                     # 形态 B：纯过渡播报 / 子代理与工作流等待 / 无回复 -> 保守双静默 >= 600s
                     if quiet_s >= agy_store.pending_bg_idle_timeout_s():
@@ -1125,6 +1131,7 @@ class AgySessionAdapter:
                                 canceled=False,
                                 turn_outcome="completed",
                                 stale_bg_converged=True,
+                                tool_decision_cards=turn_cards,
                             )
                         return TurnCompletionVerdict(
                             done=True,
@@ -1253,6 +1260,7 @@ class CodexSessionAdapter:
                 stop_reason=stop_reason,
                 final_text=getattr(turn, "text", "") or "",
                 unknown=False,
+                tool_decision_cards=tuple(getattr(turn, "tool_decision_cards", ()) or ()),
             )
 
         target = path or self.locate_transcript(session_id)
@@ -1354,6 +1362,7 @@ class OpencodeSessionAdapter:
                 stop_reason="end_turn" if done else None,
                 final_text=getattr(turn, "text", "") or "",
                 unknown=False,
+                tool_decision_cards=tuple(getattr(turn, "tool_decision_cards", ()) or ()),
             )
         return TurnCompletionVerdict(done=False, stop_reason=None, unknown=True)
 

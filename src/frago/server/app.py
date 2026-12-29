@@ -525,9 +525,15 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
     workbench_routes.start_session_rows_warmer()
 
+    # 启动决策卡可见倒计时自动选后台守护循环（2s 轻巡检，仅扫描 pending + armed 条目）
+    from frago.server.services import channel_card_coordinator
+
+    channel_card_coordinator.start_auto_select_loop()
+
     yield
 
     # Shutdown
+    await channel_card_coordinator.stop_auto_select_loop()
     if model_ranking_warmup_task is not None and not model_ranking_warmup_task.done():
         model_ranking_warmup_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

@@ -34,6 +34,7 @@
 | `draft:` | 区块顶层，只用在 `text-answer` / `choice-and-text` | 先以只读文字显示，人可点「Edit」改 |
 | `suggestions:` | 区块顶层，只用在 `text-answer`，是列表 | 输入框下一排建议答案，点了填进输入框、不直接发 |
 | `multi: true` | 区块顶层，只用在 `choice-and-text` | 选项改成勾选 |
+| `auto_select_after: 180` | 区块顶层，仅用在全可逆 `single-choice` 推荐卡（`30–3600` 秒） | 在具备可见倒计时与取消按钮的渠道（如飞书）布防可见倒计时，到期自动采纳可逆推荐项（不签发人类亲签回执）；含任意不可逆项或 `from: teammate` 时双层直接拒错；`auto_select_disabled: true` / `--no-auto-select` 显式关闭全局默认倒计时 |
 
 标记写错地方（`text-answer` 带了 `options`、`draft` 用在单选或多选上、`multi` 不在 `choice-and-text` 上、`from` 写了 teammate 以外的值）页面判写坏，照原文显示。
 
@@ -48,6 +49,14 @@ frago app ask single-choice \
   --why "版本比较的崩溃已修，测试全过" \
   -o '{"key":"A","label":"发布","effect":"打 v1.4.111 tag 并上传 PyPI，发出去收不回","reversible":false,"recommended":true}' \
   -o '{"key":"B","label":"先不发","effect":"改动留在 main，不打 tag"}'
+
+# 1b. single-choice 带可见倒计时自动选（仅全可逆单选推荐卡，30–3600 秒，默认推荐 180 秒；--no-auto-select 豁免全局默认）
+frago app ask single-choice \
+  -q "先按默认模板生成初稿吗？" \
+  --why "全可逆操作，超时自动采用推荐项 A 继续推进，随时可一键取消" \
+  -o "A|按默认模板生成|先产出可随时修改的初稿文件" \
+  -o "B|先停下讨论结构|暂不生成初稿" \
+  --recommended A --auto-select-after 180
 
 # 2. multi-choice（多选）
 frago app ask multi-choice \

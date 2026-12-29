@@ -211,16 +211,44 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
         else:
             effective_conv_key = str(conv_key or f"channel:{channel}")
             inbox_svc = get_decision_inbox_service()
-            inbox_item = await asyncio.to_thread(
-                inbox_svc.register_channel_card,
-                card=card_detail,
-                conv_key=effective_conv_key,
-                channel=channel,
-                turn_marker=route.get("turn_marker"),
-                reply_context=reply_context if isinstance(reply_context, dict) else None,
-                session_id=session_id,
-                employee_id=employee_id,
-            )
+            from frago.decision_inbox.service import InvalidDecisionTransitionError
+
+            try:
+                inbox_item = await asyncio.to_thread(
+                    inbox_svc.register_channel_card,
+                    card=card_detail,
+                    conv_key=effective_conv_key,
+                    channel=channel,
+                    turn_marker=route.get("turn_marker"),
+                    reply_context=reply_context if isinstance(reply_context, dict) else None,
+                    session_id=session_id,
+                    employee_id=employee_id,
+                )
+            except InvalidDecisionTransitionError as auto_exc:
+                if card_detail.get("auto_select_after") is None:
+                    raise
+                logger.warning(
+                    "deliver: decision_card auto_select_after rejected by safety guardrail "
+                    "(conv=%s, channel=%s), degrading to manual confirmation card: %s",
+                    effective_conv_key,
+                    channel,
+                    auto_exc,
+                )
+                safe_card = {
+                    **card_detail,
+                    "auto_select_after": None,
+                    "auto_select_disabled": True,
+                }
+                inbox_item = await asyncio.to_thread(
+                    inbox_svc.register_channel_card,
+                    card=safe_card,
+                    conv_key=effective_conv_key,
+                    channel=channel,
+                    turn_marker=route.get("turn_marker"),
+                    reply_context=reply_context if isinstance(reply_context, dict) else None,
+                    session_id=session_id,
+                    employee_id=employee_id,
+                )
             outbound_card = build_outbound_decision_card(inbox_item, source_card=card_detail)
             with contextlib.suppress(Exception):
                 from frago.server.websocket import broadcast_decision_inbox_update

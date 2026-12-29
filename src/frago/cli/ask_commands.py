@@ -412,6 +412,8 @@ def validate_and_build_component(
     changes: str | None,
     allowed_operators: tuple[str, ...] = (),
     require_all: bool = False,
+    auto_select_after: int | None = None,
+    no_auto_select: bool = False,
 ) -> dict[str, Any]:
     """按组件类型校验所有输入参数，生成前端 UI 交互组件所需的结构化数据。"""
     _check_unattended_ask_guard()
@@ -539,6 +541,32 @@ def validate_and_build_component(
             '（例如 --assignee "ou_xxx|汪婷" --assignee "ou_yyy|纪宏伟" --require-all）。',
         )
 
+    # ── 校验可见倒计时自动选参数（严守本体 auto_select_policy 与双层安全门禁） ──
+    if auto_select_after is not None and no_auto_select:
+        _raise_for_component(
+            component_type,
+            "--auto-select-after 与 --no-auto-select 互斥，不能同时传入。",
+        )
+    if auto_select_after is not None:
+        from frago.decision_inbox.service import (
+            InvalidDecisionTransitionError,
+            validate_auto_select_request,
+        )
+
+        rec_key_single = next(
+            (o["key"] for o in parsed_options if o.get("recommended")), None
+        )
+        try:
+            validate_auto_select_request(
+                action_type=component_type,
+                options=parsed_options,
+                recommended=rec_key_single,
+                auto_select_after=auto_select_after,
+                from_who="teammate" if from_teammate else None,
+            )
+        except InvalidDecisionTransitionError as exc:
+            _raise_for_component(component_type, str(exc))
+
     data: dict[str, Any] = {
         "type": component_type,
         "question": q,
@@ -565,6 +593,10 @@ def validate_and_build_component(
             data["allowed_operator_labels"] = parsed_allowed_labels
     if require_all:
         data["require_all"] = True
+    if auto_select_after is not None:
+        data["auto_select_after"] = int(auto_select_after)
+    if no_auto_select:
+        data["auto_select_disabled"] = True
 
     return {
         "frago_ui_component": UI_COMPONENT_MARKER,
@@ -660,6 +692,18 @@ def _common_component_options(func: Any) -> Any:
             default=False,
             help="选填：启用全员会签模式（须配合 --assignee / --allowed-operator 使用，需全部指定决策人逐一确认后卡片才冻结并汇总回调）。",
         ),
+        click.option(
+            "--auto-select-after",
+            type=int,
+            default=None,
+            help="选填（仅全可逆 single-choice 且含唯一 --recommended）：可见倒计时自动选秒数（30–3600，建议 180）；含任意不可逆项或结对请求一律拒绝。",
+        ),
+        click.option(
+            "--no-auto-select",
+            is_flag=True,
+            default=False,
+            help="选填：显式豁免全局默认倒计时自动选，强制留待人工拍板（与 --auto-select-after 互斥）。",
+        ),
     ]
     for dec in reversed(decorators):
         func = dec(func)
@@ -689,6 +733,8 @@ def _make_subcommand(component_type: str, short_help: str) -> click.Command:
         changes: str | None,
         allowed_operators_raw: tuple[str, ...],
         require_all: bool,
+        auto_select_after: int | None,
+        no_auto_select: bool,
     ) -> None:
         payload = validate_and_build_component(
             component_type=component_type,
@@ -705,6 +751,8 @@ def _make_subcommand(component_type: str, short_help: str) -> click.Command:
             changes=changes,
             allowed_operators=allowed_operators_raw,
             require_all=require_all,
+            auto_select_after=auto_select_after,
+            no_auto_select=no_auto_select,
         )
         # 单行紧凑输出，避免 agent 在命令后接 `| tail -N` / `| head -N` 按行截断时把多行 JSON 切碎。
         click.echo(json.dumps(payload, ensure_ascii=False))

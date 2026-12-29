@@ -7,6 +7,8 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from frago.ontology import (
     ontological_action,
     project_decision_inbox_item_dict,
 )
+from frago.ontology.introspection import OntologyIntrospector, load_ontology_schema
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +47,123 @@ def _get_transition_decision_contract() -> Any:
     return _TRANSITION_DECISION_CONTRACT
 
 DEFAULT_TTL_HOURS = 72.0
+
+
+@dataclass(frozen=True)
+class AutoSelectPolicySpec:
+    """从本体 ``DecisionInboxItem.auto_select_policy`` 加载的可见倒计时自动选唯一治理策略。"""
+
+    allowed_action_types: tuple[str, ...] = ("single-choice",)
+    min_seconds: int = 30
+    max_seconds: int = 3600
+    default_seconds: int = 180
+    default_enabled: bool = False
+    grace_window_seconds: int = 60
+    require_recommended_reversible: bool = True
+    forbid_teammate_requests: bool = True
+    forbid_when_any_option_irreversible: bool = True
+
+
+@lru_cache(maxsize=2)
+def load_auto_select_policy() -> AutoSelectPolicySpec:
+    """从 ``src/frago/ontology/frago.json`` 唯一权威真源加载倒计时自动选治理策略。"""
+    schema = load_ontology_schema(include_user_overlay=False)
+    insp = OntologyIntrospector(schema)
+    cls_spec = insp.get_domain_class("DecisionInboxItem") or {}
+    raw = cls_spec.get("auto_select_policy")
+    if not isinstance(raw, dict):
+        return AutoSelectPolicySpec()
+    allowed = tuple(str(x).strip() for x in (raw.get("allowed_action_types") or ("single-choice",)) if str(x).strip())
+    return AutoSelectPolicySpec(
+        allowed_action_types=allowed or ("single-choice",),
+        min_seconds=int(raw.get("min_seconds", 30)),
+        max_seconds=int(raw.get("max_seconds", 3600)),
+        default_seconds=int(raw.get("default_seconds", 180)),
+        default_enabled=bool(raw.get("default_enabled", False)),
+        grace_window_seconds=int(raw.get("grace_window_seconds", 60)),
+        require_recommended_reversible=bool(raw.get("require_recommended_reversible", True)),
+        forbid_teammate_requests=bool(raw.get("forbid_teammate_requests", True)),
+        forbid_when_any_option_irreversible=bool(raw.get("forbid_when_any_option_irreversible", True)),
+    )
+
+
+def clear_auto_select_policy_cache() -> None:
+    """清除倒计时策略缓存（供单测使用）。"""
+    load_auto_select_policy.cache_clear()
+
+
+def validate_auto_select_request(
+    *,
+    action_type: str,
+    options: list[dict[str, Any]],
+    recommended: str | None,
+    auto_select_after: int,
+    from_who: str | None = None,
+    irreversible: bool = False,
+    policy: AutoSelectPolicySpec | None = None,
+) -> tuple[str, int]:
+    """严格校验倒计时自动选安全护栏；违规立即抛 ``InvalidDecisionTransitionError``，严禁静默吞参。
+
+    返回通过校验的 ``(recommended_key, seconds)``。
+    """
+    pol = policy or load_auto_select_policy()
+    if isinstance(auto_select_after, bool) or not isinstance(auto_select_after, int):
+        raise InvalidDecisionTransitionError(
+            f"--auto-select-after 必须是整数秒（{pol.min_seconds}–{pol.max_seconds}），当前收到 {auto_select_after!r}。"
+        )
+    if not (pol.min_seconds <= auto_select_after <= pol.max_seconds):
+        raise InvalidDecisionTransitionError(
+            f"--auto-select-after 必须在 {pol.min_seconds}–{pol.max_seconds} 秒之间（推荐 {pol.default_seconds} 秒），当前收到 {auto_select_after}。"
+        )
+    clean_type = str(action_type or "").strip()
+    if clean_type not in pol.allowed_action_types:
+        raise InvalidDecisionTransitionError(
+            f"倒计时自动选首期仅支持 {', '.join(pol.allowed_action_types)} 题型，当前为 {clean_type!r}。"
+        )
+    if pol.forbid_teammate_requests and str(from_who or "").strip().lower() == "teammate":
+        raise InvalidDecisionTransitionError(
+            "结对队友转交请求（--from-teammate）严禁启用倒计时自动选，必须由本机主人亲自确认。"
+        )
+    if not options:
+        raise InvalidDecisionTransitionError("倒计时自动选必须提供至少一个合法选项。")
+    if pol.forbid_when_any_option_irreversible and (
+        irreversible or any(o.get("reversible") is False for o in options)
+    ):
+        raise InvalidDecisionTransitionError(
+            "卡片包含不可撤回选项（reversible=false），按保守安全门禁整卡严禁启用倒计时自动选，必须由人工亲自确认。"
+        )
+    rec_key = str(recommended or "").strip()
+    if not rec_key:
+        rec_key = next(
+            (str(o.get("key") or "").strip() for o in options if o.get("recommended")),
+            "",
+        )
+    if not rec_key:
+        raise InvalidDecisionTransitionError(
+            "启用倒计时自动选必须指定唯一推荐项（--recommended KEY）。"
+        )
+    rec_opt = next(
+        (o for o in options if str(o.get("key") or "").strip() == rec_key),
+        None,
+    )
+    if rec_opt is None:
+        raise InvalidDecisionTransitionError(
+            f"推荐项 {rec_key!r} 不在选项列表中，无法布防倒计时自动选。"
+        )
+    if pol.require_recommended_reversible and rec_opt.get("reversible") is False:
+        raise InvalidDecisionTransitionError(
+            f"推荐项 {rec_key!r} 为不可撤回操作，严禁启用倒计时自动选。"
+        )
+    return rec_key, int(auto_select_after)
+
+
+def _channel_has_visible_countdown_surface(channel: str | None) -> bool:
+    """检查目标渠道是否已具备可见倒计时与取消按钮的渲染表面（目前仅飞书就绪）。"""
+    clean = str(channel or "").strip().lower()
+    if not clean or clean in {"cli", "webui", "web", "workbench"}:
+        return False
+    base = clean.split(":", 1)[0].strip()
+    return base in {"feishu", "lark"} or base.startswith("feishu")
 
 ChannelDeliverer = Callable[[dict[str, Any]], dict[str, Any] | None]
 _DEFAULT_CHANNEL_DELIVERER: ChannelDeliverer | None = None
@@ -262,6 +382,16 @@ def build_outbound_decision_card(
             }
         card["countersign_progress"] = progress
 
+    if item.get("auto_select_state"):
+        card["auto_select_state"] = str(item["auto_select_state"])
+    if item.get("auto_select_option"):
+        card["auto_select_option"] = str(item["auto_select_option"])
+    if item.get("auto_select_seconds") is not None:
+        card["auto_select_seconds"] = int(item["auto_select_seconds"])
+    if item.get("auto_select_at") is not None:
+        card["auto_select_at"] = float(item["auto_select_at"])
+    if isinstance(item.get("auto_select_meta"), dict):
+        card["auto_select_meta"] = dict(item["auto_select_meta"])
     card["fallback_text"] = render_decision_card_fallback_text(card)
     return card
 
@@ -441,6 +571,10 @@ class DecisionInboxService:
         external_message_id: str | None = None,
         deliver_to_channel: bool = True,
         require_all: bool = False,
+        auto_select_after: int | None = None,
+        auto_select_disabled: bool = False,
+        from_who: str | None = None,
+        has_visible_countdown_surface: bool | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(now if now is not None else time.time())
@@ -513,6 +647,75 @@ class DecisionInboxService:
                 None,
             )
 
+        # ── 校验并计算可见倒计时自动选布防参数（本体唯一策略真源 + 双层安全门禁） ──
+        pol = load_auto_select_policy()
+        surface_ready = (
+            bool(has_visible_countdown_surface)
+            if has_visible_countdown_surface is not None
+            else _channel_has_visible_countdown_surface(clean_channel)
+        )
+        armed_opt: str | None = None
+        armed_seconds: int | None = None
+        armed_at: float | None = None
+        armed_state: str = "none"
+        armed_meta: dict[str, Any] | None = None
+
+        if auto_select_after is not None and auto_select_disabled:
+            raise InvalidDecisionTransitionError(
+                "auto_select_after 与 auto_select_disabled 互斥，不能同时生效。"
+            )
+        if auto_select_after is not None:
+            # 显式传参必须先过全量安全护栏，违规直接报错，严禁静默吞参
+            valid_rec, valid_sec = validate_auto_select_request(
+                action_type=clean_type,
+                options=norm_options,
+                recommended=clean_rec,
+                auto_select_after=auto_select_after,
+                from_who=from_who,
+                irreversible=bool(irreversible),
+                policy=pol,
+            )
+            if surface_ready:
+                armed_opt = valid_rec
+                armed_seconds = valid_sec
+                armed_at = ts + float(valid_sec)
+                armed_state = "armed"
+                armed_meta = {"source": "explicit_card", "armed_at": ts}
+            else:
+                armed_state = "none"
+                armed_meta = {"skipped_reason": "no_visible_countdown_surface"}
+        elif not auto_select_disabled and surface_ready:
+            # 零先验默认关闭；仅当用户在 config.json -> decision_auto_select 主动开启时尝试按安全护栏自动布防
+            global_enabled = bool(pol.default_enabled)
+            global_seconds = int(pol.default_seconds)
+            try:
+                from frago.init.config_manager import get_decision_auto_select_settings
+
+                user_pref = get_decision_auto_select_settings()
+                global_enabled = bool(user_pref.enabled)
+                global_seconds = int(user_pref.default_seconds)
+            except Exception:
+                pass
+            if global_enabled:
+                try:
+                    valid_rec, valid_sec = validate_auto_select_request(
+                        action_type=clean_type,
+                        options=norm_options,
+                        recommended=clean_rec,
+                        auto_select_after=global_seconds,
+                        from_who=from_who,
+                        irreversible=bool(irreversible),
+                        policy=pol,
+                    )
+                    armed_opt = valid_rec
+                    armed_seconds = valid_sec
+                    armed_at = ts + float(valid_sec)
+                    armed_state = "armed"
+                    armed_meta = {"source": "global_default", "armed_at": ts}
+                except InvalidDecisionTransitionError:
+                    # 全局默认仅对合规范的可逆单选推荐卡生效；不合规卡片安静走人工确认
+                    pass
+
         resolved_dedup_key = build_dedup_key(
             dedup_key=dedup_key,
             question=clean_title,
@@ -584,13 +787,20 @@ class DecisionInboxService:
                     "channel": clean_channel or existing.get("channel"),
                     "external_message_id": clean_ext_msg_id or existing.get("external_message_id"),
                     "reply_context": merged_rc,
-                    # 关键不变量：去重命中时严禁重置 created_at/expires_at，也不把 snoozed 翻回 pending
+                    # 关键不变量：去重命中时严禁重置 created_at/expires_at，不把 snoozed 翻回 pending，
+                    # 也不把已取消/终态倒计时复活回 armed
                     "status": existing["status"],
                     "created_at": existing["created_at"],
                     "expires_at": existing["expires_at"],
                     "updated_at": ts,
                     "last_seen_at": ts,
                     "occurrence_count": int(existing.get("occurrence_count", 1)) + 1,
+                    "auto_select_option": existing.get("auto_select_option"),
+                    "auto_select_seconds": existing.get("auto_select_seconds"),
+                    "auto_select_at": existing.get("auto_select_at"),
+                    "auto_select_state": existing.get("auto_select_state") or "none",
+                    "auto_select_last_patched_at": existing.get("auto_select_last_patched_at"),
+                    "auto_select_meta": existing.get("auto_select_meta"),
                 }
             else:
                 selected_opt = clean_rec or (norm_options[0]["key"] if norm_options else None)
@@ -625,6 +835,12 @@ class DecisionInboxService:
                     "external_message_id": clean_ext_msg_id,
                     "reply_context": clean_reply_context,
                     "idempotency_key": None,
+                    "auto_select_option": armed_opt,
+                    "auto_select_seconds": armed_seconds,
+                    "auto_select_at": armed_at,
+                    "auto_select_state": armed_state,
+                    "auto_select_last_patched_at": None,
+                    "auto_select_meta": armed_meta,
                     "status": "pending",
                     "ttl_hours": float(ttl_hours),
                     "created_at": ts,
@@ -799,6 +1015,10 @@ class DecisionInboxService:
             reply_context=merged_reply_context or None,
             deliver_to_channel=False,
             require_all=req_all,
+            auto_select_after=card.get("auto_select_after"),
+            auto_select_disabled=bool(card.get("auto_select_disabled", False)),
+            from_who=card.get("from"),
+            has_visible_countdown_surface=_channel_has_visible_countdown_surface(clean_channel),
             now=now,
         )
 
@@ -864,12 +1084,18 @@ class DecisionInboxService:
                     "actor": "system_ttl",
                     "decided_at": ts,
                 }
+            updated_auto_state = (
+                "superseded"
+                if item.get("auto_select_state") == "armed"
+                else (item.get("auto_select_state") or "none")
+            )
             updated = {
                 **item,
                 "status": "expired",
                 "updated_at": ts,
                 "last_reversible_from_state": None,
                 "resolution": resolution,
+                "auto_select_state": updated_auto_state,
             }
             project_decision_inbox_item_dict(updated)
             saved = self._store.upsert(
@@ -944,6 +1170,31 @@ class DecisionInboxService:
             raise InvalidDecisionTransitionError(str(exc)) from exc
 
         clean_idem = (idempotency_key or "").strip() or None
+        cur_auto_state = str(item.get("auto_select_state") or "none")
+        next_auto_state = cur_auto_state
+        next_auto_meta = (
+            dict(item["auto_select_meta"])
+            if isinstance(item.get("auto_select_meta"), dict)
+            else None
+        )
+        if cur_auto_state == "armed":
+            if to_state == "snoozed":
+                # 搁置即暂停自动选；恢复待决或撤销搁置后严禁自动复活
+                next_auto_state = "cancelled"
+                next_auto_meta = {
+                    **(next_auto_meta or {}),
+                    "reason": "snoozed",
+                    "actor": actor,
+                    "cancelled_at": ts,
+                }
+            elif to_state in {"resolved", "rejected", "superseded", "expired"}:
+                next_auto_state = "superseded"
+                next_auto_meta = {
+                    **(next_auto_meta or {}),
+                    "reason": f"terminated_by_{action_verb}",
+                    "actor": actor,
+                    "terminated_at": ts,
+                }
         updated = {
             **item,
             "status": to_state,
@@ -952,6 +1203,8 @@ class DecisionInboxService:
             "resolution": resolution if resolution is not None else item.get("resolution"),
             "selected_opt": selected_opt if selected_opt is not None else item.get("selected_opt"),
             "idempotency_key": clean_idem if clean_idem is not None else item.get("idempotency_key"),
+            "auto_select_state": next_auto_state,
+            "auto_select_meta": next_auto_meta,
         }
         project_decision_inbox_item_dict(updated)
         outcome, saved = self._store.conditional_transition(
@@ -1236,6 +1489,175 @@ class DecisionInboxService:
             reversible_from=None,
             now=ts,
         )
+
+    def list_armed_auto_select(self) -> list[dict[str, Any]]:
+        """只读列出所有处于 pending + armed 倒计时状态的提案。"""
+        return self._store.list_armed_auto_select()
+
+    def record_auto_select_patched(self, proposal_id: str, patched_at: float) -> None:
+        """记录倒计时阶梯原地刷新时间戳。"""
+        self._store.update_auto_select_patched_at(proposal_id, patched_at)
+
+    def cancel_auto_select(
+        self,
+        proposal_id: str,
+        *,
+        actor: str = "human",
+        reason: str = "human_cancelled",
+        now: float | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """原子取消布防中的自动选倒计时（卡片保持 ``pending`` 可供人工手动拍板）。
+
+        返回 ``("cancelled", updated_item)`` 或 ``("already_inactive", current_item)``。
+        """
+        ts = float(now if now is not None else time.time())
+        item = self.get(proposal_id, now=ts)
+        if item["status"] != "pending" or item.get("auto_select_state") != "armed":
+            return "already_inactive", item
+        prev_meta = (
+            dict(item["auto_select_meta"])
+            if isinstance(item.get("auto_select_meta"), dict)
+            else {}
+        )
+        next_meta = {
+            **prev_meta,
+            "reason": reason,
+            "actor": actor,
+            "cancelled_at": ts,
+        }
+        outcome, saved = self._store.cas_cancel_auto_select(
+            proposal_id,
+            meta=next_meta,
+            updated_at=ts,
+            event_detail={"reason": reason, "actor": actor},
+        )
+        if outcome == "not_found" or saved is None:
+            raise DecisionNotFoundError(f"找不到决策提案：{proposal_id}")
+        if outcome == "conflict":
+            return "already_inactive", saved
+        return "cancelled", saved
+
+    def trigger_auto_select_if_due(
+        self,
+        proposal_id: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """到期检查并执行原子抢占自动选（含跨重启离线宽限窗安全退让与零伪造人类回执红线）。
+
+        返回值：
+        - ``("not_found", None)``：条目不存在；
+        - ``("inactive", item)``：非 ``pending + armed``；
+        - ``("not_due", item)``：尚未到达 ``auto_select_at``；
+        - ``("offline_cancelled", saved)``：超时超过 ``grace_window_seconds``，安全退回人工待决；
+        - ``("triggered", saved)``：原子 CAS 成功采纳可逆推荐项（主体 ``PrimarySchedulerRole``，无 ``HumanDecisionReceipt``）；
+        - ``("conflict", current)``：毫秒级并发下已被人类操作/取消抢先。
+        """
+        ts = float(now if now is not None else time.time())
+        item = self._store.get(proposal_id)
+        if item is None:
+            return "not_found", None
+        if item["status"] != "pending" or item.get("auto_select_state") != "armed":
+            return "inactive", item
+        due_at = item.get("auto_select_at")
+        if due_at is None:
+            return "inactive", item
+        if ts < float(due_at):
+            return "not_due", item
+
+        pol = load_auto_select_policy()
+        # 1. 跨重启/休眠宽限窗校验：离线超窗绝不突袭补执行，安全退回人工待决
+        if (ts - float(due_at)) > float(pol.grace_window_seconds):
+            status_out, saved = self.cancel_auto_select(
+                proposal_id,
+                actor="system_auto_select",
+                reason="offline_grace_exceeded",
+                now=ts,
+            )
+            if status_out == "cancelled":
+                return "offline_cancelled", saved
+            return "conflict", saved
+
+        # 2. 二次安全复核（防脏数据突破不可逆红线）
+        opt_key = str(item.get("auto_select_option") or item.get("recommended") or "").strip()
+        options = [o for o in (item.get("options") or []) if isinstance(o, dict)]
+        try:
+            validate_auto_select_request(
+                action_type=str(item.get("action_type") or ""),
+                options=options,
+                recommended=opt_key,
+                auto_select_after=int(item.get("auto_select_seconds") or pol.default_seconds),
+                irreversible=bool(item.get("irreversible")),
+                policy=pol,
+            )
+        except InvalidDecisionTransitionError:
+            _, saved = self.cancel_auto_select(
+                proposal_id,
+                actor="system_auto_select",
+                reason="safety_guard_aborted",
+                now=ts,
+            )
+            return "offline_cancelled", saved
+
+        # 3. 本体动作契约（发起主体严格为 PrimarySchedulerRole，绝不冒充 HumanPrincipal）
+        try:
+            self._exec_transition(
+                proposal_id=proposal_id,
+                from_state="pending",
+                to_state="resolved",
+                action_verb="resolve",
+                actor_principal="PrimarySchedulerRole",
+                irreversible=False,
+                prior_inbox_state="pending",
+            )
+        except ActionContractError:
+            return "conflict", self._store.get(proposal_id)
+
+        # 4. 构造不含 receipt_id 的系统自动选决议，并通过本体投影验证 receipt is None
+        resolution = {
+            "mode": "auto_select_countdown",
+            "choice": opt_key,
+            "choices": [opt_key],
+            "answer_text": None,
+            "note": None,
+            "actor": "system_auto_select",
+            "principal_kind": "system_auto_select",
+            "decided_at": ts,
+        }
+        prev_meta = (
+            dict(item["auto_select_meta"])
+            if isinstance(item.get("auto_select_meta"), dict)
+            else {}
+        )
+        next_meta = {
+            **prev_meta,
+            "triggered_at": ts,
+            "triggered_option": opt_key,
+        }
+        updated = {
+            **item,
+            "status": "resolved",
+            "auto_select_state": "triggered",
+            "selected_opt": opt_key,
+            "resolution": resolution,
+            "auto_select_meta": next_meta,
+            "last_reversible_from_state": None,
+            "updated_at": ts,
+        }
+        proj = project_decision_inbox_item_dict(updated)
+        if proj.receipt is not None:
+            raise InvalidDecisionTransitionError(
+                "系统倒计时自动选严禁生成 HumanDecisionReceipt。"
+            )
+
+        outcome, saved = self._store.cas_trigger_auto_select(
+            proposal_id,
+            updated_item=updated,
+            event_detail={"choice": opt_key, "mode": "auto_select_countdown"},
+        )
+        if outcome == "ok" and saved is not None:
+            return "triggered", saved
+        return "conflict", saved
 
     def supersede(
         self,

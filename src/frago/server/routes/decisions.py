@@ -24,17 +24,18 @@ from frago.decision_inbox import (
     DecisionNotFoundError,
     InvalidDecisionTransitionError,
     UndoNotAllowedError,
+    build_outbound_decision_card,
+    extract_decision_card_detail as extract_decision_card_detail,
     format_decision_answer,
     get_decision_inbox_service,
 )
-from frago.decision_inbox import (
-    extract_decision_card_detail as extract_decision_card_detail,
-)
+from frago.decision_inbox.feishu_card_builder import build_decision_card_2_0
 from frago.ontology import (
     DECISION_SESSION_WINDOW_DAYS,
     DECISION_SESSION_WINDOW_MS,
     DECISION_TAIL_SCAN_LIMIT,
     ProjectionValidationError,
+    channel_auto_supersedes_decision_cards,
     project_decision_inbox_queue,
 )
 from frago.server.routes.workbench import (
@@ -45,6 +46,7 @@ from frago.server.routes.workbench import (
 from frago.server.services import workbench_today
 from frago.server.services.channel_card_coordinator import (
     _dispatch_wakeup,
+    resolve_conv_key_for_session,
     trigger_patch_card_for_items,
 )
 from frago.server.websocket import broadcast_decision_inbox_update
@@ -367,6 +369,7 @@ def _synthesize_session_item(
     card_detail: dict[str, Any] | None,
     *,
     snoozed_record: dict[str, Any] | None,
+    channel_card_record: dict[str, Any] | None = None,
     now_sec: float,
     channel_cards: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -419,7 +422,6 @@ def _synthesize_session_item(
     summary = why or digest or title
     risk = "high" if irreversible else "medium"
     risk_label = "高危不可逆" if irreversible else "阻塞主线程"
-
     # 若在线影子记录或全部关联渠道卡处于 snoozed，沿用 snoozed 状态
     if snoozed_record is not None:
         status = str(snoozed_record["status"])
@@ -434,6 +436,7 @@ def _synthesize_session_item(
     channel_proposal_ids = [
         str(c["proposal_id"]) for c in (channel_cards or ()) if c.get("proposal_id")
     ]
+    countdown_src = channel_card_record or first_ch or snoozed_record or {}
 
     item: dict[str, Any] = {
         "proposal_id": f"{_SESSION_PREFIX}{sid}",
@@ -486,6 +489,10 @@ def _synthesize_session_item(
         "last_reversible_from_state": (
             snoozed_record.get("last_reversible_from_state") if snoozed_record else None
         ),
+        "auto_select_state": str(countdown_src.get("auto_select_state") or "none"),
+        "auto_select_option": countdown_src.get("auto_select_option"),
+        "auto_select_seconds": countdown_src.get("auto_select_seconds"),
+        "auto_select_at": countdown_src.get("auto_select_at"),
         "resolution": None,
     }
     if channel_proposal_ids:
@@ -586,6 +593,7 @@ async def _collect_all_items(*, window_days: float | None = None) -> list[dict[s
     snoozed_by_session: dict[str, dict[str, Any]] = {}
     active_channel_cards_by_sid: dict[str, list[dict[str, Any]]] = {}
     orphan_channel_cards_by_conv: dict[str, list[dict[str, Any]]] = {}
+    channel_card_by_session: dict[str, dict[str, Any]] = {}
     items: list[dict[str, Any]] = []
 
     for item in persisted_items:
@@ -612,6 +620,11 @@ async def _collect_all_items(*, window_days: float | None = None) -> list[dict[s
                     else item
                 )
                 active_channel_cards_by_sid.setdefault(resolved_sid, []).append(normalized_card)
+                prev_cc = channel_card_by_session.get(resolved_sid)
+                if prev_cc is None or float(normalized_card.get("created_at") or 0.0) > float(
+                    prev_cc.get("created_at") or 0.0
+                ):
+                    channel_card_by_session[resolved_sid] = normalized_card
             else:
                 group_key = conv_key or str(item["proposal_id"])
                 orphan_channel_cards_by_conv.setdefault(group_key, []).append(item)
@@ -677,8 +690,14 @@ async def _collect_all_items(*, window_days: float | None = None) -> list[dict[s
             sid = str(row["session_id"])
             matched_ch_cards = active_channel_cards_by_sid.pop(sid, [])
             if detail is None:
-                # 实查末尾已无未答卡，顺带清理同会话滞留的渠道旧卡防幽灵残留
+                # 实查末尾已无未答卡，仅清理允许自动替代的渠道旧卡；飞书持久化卡按 v1.5.174 保持待决
                 for stale_card in matched_ch_cards:
+                    if not channel_auto_supersedes_decision_cards(
+                        stale_card.get("channel"),
+                        conv_key=stale_card.get("conv_key"),
+                        source=stale_card.get("source"),
+                    ):
+                        continue
                     with contextlib.suppress(
                         DecisionInboxError, DecisionNotFoundError, InvalidDecisionTransitionError
                     ):
@@ -694,6 +713,7 @@ async def _collect_all_items(*, window_days: float | None = None) -> list[dict[s
                     row,
                     detail,
                     snoozed_record=snoozed_by_session.get(sid),
+                    channel_card_record=channel_card_by_session.get(sid),
                     now_sec=now_sec,
                     channel_cards=matched_ch_cards or None,
                 )
@@ -897,17 +917,19 @@ async def resolve_workbench_decision(
                 actor=body.actor,
                 idempotency_key=body.idempotency_key,
             )
+        conv_key = await asyncio.to_thread(resolve_conv_key_for_session, sid)
         superseded_cards = svc.supersede_pending_for_conv(
-            conv_key=item.get("conv_key"),
+            conv_key=conv_key or item.get("conv_key"),
             session_id=sid,
-            reason="WebUI 已批复同会话待决卡，旧卡自动失效",
+            reason="已在工作台批复同会话待决卡，本卡自动失效",
             actor="system",
         )
         if superseded_cards:
             trigger_patch_card_for_items(
                 superseded_cards,
                 status="superseded",
-                summary_text="WebUI 已批复同会话待决卡，旧卡已失效",
+                summary_text="已在工作台批复同会话待决卡，本卡自动失效",
+                source_surface="webui",
             )
         all_items = await _collect_all_items()
         counts = _compute_counts(all_items)
@@ -944,12 +966,17 @@ async def resolve_workbench_decision(
         answer_text=body.answer_text,
         note=body.note,
     )
-    trigger_patch_card_for_items([updated], status="answered", summary_text=canonical_answer)
+    trigger_patch_card_for_items(
+        [updated],
+        status="answered",
+        summary_text=canonical_answer,
+        source_surface="webui",
+    )
     if updated.get("conv_key") or updated.get("session_id"):
         superseded_others = svc.supersede_pending_for_conv(
             conv_key=updated.get("conv_key"),
             session_id=updated.get("session_id"),
-            reason="WebUI 已批复同会话决策，旧卡自动失效",
+            reason="同会话已有新决策，本卡自动失效",
             actor="system",
             exclude_proposal_id=proposal_id,
         )
@@ -957,7 +984,7 @@ async def resolve_workbench_decision(
             trigger_patch_card_for_items(
                 superseded_others,
                 status="superseded",
-                summary_text="WebUI 已批复同会话决策，旧卡已失效",
+                source_surface="new_decision",
             )
     if updated.get("conv_key"):
         await _dispatch_wakeup(updated, canonical_answer=canonical_answer)
@@ -989,17 +1016,19 @@ async def reject_workbench_decision(
         shadow = svc.store.find_active_by_dedup_key(proposal_id)
         if shadow is not None:
             svc.reject(shadow["proposal_id"], note=body.note, actor=body.actor)
+        conv_key = await asyncio.to_thread(resolve_conv_key_for_session, sid)
         superseded_cards = svc.supersede_pending_for_conv(
-            conv_key=item.get("conv_key"),
+            conv_key=conv_key or item.get("conv_key"),
             session_id=sid,
-            reason="WebUI 已驳回同会话待决卡，旧卡自动失效",
+            reason="已在工作台驳回同会话待决卡，本卡自动失效",
             actor="system",
         )
         if superseded_cards:
             trigger_patch_card_for_items(
                 superseded_cards,
                 status="superseded",
-                summary_text="WebUI 已驳回同会话待决卡，旧卡已失效",
+                summary_text="已在工作台驳回同会话待决卡，本卡自动失效",
+                source_surface="webui",
             )
         all_items = await _collect_all_items()
         counts = _compute_counts(all_items)
@@ -1021,12 +1050,17 @@ async def reject_workbench_decision(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     canonical_reject = format_decision_answer(updated, approved=False, note=body.note)
-    trigger_patch_card_for_items([updated], status="rejected", summary_text=canonical_reject)
+    trigger_patch_card_for_items(
+        [updated],
+        status="rejected",
+        summary_text=canonical_reject,
+        source_surface="webui",
+    )
     if updated.get("conv_key") or updated.get("session_id"):
         superseded_others = svc.supersede_pending_for_conv(
             conv_key=updated.get("conv_key"),
             session_id=updated.get("session_id"),
-            reason="WebUI 已驳回同会话决策，旧卡自动失效",
+            reason="已在工作台驳回同会话决策，本卡自动失效",
             actor="system",
             exclude_proposal_id=proposal_id,
         )
@@ -1034,7 +1068,7 @@ async def reject_workbench_decision(
             trigger_patch_card_for_items(
                 superseded_others,
                 status="superseded",
-                summary_text="WebUI 已驳回同会话决策，旧卡已失效",
+                source_surface="new_decision",
             )
     if updated.get("conv_key"):
         await _dispatch_wakeup(updated, canonical_answer=canonical_reject)
@@ -1084,19 +1118,55 @@ async def snooze_workbench_decision(
             )
         if shadow["status"] == "pending":
             shadow = svc.snooze(shadow["proposal_id"], actor=actor)
+        # 搁置在线会话时，如存在绑定的飞书布防倒计时卡，一并取消倒计时并原地撤除飞书倒计时条
+        conv_key = await asyncio.to_thread(resolve_conv_key_for_session, sid)
+        armed_cards: dict[str, dict[str, Any]] = {}
+        if conv_key:
+            for cc in svc.list_items(statuses=("pending", "snoozed"), conv_key=conv_key):
+                if cc.get("auto_select_state") == "armed":
+                    armed_cards[cc["proposal_id"]] = cc
+        for cc in svc.list_items(statuses=("pending", "snoozed"), session_id=sid):
+            if cc.get("auto_select_state") == "armed":
+                armed_cards[cc["proposal_id"]] = cc
+        for cc_id in armed_cards:
+            outcome, updated_cc = svc.cancel_auto_select(cc_id, actor=actor, reason="snoozed")
+            if outcome == "cancelled" and updated_cc.get("external_message_id"):
+                trigger_patch_card_for_items(
+                    [updated_cc],
+                    status="pending",
+                    card_json=build_decision_card_2_0(build_outbound_decision_card(updated_cc)),
+                )
         all_items = await _collect_all_items()
         counts = _compute_counts(all_items)
         await _emit_decision_inbox_update(
             counts, action="snooze", proposal_id=proposal_id, session_id=sid
         )
-        return {"item": {**item, "status": "snoozed"}, "counts": counts}
+        return {
+            "item": {
+                **item,
+                "status": "snoozed",
+                "auto_select_state": (
+                    "cancelled" if armed_cards else item.get("auto_select_state", "none")
+                ),
+            },
+            "counts": counts,
+        }
 
+    pre_item = svc.store.get(proposal_id)
+    was_armed = bool(pre_item and pre_item.get("auto_select_state") == "armed")
     try:
         updated = svc.snooze(proposal_id, actor=actor)
     except DecisionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (InvalidDecisionTransitionError, DecisionInboxError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if was_armed and updated.get("external_message_id"):
+        trigger_patch_card_for_items(
+            [updated],
+            status="pending",
+            card_json=build_decision_card_2_0(build_outbound_decision_card(updated)),
+        )
 
     all_items = await _collect_all_items()
     counts = _compute_counts(all_items)
@@ -1194,3 +1264,80 @@ async def undo_workbench_decision(
         session_id=updated.get("session_id"),
     )
     return {"item": updated, "counts": counts}
+
+
+@router.post("/workbench/decisions/{proposal_id}/cancel-auto-select")
+async def cancel_workbench_decision_auto_select(
+    proposal_id: str, body: TransitionDecisionBody | None = None
+) -> dict[str, Any]:
+    """取消指定决策项的倒计时自动选择，并原地刷新关联飞书卡片撤除倒计时条（保留待决状态）。"""
+    actor = body.actor if body else "human"
+    svc = get_decision_inbox_service()
+
+    if proposal_id.startswith(_SESSION_PREFIX):
+        sid = proposal_id[len(_SESSION_PREFIX) :]
+        conv_key = await asyncio.to_thread(resolve_conv_key_for_session, sid)
+        candidates: dict[str, dict[str, Any]] = {}
+        if conv_key:
+            for cc in svc.list_items(statuses=("pending", "snoozed"), conv_key=conv_key):
+                if cc.get("auto_select_state") == "armed":
+                    candidates[cc["proposal_id"]] = cc
+        for cc in svc.list_items(statuses=("pending", "snoozed"), session_id=sid):
+            if cc.get("auto_select_state") == "armed":
+                candidates[cc["proposal_id"]] = cc
+        if not candidates:
+            item = await _find_session_item(sid)
+            if item is None:
+                raise HTTPException(status_code=404, detail=f"未找到待决会话 {sid}")
+            all_items = await _collect_all_items()
+            counts = _compute_counts(all_items)
+            return {"item": item, "outcome": "already_inactive", "counts": counts}
+        cancelled_any = False
+        for cc_id in candidates:
+            outcome, updated_cc = svc.cancel_auto_select(
+                cc_id, actor=actor, reason="human_cancelled"
+            )
+            if outcome == "cancelled":
+                cancelled_any = True
+                if updated_cc.get("external_message_id"):
+                    trigger_patch_card_for_items(
+                        [updated_cc],
+                        status="pending",
+                        card_json=build_decision_card_2_0(
+                            build_outbound_decision_card(updated_cc)
+                        ),
+                    )
+        item = await _find_session_item(sid)
+        all_items = await _collect_all_items()
+        counts = _compute_counts(all_items)
+        await broadcast_decision_inbox_update(
+            counts, action="cancel_auto_select", proposal_id=proposal_id
+        )
+        return {
+            "item": item or {"proposal_id": proposal_id, "auto_select_state": "cancelled"},
+            "outcome": "cancelled" if cancelled_any else "already_inactive",
+            "counts": counts,
+        }
+
+    try:
+        outcome, updated = svc.cancel_auto_select(
+            proposal_id, actor=actor, reason="human_cancelled"
+        )
+    except DecisionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (InvalidDecisionTransitionError, DecisionInboxError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if outcome == "cancelled" and updated.get("external_message_id"):
+        trigger_patch_card_for_items(
+            [updated],
+            status="pending",
+            card_json=build_decision_card_2_0(build_outbound_decision_card(updated)),
+        )
+
+    all_items = await _collect_all_items()
+    counts = _compute_counts(all_items)
+    await broadcast_decision_inbox_update(
+        counts, action="cancel_auto_select", proposal_id=proposal_id
+    )
+    return {"item": updated, "outcome": outcome, "counts": counts}

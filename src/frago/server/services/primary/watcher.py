@@ -82,7 +82,7 @@ def _verdict_to_turn_completion(
         final_text=text,
         last_uuid=marker,
         session_id=native_sid or None,
-        tool_decision_cards=[],
+        tool_decision_cards=list(getattr(verdict, "tool_decision_cards", ()) or ()),
     )
 
 
@@ -169,7 +169,7 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
                 final_text=turn.text or "",
                 last_uuid=marker if turn.done else None,
                 session_id=native_sid or None,
-                tool_decision_cards=[],
+                tool_decision_cards=list(getattr(turn, "tool_decision_cards", ()) or ()),
             )
         verdict = adapter.probe_turn_completion(native_sid)
         if getattr(verdict, "unknown", False):
@@ -284,7 +284,7 @@ def watch_poll(
                 final_text=turn.text or "",
                 last_uuid=marker,
                 session_id=native_sid or None,
-                tool_decision_cards=[],
+                tool_decision_cards=list(getattr(turn, "tool_decision_cards", ()) or ()),
             )
         verdict = get_kernel_session_adapter("opencode").probe_turn_completion(native_sid)
         if getattr(verdict, "unknown", False):

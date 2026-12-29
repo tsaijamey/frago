@@ -463,7 +463,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 115
+        assert len(base_reg.classes) == 116
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -676,7 +676,7 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 115
+        assert len(reg.classes) == 116
         assert "ServerlessGistChannel" in reg.classes
         assert "ServerlessPeerRole" in reg.classes
         assert "ServerlessChannelState" in reg.classes
@@ -4646,6 +4646,112 @@ class TestOntologyV160ServerlessWhisperAdmission:
             _close(channel_id="c1", prior_state="closed")
         with pytest.raises(PreconditionViolationError):
             _close(channel_id="c1", prior_state="revoked")
+
+
+class TestOntologyV180FeishuDecisionCardE2E2:
+    """Ontology v1.8.0 governance checks for Feishu full-width decision cards & countdown auto-select."""
+
+    def test_v180_schema_auto_select_state_policy_and_feishu_capability_fields(self) -> None:
+        from frago.ontology import (
+            AUTO_SELECT_COUNTDOWN_STATES,
+            AUTO_SELECT_COUNTDOWN_TERMINAL_STATES,
+            is_legal_auto_select_transition,
+        )
+
+        insp = OntologyIntrospector()
+        assert insp.schema["ontology_version"] == "1.8.0"
+        assert insp.validate_schema_integrity() == []
+
+        auto_cls = insp.get_domain_class("AutoSelectCountdownState")
+        assert auto_cls is not None
+        assert auto_cls["rigidity"] == "~R"
+        assert set(auto_cls["allowed_values"]) == set(AUTO_SELECT_COUNTDOWN_STATES)
+        assert set(AUTO_SELECT_COUNTDOWN_TERMINAL_STATES) == {"triggered", "cancelled", "superseded"}
+        assert is_legal_auto_select_transition("none", "armed") is True
+        assert is_legal_auto_select_transition("armed", "triggered") is True
+        assert is_legal_auto_select_transition("armed", "cancelled") is True
+        assert is_legal_auto_select_transition("armed", "superseded") is True
+        # Terminal states must NEVER resurrect back to armed
+        assert is_legal_auto_select_transition("cancelled", "armed") is False
+        assert is_legal_auto_select_transition("triggered", "armed") is False
+        assert is_legal_auto_select_transition("superseded", "armed") is False
+
+        item_cls = insp.get_domain_class("DecisionInboxItem")
+        assert item_cls is not None
+        policy = item_cls.get("auto_select_policy")
+        assert isinstance(policy, dict)
+        assert policy["default_enabled"] is False
+        assert policy["default_seconds"] == 180
+        assert policy["min_seconds"] == 30
+        assert policy["max_seconds"] == 3600
+        assert policy["grace_window_seconds"] == 60
+        assert policy["allowed_action_types"] == ["single-choice"]
+        assert policy["require_recommended_reversible"] is True
+        assert policy["forbid_teammate_requests"] is True
+        assert policy["forbid_when_any_option_irreversible"] is True
+
+        cap_cls = insp.get_domain_class("ChannelRenderingCapability")
+        assert cap_cls is not None
+        feishu = cap_cls["channel_profiles"]["feishu"]
+        assert feishu["decision_card_width_mode"] == "fill"
+        assert feishu["decision_button_width"] == "fill"
+        assert feishu["decision_button_max_display_units"] == 32
+        assert feishu["supports_native_countdown"] is False
+        assert feishu["supports_local_datetime_tag"] is True
+        assert feishu["countdown_patch_milestones_seconds"] == [60, 30, 10]
+        assert feishu["countdown_patch_min_interval_seconds"] == 10
+
+    def test_v180_projector_forbids_human_decision_receipt_for_auto_select_countdown(self) -> None:
+        from frago.ontology import project_decision_inbox_item_dict
+
+        base = {
+            "proposal_id": "dec_auto_001",
+            "dedup_key": "channel:c1:m1",
+            "source": "channel_card",
+            "action_type": "single-choice",
+            "risk": "low",
+            "irreversible": False,
+            "title": "请选择默认分支策略",
+            "status": "resolved",
+            "created_at": 1700000000.0,
+            "updated_at": 1700000180.0,
+            "expires_at": 1700259200.0,
+            "auto_select_state": "triggered",
+            "auto_select_option": "A",
+            "auto_select_seconds": 180,
+            "auto_select_at": 1700000180.0,
+        }
+        auto_proj = project_decision_inbox_item_dict(
+            {
+                **base,
+                "resolution": {
+                    "mode": "auto_select_countdown",
+                    "choice": "A",
+                    "actor": "system_auto_select",
+                    "principal_kind": "system_auto_select",
+                    "decided_at": 1700000180.0,
+                },
+            }
+        )
+        assert auto_proj.receipt is None
+        assert auto_proj.auto_select_state is not None
+        assert auto_proj.auto_select_state.value == "triggered"
+
+        human_proj = project_decision_inbox_item_dict(
+            {
+                **base,
+                "auto_select_state": "superseded",
+                "resolution": {
+                    "mode": "human_approve",
+                    "choice": "A",
+                    "actor": "human",
+                    "decided_at": 1700000050.0,
+                },
+            }
+        )
+        assert human_proj.receipt is not None
+        assert human_proj.receipt.artifact_uri.startswith("answer://")
+
 
 
 

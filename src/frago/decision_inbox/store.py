@@ -69,7 +69,13 @@ CREATE TABLE IF NOT EXISTS proposals (
     channel TEXT,
     external_message_id TEXT,
     reply_context_json TEXT,
-    idempotency_key TEXT
+    idempotency_key TEXT,
+    auto_select_option TEXT,
+    auto_select_seconds INTEGER,
+    auto_select_at REAL,
+    auto_select_state TEXT NOT NULL DEFAULT 'none',
+    auto_select_last_patched_at REAL,
+    auto_select_meta_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
@@ -84,16 +90,23 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("external_message_id", "TEXT"),
     ("reply_context_json", "TEXT"),
     ("idempotency_key", "TEXT"),
+    ("auto_select_option", "TEXT"),
+    ("auto_select_seconds", "INTEGER"),
+    ("auto_select_at", "REAL"),
+    ("auto_select_state", "TEXT NOT NULL DEFAULT 'none'"),
+    ("auto_select_last_patched_at", "REAL"),
+    ("auto_select_meta_json", "TEXT"),
 )
 
 _POST_MIGRATION_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_proposals_conv ON proposals(conv_key, status);
 CREATE INDEX IF NOT EXISTS idx_proposals_idem ON proposals(idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_proposals_auto_select ON proposals(status, auto_select_state, auto_select_at);
 """
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    """使用 ``PRAGMA table_info`` 幂等补齐新增渠道列与索引，平滑升级旧库。"""
+    """使用 ``PRAGMA table_info`` 幂等补齐新增渠道/倒计时列与索引，平滑升级旧库。"""
     rows = conn.execute("PRAGMA table_info(proposals)").fetchall()
     if not rows:
         return
@@ -111,6 +124,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         changed
         or "idx_proposals_conv" not in existing_indexes
         or "idx_proposals_idem" not in existing_indexes
+        or "idx_proposals_auto_select" not in existing_indexes
     ):
         conn.executescript(_POST_MIGRATION_INDEX_SQL)
         conn.commit()
@@ -145,6 +159,16 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
                 reply_context = parsed_rc
         except json.JSONDecodeError:
             reply_context = None
+
+    auto_meta: dict[str, Any] | None = None
+    am_raw = row["auto_select_meta_json"] if "auto_select_meta_json" in row_keys else None
+    if am_raw:
+        try:
+            parsed_am = json.loads(am_raw)
+            if isinstance(parsed_am, dict):
+                auto_meta = parsed_am
+        except json.JSONDecodeError:
+            auto_meta = None
 
     return {
         "proposal_id": str(row["proposal_id"]),
@@ -181,6 +205,31 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "idempotency_key": (
             row["idempotency_key"] if "idempotency_key" in row_keys else None
         ),
+        "auto_select_option": (
+            row["auto_select_option"] if "auto_select_option" in row_keys else None
+        ),
+        "auto_select_seconds": (
+            int(row["auto_select_seconds"])
+            if "auto_select_seconds" in row_keys and row["auto_select_seconds"] is not None
+            else None
+        ),
+        "auto_select_at": (
+            float(row["auto_select_at"])
+            if "auto_select_at" in row_keys and row["auto_select_at"] is not None
+            else None
+        ),
+        "auto_select_state": (
+            str(row["auto_select_state"] or "none")
+            if "auto_select_state" in row_keys
+            else "none"
+        ),
+        "auto_select_last_patched_at": (
+            float(row["auto_select_last_patched_at"])
+            if "auto_select_last_patched_at" in row_keys
+            and row["auto_select_last_patched_at"] is not None
+            else None
+        ),
+        "auto_select_meta": auto_meta,
         "status": str(row["status"]),
         "ttl_hours": float(row["ttl_hours"]),
         "created_at": float(row["created_at"]),
@@ -516,7 +565,9 @@ class DecisionInboxStore:
                         expires_at, occurrence_count, last_reversible_from_state,
                         resolution_json, schedule_notified_at,
                         conv_key, channel, external_message_id,
-                        reply_context_json, idempotency_key
+                        reply_context_json, idempotency_key,
+                        auto_select_option, auto_select_seconds, auto_select_at,
+                        auto_select_state, auto_select_last_patched_at, auto_select_meta_json
                     ) VALUES (
                         :proposal_id, :dedup_key, :source, :source_label, :action_type,
                         :risk, :risk_label, :irreversible, :title, :summary, :why,
@@ -528,7 +579,9 @@ class DecisionInboxStore:
                         :expires_at, :occurrence_count, :last_reversible_from_state,
                         :resolution_json, :schedule_notified_at,
                         :conv_key, :channel, :external_message_id,
-                        :reply_context_json, :idempotency_key
+                        :reply_context_json, :idempotency_key,
+                        :auto_select_option, :auto_select_seconds, :auto_select_at,
+                        :auto_select_state, :auto_select_last_patched_at, :auto_select_meta_json
                     )
                     ON CONFLICT(proposal_id) DO UPDATE SET
                         dedup_key=excluded.dedup_key,
@@ -568,7 +621,13 @@ class DecisionInboxStore:
                         channel=excluded.channel,
                         external_message_id=excluded.external_message_id,
                         reply_context_json=excluded.reply_context_json,
-                        idempotency_key=excluded.idempotency_key
+                        idempotency_key=excluded.idempotency_key,
+                        auto_select_option=excluded.auto_select_option,
+                        auto_select_seconds=excluded.auto_select_seconds,
+                        auto_select_at=excluded.auto_select_at,
+                        auto_select_state=excluded.auto_select_state,
+                        auto_select_last_patched_at=excluded.auto_select_last_patched_at,
+                        auto_select_meta_json=excluded.auto_select_meta_json
                     """,
                     {
                         "proposal_id": item["proposal_id"],
@@ -619,6 +678,28 @@ class DecisionInboxStore:
                             else None
                         ),
                         "idempotency_key": item.get("idempotency_key"),
+                        "auto_select_option": item.get("auto_select_option"),
+                        "auto_select_seconds": (
+                            int(item["auto_select_seconds"])
+                            if item.get("auto_select_seconds") is not None
+                            else None
+                        ),
+                        "auto_select_at": (
+                            float(item["auto_select_at"])
+                            if item.get("auto_select_at") is not None
+                            else None
+                        ),
+                        "auto_select_state": str(item.get("auto_select_state") or "none"),
+                        "auto_select_last_patched_at": (
+                            float(item["auto_select_last_patched_at"])
+                            if item.get("auto_select_last_patched_at") is not None
+                            else None
+                        ),
+                        "auto_select_meta_json": (
+                            json.dumps(item["auto_select_meta"], ensure_ascii=False)
+                            if isinstance(item.get("auto_select_meta"), dict)
+                            else None
+                        ),
                     },
                 )
                 conn.commit()
@@ -761,6 +842,11 @@ class DecisionInboxStore:
                     if updated_item.get("resolution") is not None
                     else None
                 )
+                meta_json = (
+                    json.dumps(updated_item["auto_select_meta"], ensure_ascii=False)
+                    if isinstance(updated_item.get("auto_select_meta"), dict)
+                    else None
+                )
                 cursor = conn.execute(
                     """
                     UPDATE proposals
@@ -769,7 +855,9 @@ class DecisionInboxStore:
                         last_reversible_from_state = ?,
                         resolution_json = ?,
                         selected_opt = ?,
-                        idempotency_key = ?
+                        idempotency_key = ?,
+                        auto_select_state = ?,
+                        auto_select_meta_json = ?
                     WHERE proposal_id = ? AND status = ?
                     """,
                     (
@@ -779,6 +867,8 @@ class DecisionInboxStore:
                         res_json,
                         updated_item.get("selected_opt"),
                         updated_item.get("idempotency_key"),
+                        str(updated_item.get("auto_select_state") or "none"),
+                        meta_json,
                         proposal_id,
                         expected_status,
                     ),
@@ -975,6 +1065,191 @@ class DecisionInboxStore:
             bool(progress["all_signed"]),
             progress,
         )
+
+    def list_armed_auto_select(self) -> list[dict[str, Any]]:
+        """O(1) 索引查询所有处于待决且已布防自动选倒计时的提案。"""
+        with self._lock:
+            conn = self._connect_existing()
+            if conn is None:
+                return []
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM proposals
+                    WHERE status = 'pending' AND auto_select_state = 'armed'
+                    ORDER BY auto_select_at ASC, created_at ASC
+                    """
+                ).fetchall()
+                return [_row_to_dict(r) for r in rows]
+            except sqlite3.OperationalError:
+                return []
+            finally:
+                conn.close()
+
+    def cas_cancel_auto_select(
+        self,
+        proposal_id: str,
+        *,
+        meta: dict[str, Any],
+        updated_at: float,
+        event_detail: dict[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """原子 CAS 取消布防中的自动选倒计时（保持原 status 不变）。"""
+        with self._lock:
+            conn = self._connect_existing()
+            if conn is None:
+                return "not_found", None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM proposals WHERE proposal_id = ?",
+                    (proposal_id,),
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return "not_found", None
+                cur = _row_to_dict(row)
+                if cur["status"] != "pending" or cur.get("auto_select_state") != "armed":
+                    conn.rollback()
+                    return "conflict", cur
+                cursor = conn.execute(
+                    """
+                    UPDATE proposals
+                    SET auto_select_state = 'cancelled',
+                        auto_select_meta_json = ?,
+                        updated_at = ?
+                    WHERE proposal_id = ? AND status = 'pending' AND auto_select_state = 'armed'
+                    """,
+                    (
+                        json.dumps(meta, ensure_ascii=False),
+                        float(updated_at),
+                        proposal_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    latest = conn.execute(
+                        "SELECT * FROM proposals WHERE proposal_id = ?",
+                        (proposal_id,),
+                    ).fetchone()
+                    return "conflict", (_row_to_dict(latest) if latest is not None else None)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        self.append_event(
+            {
+                "event_type": "proposal_auto_select_cancelled",
+                "proposal_id": proposal_id,
+                "status": "pending",
+                "auto_select_state": "cancelled",
+                **(event_detail or {}),
+            }
+        )
+        return "ok", self.get(proposal_id)
+
+    def cas_trigger_auto_select(
+        self,
+        proposal_id: str,
+        *,
+        updated_item: dict[str, Any],
+        event_detail: dict[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """原子 CAS 到期抢占：仅当 ``status='pending' AND auto_select_state='armed'`` 时提交自动选。"""
+        with self._lock:
+            conn = self._connect_existing()
+            if conn is None:
+                return "not_found", None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM proposals WHERE proposal_id = ?",
+                    (proposal_id,),
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return "not_found", None
+                cur = _row_to_dict(row)
+                if cur["status"] != "pending" or cur.get("auto_select_state") != "armed":
+                    conn.rollback()
+                    return "conflict", cur
+                res_json = (
+                    json.dumps(updated_item["resolution"], ensure_ascii=False)
+                    if updated_item.get("resolution") is not None
+                    else None
+                )
+                meta_json = (
+                    json.dumps(updated_item["auto_select_meta"], ensure_ascii=False)
+                    if isinstance(updated_item.get("auto_select_meta"), dict)
+                    else None
+                )
+                cursor = conn.execute(
+                    """
+                    UPDATE proposals
+                    SET status = 'resolved',
+                        auto_select_state = 'triggered',
+                        selected_opt = ?,
+                        resolution_json = ?,
+                        auto_select_meta_json = ?,
+                        last_reversible_from_state = NULL,
+                        updated_at = ?
+                    WHERE proposal_id = ? AND status = 'pending' AND auto_select_state = 'armed'
+                    """,
+                    (
+                        updated_item.get("selected_opt"),
+                        res_json,
+                        meta_json,
+                        float(updated_item["updated_at"]),
+                        proposal_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    latest = conn.execute(
+                        "SELECT * FROM proposals WHERE proposal_id = ?",
+                        (proposal_id,),
+                    ).fetchone()
+                    return "conflict", (_row_to_dict(latest) if latest is not None else None)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        self.append_event(
+            {
+                "event_type": "proposal_auto_select_triggered",
+                "proposal_id": proposal_id,
+                "dedup_key": updated_item["dedup_key"],
+                "status": "resolved",
+                "auto_select_state": "triggered",
+                **(event_detail or {}),
+            }
+        )
+        return "ok", self.get(proposal_id)
+
+    def update_auto_select_patched_at(self, proposal_id: str, patched_at: float) -> None:
+        """记录渠道倒计时卡片上次阶梯原地刷新时间戳。"""
+        with self._lock:
+            conn = self._connect_existing()
+            if conn is None:
+                return
+            try:
+                conn.execute(
+                    """
+                    UPDATE proposals
+                    SET auto_select_last_patched_at = ?
+                    WHERE proposal_id = ?
+                    """,
+                    (float(patched_at), proposal_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
     def mark_schedule_notified(self, proposal_ids: list[str], notified_at: float) -> None:
         if not proposal_ids:

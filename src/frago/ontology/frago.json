@@ -567,15 +567,51 @@
           "is_navigable_session",
           "employee_avatar"
         ],
+        "core_fields": [
+          "proposal_id",
+          "dedup_key",
+          "source",
+          "action_type",
+          "risk",
+          "irreversible",
+          "title",
+          "options",
+          "recommended",
+          "status",
+          "ttl_hours",
+          "created_at",
+          "expires_at",
+          "auto_select_option",
+          "auto_select_seconds",
+          "auto_select_at",
+          "auto_select_state",
+          "auto_select_last_patched_at",
+          "auto_select_meta"
+        ],
+        "auto_select_policy": {
+          "allowed_action_types": [
+            "single-choice"
+          ],
+          "min_seconds": 30,
+          "max_seconds": 3600,
+          "default_seconds": 180,
+          "default_enabled": false,
+          "grace_window_seconds": 60,
+          "require_recommended_reversible": true,
+          "forbid_teammate_requests": true,
+          "forbid_when_any_option_irreversible": true
+        },
         "current_code_locations": [
           "src/frago/decision_inbox/store.py",
           "src/frago/decision_inbox/service.py",
+          "src/frago/cli/ask_commands.py",
           "src/frago/cli/propose_commands.py",
           "src/frago/server/routes/decisions.py",
           "src/frago/ontology/projectors.py#project_decision_inbox_item_dict",
-          "src/frago/ontology/projectors.py#project_decision_inbox_queue"
+          "src/frago/ontology/projectors.py#project_decision_inbox_queue",
+          "src/frago/server/services/channel_card_coordinator.py"
         ],
-        "description": "统一决策收件箱中的待拍板资源实体（由 frago app propose 创建、外部渠道外发 channel_card 登记或在线会话末轮未答交互卡聚合）：以 proposal_id 为全局稳定唯一身份，承载 dedup_key、风险等级、不可逆标记、影响范围、证据摘要、推荐项、真实卡片发起时间（card_created_at）、最早未答卡记录 ID（card_record_id）、单会话合并未答卡计数（pending_card_count）与可进会话标记（is_navigable_session）；在线会话与外部渠道 channel_card 按 session_id 严格去重，单会话单轮连发多张未答卡合并为 1 条并以最早未答卡落盘时间为时间锚点，已停会话默认纳入近 7 天窗口且尾轮扫描深度统一收口至 200 条；与 SessionLifecycleState 协同遵循 Tier-1（status == 'running'）严格压制 Tier-2（need_decision）的唯一口径；运行态由 DecisionInboxState 承载。"
+        "description": "统一决策收件箱中的提案与跨端交互卡资源实体（由 frago app propose 创建、外部渠道外发 channel_card 登记或在线会话末轮未答交互卡聚合）：以 proposal_id 为全局稳定唯一身份，承载 dedup_key、风险等级、不可逆标记、影响范围、证据摘要、推荐项、TTL 过期契约、真实卡片发起时间（card_created_at）、最早未答卡记录 ID（card_record_id）、单会话合并未答卡计数（pending_card_count）、可进会话标记（is_navigable_session）及受 auto_select_policy 治理的可见倒计时自动选字段（auto_select_option / auto_select_seconds / auto_select_at / auto_select_state / auto_select_last_patched_at / auto_select_meta）；主运行态由 DecisionInboxState 承载，倒计时运行态由 AutoSelectCountdownState 承载。"
       },
       {
         "class_id": "ChannelConversationUnit",
@@ -889,7 +925,18 @@
               "orange",
               "red",
               "grey"
-            ]
+            ],
+            "decision_card_width_mode": "fill",
+            "decision_button_width": "fill",
+            "decision_button_max_display_units": 32,
+            "supports_native_countdown": false,
+            "supports_local_datetime_tag": true,
+            "countdown_patch_milestones_seconds": [
+              60,
+              30,
+              10
+            ],
+            "countdown_patch_min_interval_seconds": 10
           },
           "default": {
             "supported_formats": [
@@ -1281,7 +1328,44 @@
           "src/frago/decision_inbox/service.py",
           "src/frago/ontology/projectors.py#DECISION_INBOX_STATES"
         ],
-        "description": "统一决策收件箱条目与待拍板过程的状态（pending 待决、snoozed 已搁置、resolved 已拍板通过、rejected 已驳回、expired 超期保守收口、superseded 被取代）。合法可逆撤销边仅限 pending ↔ snoozed；其余终态不可伪撤销。"
+        "description": "统一决策收件箱条目与待拍板过程的状态（pending 待决、snoozed 已搁置、resolved 已拍板通过或系统倒计时自动采纳、rejected 已驳回、expired 超期保守收口、superseded 被取代）。合法可逆撤销边仅限 pending ↔ snoozed；其余终态不可伪撤销。"
+      },
+      {
+        "class_id": "AutoSelectCountdownState",
+        "pillar": "1. 会话伴侣 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "PendingDecisionProcess | DecisionInboxItem",
+        "allowed_values": [
+          "none",
+          "armed",
+          "cancelled",
+          "triggered",
+          "superseded"
+        ],
+        "legal_transitions": [
+          [
+            "none",
+            "armed"
+          ],
+          [
+            "armed",
+            "cancelled"
+          ],
+          [
+            "armed",
+            "triggered"
+          ],
+          [
+            "armed",
+            "superseded"
+          ]
+        ],
+        "current_code_locations": [
+          "src/frago/decision_inbox/service.py",
+          "src/frago/ontology/projectors.py#AUTO_SELECT_COUNTDOWN_STATES",
+          "src/frago/server/services/channel_card_coordinator.py"
+        ],
+        "description": "可逆单选推荐决策卡的可见倒计时自动选运行态（none 未启用、armed 倒计时布防中、cancelled 已被人类取消/搁置/离线超宽限窗退让、triggered 到期由 PrimarySchedulerRole 原子抢占自动采纳推荐项、superseded 到期前已被人类手选/驳回/续聊替代）。进入 cancelled/triggered/superseded 后严禁逆转复活回 armed；snooze 后恢复待决或撤销搁置必须保持 cancelled。"
       },
       {
         "class_id": "HarnessSubscriptionState",
@@ -4064,11 +4148,13 @@
           "Caller MUST inject prior_inbox_state read from persisted store; it MUST match from_state and not be terminal."
         ],
         "postconditions": [
-          "PendingDecisionProcess exhibits DecisionInboxState == to_state."
+          "PendingDecisionProcess exhibits DecisionInboxState == to_state.",
+          "HumanDecisionReceipt is produced ONLY when actor_principal == HumanPrincipal and action_verb in {'resolve', 'reject'}; system countdown auto-select (PrimarySchedulerRole) NEVER issues HumanDecisionReceipt."
         ],
         "invariants": [
           "Terminal states (resolved, rejected, expired, superseded) NEVER transition to another state.",
-          "Undo is ONLY permitted on reversible pending <-> snoozed transitions, NEVER on committed terminal states."
+          "Undo is ONLY permitted on reversible pending <-> snoozed transitions, NEVER on committed terminal states.",
+          "PrimarySchedulerRole auto_select_countdown NEVER impersonates HumanPrincipal or generates HumanDecisionReceipt."
         ],
         "side_effects": {
           "mutates": [

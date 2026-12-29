@@ -13,12 +13,16 @@ from frago.decision_inbox.card_parser import (
     _first_line,
     card_in,
     extract_decision_card_detail,
+    extract_tool_decision_card_if_valid,
     format_decision_answer,
+    is_frago_ask_command,
+    parse_human_answer_text,
     render_decision_card_fallback_text,
     split_text_and_decision_card,
 )
 from frago.decision_inbox.service import (
     DEFAULT_TTL_HOURS,
+    AutoSelectPolicySpec,
     DecisionConflictError,
     DecisionInboxError,
     DecisionInboxService,
@@ -27,9 +31,12 @@ from frago.decision_inbox.service import (
     UndoNotAllowedError,
     build_dedup_key,
     build_outbound_decision_card,
+    clear_auto_select_policy_cache,
     get_channel_delivery_hook,
     get_decision_inbox_service,
+    load_auto_select_policy,
     register_channel_delivery_hook,
+    validate_auto_select_request,
 )
 from frago.decision_inbox.store import (
     CountersignRecordResult,
@@ -39,6 +46,7 @@ from frago.decision_inbox.store import (
 )
 
 __all__ = [
+    "AutoSelectPolicySpec",
     "DEFAULT_TTL_HOURS",
     "CountersignRecordResult",
     "DecisionConflictError",
@@ -54,13 +62,19 @@ __all__ = [
     "build_dedup_key",
     "build_outbound_decision_card",
     "card_in",
+    "clear_auto_select_policy_cache",
     "compute_countersign_progress",
     "extract_decision_card_detail",
+    "extract_tool_decision_card_if_valid",
     "format_decision_answer",
     "get_channel_delivery_hook",
     "get_decision_inbox_service",
+    "is_frago_ask_command",
+    "load_auto_select_policy",
+    "parse_human_answer_text",
     "register_channel_delivery_hook",
     "render_decision_card_fallback_text",
     "resolve_decision_inbox_dir",
     "split_text_and_decision_card",
+    "validate_auto_select_request",
 ]

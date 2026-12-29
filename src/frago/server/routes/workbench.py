@@ -279,8 +279,10 @@ async def _invalidate_caches_after_send(
     runtime_patch: Mapping[str, Any] | None = None,
     broadcast_session_updated: bool = False,
     session_updated_reason: str | None = None,
+    reply_text: str | None = None,
+    is_decision_answer: bool = False,
 ) -> None:
-    """发信或答复决策卡成功落盘/派发后，主动失效三层短缓存、原地覆写列表运行态、作废渠道/影子旧卡并实时广播状态更新。"""
+    """发信或答复决策卡成功落盘/派发后，主动失效三层短缓存、原地覆写列表运行态、同步外部渠道卡并实时广播状态更新。"""
     clean_sids: list[str] = []
     for raw_sid in session_ids:
         s = str(raw_sid or "").strip()
@@ -314,6 +316,26 @@ async def _invalidate_caches_after_send(
 
         invalidate_employee_usage_cache(emp_id)
 
+    if clean_sids and reply_text is not None and (is_decision_answer or is_card_answer):
+        from frago.server.services.channel_card_coordinator import (
+            sync_external_cards_after_session_reply,
+        )
+
+        for s in clean_sids:
+            try:
+                await sync_external_cards_after_session_reply(
+                    s,
+                    text=reply_text,
+                    is_decision_answer=True,
+                    actor="webui",
+                )
+            except Exception:  # noqa: BLE001 — 非致命同步，绝不阻塞主发信返回
+                logger.warning(
+                    "sync_external_cards_after_session_reply failed for sid=%s",
+                    s,
+                    exc_info=True,
+                )
+
     superseded_cards: list[dict[str, Any]] = []
     if clean_sids:
         try:
@@ -343,6 +365,7 @@ async def _invalidate_caches_after_send(
 
     should_broadcast = bool(
         is_card_answer
+        or is_decision_answer
         or superseded_cards
         or any(flag is not False for flag in cached_card_flags)
     )
@@ -4934,6 +4957,11 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
                 },
                 broadcast_session_updated=True,
                 session_updated_reason="session_reply",
+                reply_text=request.text,
+                is_decision_answer=(
+                    decision_claim is not None
+                    or request.text.lstrip().startswith("【answer】")
+                ),
             )
             return {
                 "sid": dispatch_res["session_id"],
@@ -5096,6 +5124,11 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             (sid, resolved_sid),
             is_card_answer=(decision_claim is not None),
             decision_action="session_reply",
+            reply_text=request.text,
+            is_decision_answer=(
+                decision_claim is not None
+                or request.text.lstrip().startswith("【answer】")
+            ),
         )
         return {
             "sid": sid,
@@ -5117,6 +5150,11 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         (sid, resolved_sid),
         is_card_answer=(decision_claim is not None),
         decision_action="session_reply",
+        reply_text=request.text,
+        is_decision_answer=(
+            decision_claim is not None
+            or request.text.lstrip().startswith("【answer】")
+        ),
         runtime_patch=post_patch,
         broadcast_session_updated=True,
         session_updated_reason=(
@@ -5321,6 +5359,11 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         },
         broadcast_session_updated=True,
         session_updated_reason="session_interrupt_reply",
+        reply_text=request.text,
+        is_decision_answer=(
+            decision_claim is not None
+            or request.text.lstrip().startswith("【answer】")
+        ),
     )
     return {
         "sid": sid,

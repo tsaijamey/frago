@@ -26,6 +26,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import unicodedata
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -2047,15 +2050,116 @@ def build_rich_post(
     return payload
 
 
-def _option_label(opt: dict) -> str:
+# 飞书决策卡满宽布局与按钮防截断基线（与 src/frago/ontology/frago.json
+# ChannelRenderingCapability.channel_profiles.feishu 保持单真源一致）
+DECISION_CARD_WIDTH_MODE = "fill"
+DECISION_BUTTON_WIDTH = "fill"
+DECISION_BUTTON_MAX_DISPLAY_UNITS = 32
+_FROZEN_ANSWER_PREFIX_RE = re.compile(r"^\s*【answer】\s*")
+_FROZEN_OPEN_ID_RE = re.compile(r"\bou_[0-9a-zA-Z]{8,}\b")
+
+
+def _char_display_units(ch: str) -> int:
+    if not ch:
+        return 0
+    cp = ord(ch)
+    if cp < 128:
+        return 1
+    eaw = unicodedata.east_asian_width(ch)
+    if eaw in ("W", "F", "A"):
+        return 2
+    if cp >= 0x2600:
+        return 2
+    return 1
+
+
+def _display_units(text: str) -> int:
+    return sum(_char_display_units(ch) for ch in str(text or ""))
+
+
+def _truncate_display_units(text: str, max_units: int = DECISION_BUTTON_MAX_DISPLAY_UNITS) -> str:
+    s = str(text or "").strip()
+    if max_units <= 0 or not s:
+        return ""
+    if _display_units(s) <= max_units:
+        return s
+    ellipsis = "…"
+    budget = max(0, max_units - _char_display_units(ellipsis))
+    out: list[str] = []
+    used = 0
+    for ch in s:
+        u = _char_display_units(ch)
+        if used + u > budget:
+            break
+        out.append(ch)
+        used += u
+    return "".join(out).rstrip() + ellipsis
+
+
+def _format_option_core(key: str, label: str) -> str:
+    k = str(key or "").strip()
+    lbl = str(label or "").strip()
+    if k and lbl:
+        if k == lbl:
+            return k
+        return f"{k} · {lbl}"
+    return k or lbl
+
+
+def _option_label(opt: dict, *, max_units: int = DECISION_BUTTON_MAX_DISPLAY_UNITS) -> str:
+    """方案 3A 按钮/下拉文案：三档前缀（⚠ / ★ / 无）+ KEY == label 去重 + 32 视觉单位收敛。"""
     key = str(opt.get("key") or "").strip()
     label = str(opt.get("label") or key).strip()
-    prefix = "[推荐] " if opt.get("recommended") else ""
-    return f"{prefix}{key} · {label}" if key else f"{prefix}{label}"
+    irreversible = opt.get("reversible") is False
+    recommended = bool(opt.get("recommended"))
+    if irreversible:
+        prefix = "⚠ "
+    elif recommended:
+        prefix = "★ "
+    else:
+        prefix = ""
+
+    if not key or key == label:
+        return _truncate_display_units(f"{prefix}{key or label}", max_units)
+
+    head = f"{prefix}{key} · "
+    full = f"{head}{label}"
+    if _display_units(full) <= max_units:
+        return full
+
+    rem_budget = max_units - _display_units(head)
+    if rem_budget <= _char_display_units("…"):
+        return _truncate_display_units(full, max_units)
+    return head + _truncate_display_units(label, rem_budget)
 
 
-def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
-    """将结构化 decision_card 构造为飞书 Card JSON 2.0 载荷（契约 §3.2）。"""
+def _format_remaining_phrase_zh(remaining_seconds: float) -> str:
+    sec = max(0.0, float(remaining_seconds))
+    if sec >= 3570:
+        return f"约 {max(1, int(round(sec / 3600.0)))} 小时"
+    if sec > 90:
+        return f"约 {max(2, int(round(sec / 60.0)))} 分钟"
+    if sec > 45:
+        return "约 1 分钟"
+    if sec > 15:
+        rounded = max(20, int(round(sec / 10.0) * 10))
+        return f"约 {rounded} 秒"
+    return f"最后 {max(1, int(round(sec)))} 秒"
+
+
+def _sanitize_frozen_copy(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = _FROZEN_ANSWER_PREFIX_RE.sub("", s)
+    s = _FROZEN_OPEN_ID_RE.sub("", s)
+    s = re.sub(r"(?i)\bWebUI\b", "工作台", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
+
+
+def build_decision_card_2_0(card: dict, intro_text: str = "", *, now: float | None = None) -> dict:
+    """将结构化 decision_card 构造为满宽、方案 3A 防截断且支持倒计时自动选的飞书 Card JSON 2.0 载荷。"""
     if not isinstance(card, dict):
         raise ValueError("decision_card 必须是对象")
 
@@ -2071,10 +2175,11 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
     from_who = str(card.get("from") or "").strip()
     request_text = str(card.get("request") or "").strip()
     changes_raw = card.get("changes")
-    if isinstance(changes_raw, list):
-        changes = "；".join(str(c).strip() for c in changes_raw if str(c).strip())
-    else:
-        changes = str(changes_raw or "").strip()
+    changes = (
+        "；".join(str(c).strip() for c in changes_raw if str(c).strip())
+        if isinstance(changes_raw, list)
+        else str(changes_raw or "").strip()
+    )
     draft = str(card.get("draft") or "")
     suggestions = [str(s).strip() for s in (card.get("suggestions") or []) if str(s).strip()]
     multi = bool(card.get("multi", False))
@@ -2137,9 +2242,27 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
             cs_lines.append("每位指定成员各自提交一次；全员确认后卡片自动锁定。")
             countersign_block_md = "\n".join(cs_lines)
 
-    title_text = str(card.get("title") or "").strip() or (
-        "请确认（含不可撤回操作）" if has_irreversible else "需要你的决策确认"
+    auto_state = str(card.get("auto_select_state") or "none").strip()
+    auto_at = card.get("auto_select_at")
+    auto_opt_key = str(card.get("auto_select_option") or card.get("recommended") or "").strip()
+    auto_meta = card.get("auto_select_meta") if isinstance(card.get("auto_select_meta"), dict) else {}
+    ts_now = float(now if now is not None else time.time())
+    is_countdown_armed = (
+        auto_state == "armed"
+        and auto_at is not None
+        and not has_irreversible
+        and card_type == "single-choice"
+        and bool(auto_opt_key)
     )
+    is_offline_cancelled = (
+        auto_state == "cancelled"
+        and str(auto_meta.get("reason") or "") == "offline_grace_exceeded"
+    )
+
+    title_text = "请确认（含不可撤回操作）" if has_irreversible else "需要你的决策确认"
+    explicit_title = str(card.get("card_title") or card.get("title") or "").strip()
+    if explicit_title and explicit_title != question:
+        title_text = explicit_title
 
     def _assemble(intro_lim: int, why_lim: int, q_lim: int, changes_lim: int) -> dict:
         elements: list[dict] = []
@@ -2179,6 +2302,28 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
         if why_val:
             md_parts.append(f"说明：{why_val}")
 
+        if is_countdown_armed:
+            due_ts = float(auto_at)
+            rem_phrase = _format_remaining_phrase_zh(max(1.0, due_ts - ts_now))
+            due_ms = int(round(due_ts * 1000))
+            rec_opt = next(
+                (o for o in options if str(o.get("key") or "").strip() == auto_opt_key),
+                None,
+            )
+            rec_display = _format_option_core(
+                auto_opt_key,
+                str((rec_opt or {}).get("label") or auto_opt_key),
+            )
+            md_parts.append(
+                f"⏱ **倒计时自动确认**：{rem_phrase}（将于 "
+                f'<local_datetime millisecond="{due_ms}" format_type="time_sec"></local_datetime>'
+                f" 自动选择 **{rec_display}** 并继续执行）"
+            )
+        elif is_offline_cancelled:
+            md_parts.append(
+                "ℹ 因服务曾离线超过倒计时窗口，已暂停自动选择，请手动确认。"
+            )
+
         if options:
             opt_lines = []
             for opt in options:
@@ -2191,7 +2336,8 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
                 if opt.get("reversible") is False:
                     tags.append("不可撤回")
                 tag_str = f"（{' · '.join(tags)}）" if tags else ""
-                line = f"- **{key} · {label}**{tag_str}"
+                core = _format_option_core(key, label)
+                line = f"- **{core}**{tag_str}"
                 if effect:
                     line += f" —— {_truncate_text(effect, 240)}"
                 opt_lines.append(line)
@@ -2202,7 +2348,7 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
 
         select_options = [
             {
-                "text": {"tag": "plain_text", "content": _truncate_text(_option_label(opt), 80)},
+                "text": {"tag": "plain_text", "content": _option_label(opt, max_units=80)},
                 "value": str(opt.get("key") or "").strip(),
             }
             for opt in options
@@ -2226,6 +2372,7 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
                     {
                         "tag": "button",
                         "name": "submit_btn",
+                        "width": DECISION_BUTTON_WIDTH,
                         "text": {"tag": "plain_text", "content": "提交选择"},
                         "type": "primary",
                         "form_action_type": "submit",
@@ -2249,7 +2396,11 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
 
                     btn: dict = {
                         "tag": "button",
-                        "text": {"tag": "plain_text", "content": _truncate_text(_option_label(opt), 60)},
+                        "width": DECISION_BUTTON_WIDTH,
+                        "text": {
+                            "tag": "plain_text",
+                            "content": _option_label(opt, max_units=DECISION_BUTTON_MAX_DISPLAY_UNITS),
+                        },
                         "type": "danger" if reversible is False else ("primary" if recommended else "default"),
                         "value": {
                             "correlation_id": cid,
@@ -2263,12 +2414,30 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
                             "text": {
                                 "tag": "plain_text",
                                 "content": _truncate_text(
-                                    effect or f"确认执行 {key} · {label}？此操作不可撤回。",
+                                    effect or f"确认执行 {_format_option_core(key, label)}？此操作不可撤回。",
                                     240,
                                 ),
                             },
                         }
                     elements.append(btn)
+
+            if is_countdown_armed:
+                elements.append({"tag": "hr"})
+                elements.append({
+                    "tag": "button",
+                    "width": DECISION_BUTTON_WIDTH,
+                    "text": {
+                        "tag": "plain_text",
+                        "content": _truncate_display_units(
+                            "取消自动选（留待我手动决定）", DECISION_BUTTON_MAX_DISPLAY_UNITS
+                        ),
+                    },
+                    "type": "default",
+                    "value": {
+                        "correlation_id": cid,
+                        "action": "cancel_auto_select",
+                    },
+                })
 
         elif card_type == "multi-choice":
             if has_irreversible:
@@ -2294,6 +2463,7 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
                     {
                         "tag": "button",
                         "name": "submit_btn",
+                        "width": DECISION_BUTTON_WIDTH,
                         "text": {"tag": "plain_text", "content": "提交多选"},
                         "type": "primary",
                         "form_action_type": "submit",
@@ -2306,7 +2476,11 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
             for sug in suggestions[:5]:
                 elements.append({
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": _truncate_text(sug, 60)},
+                    "width": DECISION_BUTTON_WIDTH,
+                    "text": {
+                        "tag": "plain_text",
+                        "content": _truncate_display_units(sug, DECISION_BUTTON_MAX_DISPLAY_UNITS),
+                    },
                     "type": "default",
                     "value": {
                         "correlation_id": cid,
@@ -2329,6 +2503,7 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
                     {
                         "tag": "button",
                         "name": "submit_btn",
+                        "width": DECISION_BUTTON_WIDTH,
                         "text": {"tag": "plain_text", "content": "提交答复"},
                         "type": "primary",
                         "form_action_type": "submit",
@@ -2360,6 +2535,7 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
                     {
                         "tag": "button",
                         "name": "submit_btn",
+                        "width": DECISION_BUTTON_WIDTH,
                         "text": {"tag": "plain_text", "content": "提交决策"},
                         "type": "primary",
                         "form_action_type": "submit",
@@ -2370,7 +2546,11 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
 
         return {
             "schema": "2.0",
-            "config": {"update_multi": True},
+            "config": {
+                "update_multi": True,
+                "wide_screen_mode": True,
+                "width_mode": DECISION_CARD_WIDTH_MODE,
+            },
             "header": {
                 "title": {"tag": "plain_text", "content": title_text},
                 "template": "orange" if has_irreversible else "blue",
@@ -2433,12 +2613,14 @@ def _format_human_timestamp(raw_ts: str) -> str:
 
 
 def _sanitize_frozen_text(text: str) -> str:
-    """剥离面向人类卡片的内部协议前缀与工程术语。"""
+    """剥离面向人类卡片的内部协议前缀、原始 open_id 与工程术语。"""
     s = str(text or "").strip()
     if s.startswith("【answer】"):
         s = s[len("【answer】") :].strip()
-    s = re.sub(r"\bWebUI\b", "工作台", s)
-    return s
+    s = re.sub(r"\bou_[0-9a-zA-Z]{8,}\b", "", s)
+    s = re.sub(r"(?i)\bWebUI\b", "工作台", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
 
 
 def _build_frozen_body_markdown(
@@ -2508,6 +2690,13 @@ def _build_frozen_body_markdown(
             return f"**已提交内容**\n{clean}"
         return "已确认本次决策。"
 
+    if status == "auto_selected":
+        parts = [clean or "已按倒计时自动采纳可逆推荐项。"]
+        if not clean:
+            parts.append(f"触发时刻：{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')}")
+            parts.append("如与预期不符，可直接在对话中发消息调整。")
+        return "\n\n".join(parts)
+
     if status == "rejected":
         reason_text = clean
         if reason_text.startswith("驳回："):
@@ -2528,6 +2717,7 @@ def build_frozen_card_2_0(
     title: str = "",
     *,
     question: str = "",
+    original_question: str = "",
     answered_by: str = "",
     answered_at: str = "",
     selected_label: str = "",
@@ -2542,6 +2732,8 @@ def build_frozen_card_2_0(
 
     if st == "answered":
         header_title, template = "已提交决策", "green"
+    elif st == "auto_selected":
+        header_title, template = "已按倒计时自动选择", "turquoise"
     elif st == "rejected":
         header_title, template = "已驳回决策", "grey"
     elif st == "expired":
@@ -2550,7 +2742,7 @@ def build_frozen_card_2_0(
         st = "superseded"
         header_title, template = "本卡已失效", "grey"
 
-    orig_q = _truncate_text(str(question or title or "").strip(), 240)
+    orig_q = _truncate_text(str(question or original_question or title or "").strip(), 240)
     elements: list[dict] = []
     if orig_q and orig_q != header_title:
         elements.append({"tag": "markdown", "content": f"**原问题**：{orig_q}"})
@@ -2593,7 +2785,7 @@ def build_frozen_card_2_0(
         "config": {
             "update_multi": True,
             "wide_screen_mode": True,
-            "width_mode": "fill",
+            "width_mode": DECISION_CARD_WIDTH_MODE,
         },
         "header": {
             "title": {"tag": "plain_text", "content": header_title},
@@ -3257,7 +3449,13 @@ class FeishuSendMessage(Recipe):
             resolved_cj = self._resolve_mermaid_in_card_json(client, raw_card_json, stats=mermaid_stats)
             patched_card = _enforce_card_size_limit(resolved_cj, MAX_CARD_JSON_BYTES)
             out_status = status or "updated"
-        elif (text_val or action_links or collapsible_sections) and status not in ("answered", "superseded", "expired"):
+        elif (text_val or action_links or collapsible_sections) and status not in (
+            "answered",
+            "auto_selected",
+            "superseded",
+            "rejected",
+            "expired",
+        ):
             cleaned = text_val
             refs: list[str] = []
             if clean_paths and cleaned:
@@ -3305,6 +3503,7 @@ class FeishuSendMessage(Recipe):
                 summary_text=summary_text,
                 title=title,
                 question=question,
+                original_question=title,
                 answered_by=answered_by,
                 answered_at=answered_at,
             )
