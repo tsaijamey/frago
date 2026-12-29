@@ -778,15 +778,19 @@
           "transcript_completion_probe",
           "exception_modal_handler",
           "cold_start_scrollback_error_probe",
-          "transcript_baseline_advancement_probe"
+          "transcript_baseline_advancement_probe",
+          "active_bg_footer_probe",
+          "child_lineage_liveness_guard"
         ],
         "current_code_locations": [
           "src/frago/agent_driver/driver.py#PaneMatcher",
           "src/frago/agent_driver/driver.py#CompletionVerdict",
           "src/frago/agent_driver/driver.py#ColdStartSpec",
+          "src/frago/agent_driver/drivers/agy.py#has_active_bg_footer",
+          "src/frago/session/adapters/kernel_adapters.py#AgySessionAdapter",
           "src/frago/session/transcript_completion.py"
         ],
-        "description": "Harness 对被驱动 Agent 的感知与干预能力：正则屏面匹配、权威 JSONL/SQLite 完成度探针、冷启动全回滚区（capture-pane -p -S -）捕错与转录基线推进核验，以及异常弹窗自动消解。"
+        "description": "Harness 对被驱动 Agent 的感知与干预能力：正则屏面匹配、权威 JSONL/SQLite 完成度探针、冷启动全回滚区（capture-pane -p -S -）捕错、转录基线推进核验、独立活跃后台底栏探针（不并入 is_terminal_busy）、子血缘活体与 15s 缓冲守卫，以及异常弹窗自动消解。"
       },
       {
         "class_id": "ExternalCommandCapability",

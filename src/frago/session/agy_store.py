@@ -551,7 +551,35 @@ _BG_TASK_DAEMON_DESC_RE = re.compile(
 _BG_TASK_COLLAB_DESC_RE = re.compile(
     r"(?im)(?:^\s*Task Description:\s*(?:Subagent|Workflow):|\b(?:invoke_subagent|run_workflow|subagent-\S+)\b)"
 )
-_BG_POLL_ONLY_TOOLS = frozenset({"schedule", "manage_task", "command_status"})
+_BG_TASK_COLLAB_CMD_RE = re.compile(
+    r"(?i)\bfrago\s+(?:agent\b[^\n]*--wait\b|employee\s+(?:ask|invoke|clone)\b[^\n]*--wait\b|recipe\s+run\b)"
+)
+_BG_POLL_ONLY_TOOLS = frozenset(
+    {
+        "schedule",
+        "manage_task",
+        "command_status",
+        "update_steps",
+        "read_file",
+        "view_file",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+    }
+)
+_BG_POLL_ONLY_RECORD_TYPES = frozenset(
+    {
+        "SCHEDULE",
+        "MANAGE_TASK",
+        "COMMAND_STATUS",
+        "UPDATE_STEPS",
+        "READ_FILE",
+        "VIEW_FILE",
+        "GREP_SEARCH",
+        "FIND_BY_NAME",
+        "LIST_DIR",
+    }
+)
 
 DEFAULT_ABANDONED_BG_IDLE_TIMEOUT_S = 60.0
 DEFAULT_PENDING_BG_IDLE_TIMEOUT_S = 600.0
@@ -723,21 +751,39 @@ def _is_daemon_tool_call(tool_call: Any) -> bool:
 
 
 def _is_collab_tool_call(tool_call: Any) -> bool:
-    """判断 ``PLANNER_RESPONSE.tool_calls`` 中的单条调用是否属于子代理或工作流协作任务。"""
+    """判断 ``PLANNER_RESPONSE.tool_calls`` 中的单条调用是否属于子代理、工作流或跨岗协作等待命令。"""
     if not isinstance(tool_call, dict):
         return False
     name = str(tool_call.get("name") or "").strip().lower()
-    return ("subagent" in name) or ("workflow" in name)
+    if ("subagent" in name) or ("workflow" in name):
+        return True
+    args = _extract_tool_call_args(tool_call)
+    for key in ("CommandLine", "command_line", "command", "cmd"):
+        val = args.get(key)
+        if isinstance(val, str) and _BG_TASK_COLLAB_CMD_RE.search(val):
+            return True
+    return False
 
 
 def _is_collab_bg_task_start(record: dict[str, Any], content: str, task_id: str = "") -> bool:
-    """判断后台任务启动记录是否属于子代理（invoke_subagent）或工作流（run_workflow）。"""
+    """判断后台任务启动记录是否属于子代理（invoke_subagent）、工作流或 ``frago ... --wait`` 协作任务。"""
     rtype = str(record.get("type") or "").strip().upper()
     if "SUBAGENT" in rtype or "WORKFLOW" in rtype:
         return True
     if "/subagent-" in task_id or "workflow" in task_id.lower():
         return True
-    return bool(_BG_TASK_COLLAB_DESC_RE.search(content or ""))
+    if _BG_TASK_COLLAB_DESC_RE.search(content or "") or _BG_TASK_COLLAB_CMD_RE.search(content or ""):
+        return True
+    for container_key in ("args", "arguments", "metadata", "tool_call", "command"):
+        container = record.get(container_key)
+        if isinstance(container, str) and _BG_TASK_COLLAB_CMD_RE.search(container):
+            return True
+        if isinstance(container, dict):
+            for key in ("CommandLine", "command_line", "command", "cmd"):
+                val = container.get(key)
+                if isinstance(val, str) and _BG_TASK_COLLAB_CMD_RE.search(val):
+                    return True
+    return False
 
 
 def _is_daemon_bg_task_start(record: dict[str, Any], content: str) -> bool:
@@ -1252,7 +1298,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_cmd_daemon_flags.pop(0)
             if pending_cmd_collab_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
                 pending_cmd_collab_flags.pop(0)
-            if pending_bg_tasks and record_type not in ("SCHEDULE",):
+            if pending_bg_tasks and str(record_type or "").strip().upper() not in _BG_POLL_ONLY_RECORD_TYPES:
                 post_bg_tool_calls = True
 
         before_pending = set(pending_bg_tasks)

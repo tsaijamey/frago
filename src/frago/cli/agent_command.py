@@ -1781,6 +1781,13 @@ def agent_run(
 
     # 后端分派：内核（不挂 tmux）与三家 CLI（挂 tmux）各走各的执行路径，共用同一份
     # 停机契约（_EXIT_CODES）。判据只有 runs_on_kernel 一处。
+    from frago.session.wait_heartbeat import wait_stderr_heartbeat
+
+    heartbeat_cm = (
+        wait_stderr_heartbeat(label="agent-wait", session_id=target_sid)
+        if (wait_for_answer and not dry_run)
+        else contextlib.nullcontext()
+    )
     if on_kernel:
         if tmux_target:
             # 内核没有 TUI 可借住：--tmux-target 是"在别人的 tmux 会话里看着它干活"，
@@ -1791,44 +1798,46 @@ def agent_run(
             )
         if no_monitor:
             click.echo("[!] --no-monitor 对内核无意义：它自己写记录，这条忽略。", err=True)
-        _run_kernel(
-            prompt_text,
-            agent_type=agent_type,
-            session_id=target_sid,
-            cwd=os.getcwd(),
-            timeout=timeout,
-            quiet=quiet,
-            dry_run=dry_run,
-            json_out=json_out,
-            profile_id=kernel_profile_id,
-            model=model,
-            wire=wire,
-            endpoint=endpoint,
-            api_key=api_key,
-            env=tmux_env or None,
-        )
+        with heartbeat_cm:
+            _run_kernel(
+                prompt_text,
+                agent_type=agent_type,
+                session_id=target_sid,
+                cwd=os.getcwd(),
+                timeout=timeout,
+                quiet=quiet,
+                dry_run=dry_run,
+                json_out=json_out,
+                profile_id=kernel_profile_id,
+                model=model,
+                wire=wire,
+                endpoint=endpoint,
+                api_key=api_key,
+                env=tmux_env or None,
+            )
         return
 
     # --resume <uuid> 的语义 = 用真实 id 续接既有会话，即 driver 侧的
     # session_id=<uuid> + native_session_id=True（claude driver 据此走
     # `--resume <id>` 原样带真实 id，不做 uuid5 派生）。若传入的 --session-id
     # 本身已经是盘上既有会话的真实 id（existing_native=True），同样按原生 id 续接。
-    _run_tmux_driver(
-        prompt_text,
-        agent_type=agent_type,
-        session_id=target_sid,
-        native_session_id=bool(resume_session_id) or existing_native,
-        cwd=os.getcwd(),
-        timeout=timeout,
-        quiet=quiet,
-        dry_run=dry_run,
-        no_persist=no_monitor,
-        env=tmux_env or None,
-        model=launch_model,
-        json_out=json_out,
-        source=source,
-        tmux_target=tmux_target,
-    )
+    with heartbeat_cm:
+        _run_tmux_driver(
+            prompt_text,
+            agent_type=agent_type,
+            session_id=target_sid,
+            native_session_id=bool(resume_session_id) or existing_native,
+            cwd=os.getcwd(),
+            timeout=timeout,
+            quiet=quiet,
+            dry_run=dry_run,
+            no_persist=no_monitor,
+            env=tmux_env or None,
+            model=launch_model,
+            json_out=json_out,
+            source=source,
+            tmux_target=tmux_target,
+        )
 
 
 # =============================================================================

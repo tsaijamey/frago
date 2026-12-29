@@ -889,6 +889,37 @@ def _has_autocomplete_popup(pane: str) -> bool:
     return bool(_AUTOCOMPLETE_POPUP_RE.search(tail) and _ESC_CANCEL.search(tail))
 
 
+_BG_FOOTER_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BG_FOOTER_TASKS_RE = re.compile(r"\b[1-9]\d*\s+tasks?\s*[·•]\s*/tasks\b", re.IGNORECASE)
+_BG_FOOTER_RUNNING_RE = re.compile(
+    r"[●•]\s*\[\d{2}:\d{2}:\d{2}\][^\n]*\brunning\b", re.IGNORECASE
+)
+
+
+def has_active_bg_footer(pane: str) -> bool:
+    """独立纯函数：仅扫描 agy 终端最后 8 行非空文本，识别活跃后台任务底栏指示器。
+
+    识别模式：
+    - ``N task(s) · /tasks``（如 ``2 tasks · /tasks``）
+    - ``● [HH:MM:SS] ... running``
+
+    **硬红线（Top-5 Defense 3）**：本函数严禁并入 :func:`is_terminal_busy`，
+    避免常驻后台任务/cron 反向阻断前台人类输入与 ``send``；仅由
+    ``AgySessionAdapter.probe_turn_completion`` 用作 ``stale_bg_abandoned_complete`` 护栏。
+    """
+    if not pane:
+        return False
+    plain = _BG_FOOTER_ANSI_RE.sub("", pane)
+    non_empty = [line for line in plain.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    footer_tail = "\n".join(non_empty[-8:])
+    return bool(
+        _BG_FOOTER_TASKS_RE.search(footer_tail)
+        or _BG_FOOTER_RUNNING_RE.search(footer_tail)
+    )
+
+
 def is_terminal_busy(pane: str) -> bool:
     """agy 专属终端忙碌探针契约：区分「真有前台生成」与「空闲补全浮层 / 常驻后台 cron」。
 
