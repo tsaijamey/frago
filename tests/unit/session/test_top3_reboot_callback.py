@@ -409,10 +409,28 @@ def test_worker_resume_pre_submit_blocks_employee_owned_session_without_creating
             resume="emp-dev-sess-99",
         )
     assert exc_info.value.target_employee_id == "frago-developer"
-    assert "frago employee invoke frago-developer --resume emp-dev-sess-99" in exc_info.value.recommended_command
+    assert (
+        'frago employee invoke frago-developer "参考前序会话 emp-dev-sess-99 产出继续处理：'
+        in exc_info.value.recommended_command
+    )
+    assert "--resume" not in exc_info.value.recommended_command
     assert async_dispatch.list_dispatch_jobs() == []  # ZERO disp-* created!
 
-    # 2. Same-employee caller gets `frago employee clone --resume` recommendation
+    # Verify the cross-role recommended command matches real `frago employee invoke` CLI params (no --resume)
+    import shlex
+
+    from frago.cli.employee_commands import employee_clone, employee_invoke
+
+    invoke_opts = {opt for p in employee_invoke.params for opt in getattr(p, "opts", ())}
+    assert "--resume" not in invoke_opts
+    parsed_tokens = shlex.split(exc_info.value.recommended_command)
+    assert parsed_tokens[:4] == ["frago", "employee", "invoke", "frago-developer"]
+    assert len(parsed_tokens) == 5
+    assert "emp-dev-sess-99" in parsed_tokens[4]
+
+    # 2. Same-employee caller gets `frago employee clone --resume` recommendation (real option)
+    clone_opts = {opt for p in employee_clone.params for opt in getattr(p, "opts", ())}
+    assert "--resume" in clone_opts
     onto.store.save(
         SessionOntologyRecord(
             session_id="caller-dev-1",
@@ -448,7 +466,7 @@ def test_worker_resume_pre_submit_blocks_employee_owned_session_without_creating
     )
     assert res_ok["allowed"] is True
 
-    # 4. CLI `frago agent --resume <employee-session>` exits non-zero with JSON guidance
+    # 4. CLI `frago agent --resume <employee-session>` exits non-zero with valid JSON guidance
     from frago.cli import agent_command
 
     monkeypatch.setattr(
@@ -465,6 +483,8 @@ def test_worker_resume_pre_submit_blocks_employee_owned_session_without_creating
     payload = json.loads(cli_res.output)
     assert payload["error_code"] == "worker_resume_employee_session_forbidden"
     assert payload["target_employee_id"] == "frago-developer"
+    assert "--resume" not in payload["recommended_command"]
+    assert "frago employee invoke frago-developer" in payload["recommended_command"]
 
 
 def test_run_worker_turn_sync_fixes_identity_confusion_inside_async_dispatch_child(

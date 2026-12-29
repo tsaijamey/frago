@@ -1532,7 +1532,7 @@ def validate_worker_resume_target_boundary(
             )
         else:
             recommended = (
-                f'frago employee invoke {target_emp_id} --resume {clean_sid} "你的跨岗协查指令"'
+                f'frago employee invoke {target_emp_id} "参考前序会话 {clean_sid} 产出继续处理：你的跨岗协查指令"'
             )
         try:
             _enforce_worker_resume_boundary_contract(
