@@ -192,6 +192,14 @@ class SystemService:
             except Exception:
                 pass
 
+            proxy_advisory: dict[str, Any] | None = None
+            try:
+                from frago.server.services.proxy_advisory_service import get_proxy_advisory
+
+                proxy_advisory = get_proxy_advisory()
+            except Exception:
+                logger.debug("Failed to project proxy_advisory in status", exc_info=True)
+
             return {
                 "cpu_percent": cpu_percent,
                 "memory_percent": memory_percent,
@@ -204,6 +212,7 @@ class SystemService:
                 "session_counts_by_tier": tier_counts,
                 "session_index_sync": session_index_sync,
                 "tab_count": tab_count,
+                "proxy_advisory": proxy_advisory,
             }
 
         except Exception as e:

@@ -134,7 +134,8 @@ EVENT_MAP: dict[str, str] = build_engine_event_map("agy")
 #: 引擎 PreToolUse 的 ``permissionDecision`` → agy 的 ``decision``。
 #:
 #: ``defer``（暂停等外部集成）在 agy 里没有对端，翻成 ``ask``——最坏是多问用户一次，
-#: 比放行安全。
+#: 比放行安全。未知值保守折成 ``deny``，严禁放行未登记决策枚举。
+VALID_DECISIONS: frozenset[str] = frozenset({"allow", "deny", "ask"})
 DECISION_MAP: dict[str, str] = {
     "allow": "allow",
     "deny": "deny",
@@ -142,12 +143,139 @@ DECISION_MAP: dict[str, str] = {
     "defer": "ask",
 }
 
-#: 等引擎回答的上限（秒）。引擎里那些确定性规则答在毫秒级，慢的只有要调模型的那一趟
-#: ——轻量 ai 的每轮复核，挂在 UserPromptSubmit 上，也就是 agy 的 PreInvocation。
-#: 18 秒是给意外留的余量（hooks.json 那边登记的是 20 秒，留 2 秒把答复写完），超过就
-#: 回 ``{}``，绝不把 agy 的会话拖在一条 hook 上。
+#: 按事件分档的引擎超时（秒）：常规同步事件收紧至 5s，PreInvocation（含轻量 AI 复核）保留 16s。
+ENGINE_TIMEOUT_DEFAULT_SECONDS = 5
+ENGINE_TIMEOUT_PRE_INVOCATION_SECONDS = 16
 ENGINE_TIMEOUT_SECONDS = 18
+
+#: 分层 fail-closed 下，安全门暂不可用时允许自救排障的纯只读工具白名单。
+READONLY_FAIL_CLOSED_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "multimodal_view_file",
+        "grep_search",
+        "code_search",
+        "find_by_name",
+        "list_dir",
+        "command_status",
+        "manage_task",
+        "update_steps",
+        "Read",
+        "Grep",
+        "Glob",
+        "LS",
+    }
+)
+
 _EMPLOYEE_ID_TAG_RE = re.compile(r'<frago-employee\b[^>]*\bid="([^"]+)"')
+_HOOK_ERROR_LOG_PATH = None  # resolved dynamically via Path.home() / ".frago" / "hook-errors.log"
+
+
+class _EngineCallResult(dict[str, Any]):
+    """引擎调用结构化结果：既是 dict（兼容既有消费方），又显式区分正常无命中与引擎故障。"""
+
+    def __init__(
+        self,
+        data: dict[str, Any] | None = None,
+        *,
+        ok: bool = True,
+        failure_kind: str | None = None,
+        detail: str = "",
+    ) -> None:
+        super().__init__(data or {})
+        self.ok = ok
+        self.failure_kind = failure_kind
+        self.detail = detail
+
+    @property
+    def data(self) -> dict[str, Any]:
+        return dict(self)
+
+
+def _fail_closed_mode() -> str:
+    """读取分层 fail-closed 开关：默认 ``tiered``，可选 ``strict`` 或 ``off``。"""
+    raw = (os.environ.get("FRAGO_AGY_HOOK_FAIL_CLOSED_MODE") or "tiered").strip().lower()
+    if raw in ("tiered", "strict", "off"):
+        return raw
+    return "tiered"
+
+
+def _timeout_for_event(event_or_engine_event: str | None) -> int:
+    if event_or_engine_event in ("PreInvocation", "UserPromptSubmit"):
+        return ENGINE_TIMEOUT_PRE_INVOCATION_SECONDS
+    return ENGINE_TIMEOUT_DEFAULT_SECONDS
+
+
+def _hook_error_log_path() -> Any:
+    from pathlib import Path
+
+    if _HOOK_ERROR_LOG_PATH is not None:
+        return Path(_HOOK_ERROR_LOG_PATH)
+    return Path.home() / ".frago" / "hook-errors.log"
+
+
+def _log_hook_error(message: str) -> None:
+    """将脱敏后的安全门故障记录追加至 ~/.frago/hook-errors.log（永不抛异常、永不落明文凭据）。"""
+    try:
+        from datetime import datetime
+
+        from frago.security.redaction import redact_string
+
+        safe_msg = redact_string(str(message))
+        log_path = _hook_error_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().isoformat(timespec="seconds")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {safe_msg}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _is_readonly_tool(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    call = payload.get("toolCall") or {}
+    if not isinstance(call, dict):
+        return False
+    raw_name = str(call.get("name") or "").strip()
+    if not raw_name:
+        return False
+    engine_name = TOOL_NAME_MAP.get(raw_name, raw_name)
+    return raw_name in READONLY_FAIL_CLOSED_ALLOWLIST or engine_name in READONLY_FAIL_CLOSED_ALLOWLIST
+
+
+def _fail_closed_pre_tool_response(
+    payload: dict[str, Any] | None,
+    failure_kind: str,
+) -> dict[str, Any]:
+    """安全门引擎不可用时的分层 fail-closed 决策（严禁在原因正文里回显原始命令参数）。"""
+    mode = _fail_closed_mode()
+    if mode == "off":
+        _log_hook_error(f"PreToolUse engine failure ({failure_kind}) bypassed (mode=off)")
+        return {}
+
+    raw_tool = ""
+    if isinstance(payload, dict) and isinstance(payload.get("toolCall"), dict):
+        raw_tool = str(payload["toolCall"].get("name") or "").strip()
+
+    if mode == "tiered" and _is_readonly_tool(payload):
+        _log_hook_error(
+            f"PreToolUse engine failure ({failure_kind}) allowed readonly tool={raw_tool or 'unknown'} (mode=tiered)"
+        )
+        return {}
+
+    _log_hook_error(
+        f"PreToolUse engine failure ({failure_kind}) DENIED tool={raw_tool or 'unknown'} (mode={mode})"
+    )
+    return {
+        "decision": "deny",
+        "reason": (
+            f"【安全门暂不可用·已阻断】安全门引擎当前暂不可用（原因：{failure_kind}），"
+            "已保护性阻断本次高风险操作以防绕过安全检查。"
+            "可使用只读排障工具核查 ~/.frago/hook-errors.log 与安全门状态，恢复后重试。"
+        ),
+    }
 
 
 def _detect_employee_session(payload: dict[str, Any]) -> str | None:
@@ -301,8 +429,13 @@ def translate_output(event: str, engine_response: dict[str, Any]) -> dict[str, A
         )
         if not decision and not reason:
             return {}
+        if decision:
+            mapped = DECISION_MAP.get(str(decision).strip().lower())
+            resolved_decision = mapped if mapped in VALID_DECISIONS else "deny"
+        else:
+            resolved_decision = "ask"
         out: dict[str, Any] = {
-            "decision": DECISION_MAP.get(decision, decision) if decision else "ask",
+            "decision": resolved_decision,
         }
         if reason:
             out["reason"] = reason
@@ -316,15 +449,20 @@ def translate_output(event: str, engine_response: dict[str, Any]) -> dict[str, A
     return {}
 
 
-def _call_engine(engine_payload: dict[str, Any]) -> dict[str, Any]:
-    """把一条事件喂给 ``frago-core --engine``，取回它的回答。失败回 ``{}``。"""
+def _call_engine(
+    engine_payload: dict[str, Any],
+    *,
+    event: str | None = None,
+) -> _EngineCallResult:
+    """把一条事件喂给 ``frago-core --engine``，返回结构化 ``_EngineCallResult``。"""
     from frago.init.hook_binary import get_engine_argv, get_hook_binary_path
 
     try:
         argv = [get_hook_binary_path(), *get_engine_argv()]
-    except Exception:  # noqa: BLE001 — 引擎不在就没人可问，回 {} 让 agy 走默认
-        logger.warning("agy-hook: 找不到引擎二进制，本轮无规则", exc_info=True)
-        return {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("agy-hook: 找不到引擎二进制，触发安全门故障处理", exc_info=True)
+        _log_hook_error(f"missing_binary: {type(exc).__name__}")
+        return _EngineCallResult({}, ok=False, failure_kind="missing_binary", detail=type(exc).__name__)
 
     env = dict(os.environ)
     env.setdefault("FRAGO_HARNESS", "agy")
@@ -358,6 +496,7 @@ def _call_engine(engine_payload: dict[str, Any]) -> dict[str, Any]:
         else:
             env.pop("FRAGO_EMPLOYEE_ROLE_TYPE", None)
 
+    timeout_s = _timeout_for_event(event or str(engine_payload.get("hook_event_name") or ""))
     try:
         result = subprocess.run(
             argv,
@@ -365,23 +504,40 @@ def _call_engine(engine_payload: dict[str, Any]) -> dict[str, Any]:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=ENGINE_TIMEOUT_SECONDS,
+            timeout=timeout_s,
             env=env,
         )
-    except (subprocess.TimeoutExpired, OSError):
-        logger.warning("agy-hook: 引擎没答上来，本轮无规则", exc_info=True)
-        return {}
+    except subprocess.TimeoutExpired:
+        logger.warning("agy-hook: 引擎超时（%ss）", timeout_s, exc_info=True)
+        _log_hook_error(f"timeout after {timeout_s}s on {event or engine_payload.get('hook_event_name')}")
+        return _EngineCallResult({}, ok=False, failure_kind="timeout", detail=f"timeout_{timeout_s}s")
+    except OSError as exc:
+        logger.warning("agy-hook: 引擎拉起失败", exc_info=True)
+        _log_hook_error(f"missing_binary/oserror: {type(exc).__name__}")
+        return _EngineCallResult({}, ok=False, failure_kind="missing_binary", detail=type(exc).__name__)
 
-    if result.returncode != 0 or not result.stdout.strip():
-        logger.warning("agy-hook: 引擎退出码 %s，本轮无规则", result.returncode)
-        return {}
+    if result.returncode != 0:
+        logger.warning("agy-hook: 引擎退出码 %s", result.returncode)
+        _log_hook_error(f"nonzero_exit rc={result.returncode}")
+        return _EngineCallResult(
+            {}, ok=False, failure_kind="nonzero_exit", detail=f"rc={result.returncode}"
+        )
+
+    if not result.stdout.strip():
+        logger.warning("agy-hook: 引擎返回空输出")
+        _log_hook_error("empty_output rc=0")
+        return _EngineCallResult({}, ok=False, failure_kind="empty_output", detail="empty_stdout")
 
     try:
         parsed = json.loads(result.stdout)
     except json.JSONDecodeError:
-        logger.warning("agy-hook: 引擎吐的不是 JSON，本轮无规则", exc_info=True)
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+        logger.warning("agy-hook: 引擎吐的不是 JSON", exc_info=True)
+        _log_hook_error("invalid_json from engine stdout")
+        return _EngineCallResult({}, ok=False, failure_kind="invalid_json", detail="json_decode_error")
+    if not isinstance(parsed, dict):
+        _log_hook_error("invalid_json: engine stdout is not a JSON object")
+        return _EngineCallResult({}, ok=False, failure_kind="invalid_json", detail="non_object_json")
+    return _EngineCallResult(parsed, ok=True)
 
 
 def _bind_launch_handle(payload: dict[str, Any]) -> None:
@@ -542,34 +698,59 @@ def _hitchhike_callback_inbox(
 
 def run(event: str) -> int:
     """读一条 agy 事件、翻过去、问引擎、翻回来、打在 stdout。永远返回 0。"""
-    raw = sys.stdin.read()
     payload: dict[str, Any] | None = None
-    if raw.strip():
-        try:
-            parsed = json.loads(raw)
-            payload = parsed if isinstance(parsed, dict) else None
-        except json.JSONDecodeError:
-            logger.warning("agy-hook: stdin 不是 JSON，本轮无规则", exc_info=True)
+    try:
+        raw = sys.stdin.read()
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+                payload = parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                logger.warning("agy-hook: stdin 不是 JSON，本轮无规则", exc_info=True)
 
-    if payload is not None and event in ("SessionStart", "PreInvocation"):
-        with contextlib.suppress(Exception):
-            _bind_launch_handle(payload)
+        if payload is not None and event in ("SessionStart", "PreInvocation"):
+            with contextlib.suppress(Exception):
+                _bind_launch_handle(payload)
 
-    if payload is not None and event == "SessionStart":
-        with contextlib.suppress(Exception):  # 记账失败不该挡住 hook 的答复
-            _record_launch_relation(payload)
+        if payload is not None and event == "SessionStart":
+            with contextlib.suppress(Exception):  # 记账失败不该挡住 hook 的答复
+                _record_launch_relation(payload)
 
-    # 读不出事件或引擎无意见时：PreToolUse 不向 stdout 打印 `{}`（agy v1.5.29 将 `{}`
-    # 视为无理由硬拒绝，而空 stdout + exit 0 才会将决定权交还 agy 默认权限流程）。
-    engine_payload = translate_input(payload, event) if payload else None
-    engine_response = _call_engine(engine_payload) if engine_payload else {}
-    if event == "PreInvocation" and engine_payload:
-        engine_response = _hitchhike_callback_inbox(engine_payload, engine_response)
-    out = translate_output(event, engine_response)
-    if event == "PreToolUse" and not out:
+        # 读不出事件或引擎正常无意见时：PreToolUse 不向 stdout 打印 `{}`（agy v1.5.29 将 `{}`
+        # 视为无理由硬拒绝，而空 stdout + exit 0 才会将决定权交还 agy 默认权限流程）。
+        engine_payload = translate_input(payload, event) if payload else None
+        engine_response = _call_engine(engine_payload) if engine_payload else {}
+        if (
+            event == "PreToolUse"
+            and isinstance(engine_response, _EngineCallResult)
+            and not engine_response.ok
+        ):
+            out = _fail_closed_pre_tool_response(
+                payload, engine_response.failure_kind or "engine_error"
+            )
+            if not out:
+                return 0
+            click.echo(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        if event == "PreInvocation" and engine_payload:
+            engine_response = _hitchhike_callback_inbox(engine_payload, engine_response)
+        out = translate_output(event, engine_response)
+        if event == "PreToolUse" and not out:
+            return 0
+        click.echo(json.dumps(out, ensure_ascii=False))
         return 0
-    click.echo(json.dumps(out, ensure_ascii=False))
-    return 0
+    except Exception as exc:  # noqa: BLE001 — 顶层封口：永不崩溃，异常落日志并按分层策略降级
+        logger.warning("agy-hook: 顶层未捕获异常", exc_info=True)
+        _log_hook_error(f"unhandled_exception on {event}: {type(exc).__name__}")
+        if event == "PreToolUse":
+            out = _fail_closed_pre_tool_response(payload, "unhandled_exception")
+            if not out:
+                return 0
+            click.echo(json.dumps(out, ensure_ascii=False))
+            return 0
+        click.echo(json.dumps({}, ensure_ascii=False))
+        return 0
 
 
 def run_fast_cli(args: list[str]) -> int:

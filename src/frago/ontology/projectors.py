@@ -36,9 +36,10 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from frago.ontology.contracts import BUILTIN_DEFINED_CLASSES
@@ -3337,6 +3338,294 @@ def project_session_index_health(
         "ledger_unclaimed_ratio_pct": unclaimed_pct,
         "stalled_total_count": stalled_int,
         "can_trigger_sync": not syncing,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Top-2 (PM-RELEASE-20261229-TOP2-SECURITY-GATE-1):
+# Contract 3 (ProxyPathAdvisoryProjection) & Contract 4 (RecordGuardBlockProjection)
+# ---------------------------------------------------------------------------
+
+PROXY_PATH_CUTOFF_DATE = "2027-01-05"
+PROXY_PATH_URGENT_DAYS = 10
+PROXY_ADVISORY_STATUSES: tuple[str, ...] = (
+    "ok",
+    "expiring_soon",
+    "expired",
+    "check_degraded",
+)
+PROXY_ADVISORY_SEVERITIES: tuple[str, ...] = (
+    "none",
+    "advisory",
+    "urgent",
+    "expired",
+)
+PROXY_ADVISORY_REASON_CODES: tuple[str, ...] = (
+    "proxy.pathChangeUpcoming",
+    "proxy.pathChangeUrgent",
+    "proxy.pathChangeOverdue",
+    "proxy.probeDegraded",
+    "proxy.ok",
+)
+PROXY_MIGRATION_STEP_CODES: tuple[str, ...] = (
+    "verify_guard_active",
+    "switch_proxy_path_and_rotate",
+    "recheck_probe_clear",
+)
+PROXY_CHECK_STATUSES: tuple[str, ...] = (
+    "legacy_path",
+    "migrated_ok",
+    "unreachable",
+)
+
+
+def mask_endpoint_host(url: str | None) -> str:
+    """Pure sanitizer: extract only ``host[:port]`` from an endpoint URL, stripping creds/paths."""
+    if not url or not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if not raw or raw.startswith(("/", "~", "\\")):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return ""
+    if parsed.port is not None:
+        return f"{host}:{parsed.port}"
+    return host
+
+
+def project_proxy_path_advisory(
+    *,
+    server_boot_id: str,
+    advisory_rev: int,
+    checked_at: str,
+    today: date | None = None,
+    cutoff_date: str = PROXY_PATH_CUTOFF_DATE,
+    affected_connections: Sequence[Mapping[str, Any]] | None = None,
+    probe_degraded: bool = False,
+) -> dict[str, Any]:
+    """Pure Gate 2 projection for Contract 3 (`ProxyPathAdvisoryProjection`).
+
+    Dynamically computes ``days_remaining`` from ``cutoff_date`` and derives the closed-set
+    ``status``, ``severity``, and ``reason_code`` enums with zero hardcoded countdown days.
+    """
+    ref_day = today if today is not None else date.today()
+    target_day = date.fromisoformat(cutoff_date)
+    days_remaining = (target_day - ref_day).days
+
+    normalized_conns: list[dict[str, Any]] = []
+    has_legacy = False
+    has_unreachable = False
+    for conn in affected_connections or ():
+        if not isinstance(conn, Mapping):
+            continue
+        check_status = str(conn.get("check_status") or "legacy_path").strip()
+        if check_status not in PROXY_CHECK_STATUSES:
+            check_status = "legacy_path"
+        if check_status == "legacy_path":
+            has_legacy = True
+        elif check_status == "unreachable":
+            has_unreachable = True
+        host_masked = mask_endpoint_host(str(conn.get("host_masked") or ""))
+        normalized_conns.append(
+            {
+                "profile_id": str(conn.get("profile_id") or ""),
+                "profile_name": str(conn.get("profile_name") or ""),
+                "host_masked": host_masked,
+                "bound_roles": [
+                    str(r) for r in (conn.get("bound_roles") or ()) if isinstance(r, str) and r
+                ],
+                "check_status": check_status,
+            }
+        )
+
+    if not normalized_conns and probe_degraded:
+        status = "check_degraded"
+        severity = "advisory"
+        reason_code = "proxy.probeDegraded"
+    elif not has_legacy and has_unreachable and probe_degraded:
+        status = "check_degraded"
+        severity = "advisory"
+        reason_code = "proxy.probeDegraded"
+    elif not has_legacy and not has_unreachable:
+        status = "ok"
+        severity = "none"
+        reason_code = "proxy.ok"
+    elif days_remaining < 0:
+        status = "expired"
+        severity = "expired"
+        reason_code = "proxy.pathChangeOverdue"
+    elif days_remaining <= PROXY_PATH_URGENT_DAYS:
+        status = "expiring_soon"
+        severity = "urgent"
+        reason_code = "proxy.pathChangeUrgent"
+    else:
+        status = "expiring_soon"
+        severity = "advisory"
+        reason_code = "proxy.pathChangeUpcoming"
+
+    return {
+        "server_boot_id": str(server_boot_id),
+        "advisory_rev": int(advisory_rev),
+        "status": status,
+        "severity": severity,
+        "reason_code": reason_code,
+        "cutoff_date": cutoff_date,
+        "days_remaining": days_remaining,
+        "checked_at": str(checked_at),
+        "affected_connections": normalized_conns,
+        "migration_step_codes": list(PROXY_MIGRATION_STEP_CODES),
+    }
+
+
+GUARD_BLOCK_CATEGORIES: tuple[str, ...] = (
+    "secret_leak_guard",
+    "high_risk_fail_closed",
+    "engine_unavailable_fail_closed",
+    "policy_deny",
+)
+GUARD_ACTION_SUMMARY_CODES: tuple[str, ...] = (
+    "read_secret_file",
+    "print_env_secret",
+    "dump_credentials",
+    "destructive_shell",
+    "external_send",
+    "other",
+)
+GUARD_GUIDANCE_CODES: tuple[str, ...] = (
+    "avoid_secret_dump",
+    "retry_after_guard_ready",
+    "confirm_high_risk_action",
+    "use_safe_alternative",
+    "none",
+)
+GUARD_TARGET_KINDS: tuple[str, ...] = (
+    "shell",
+    "file",
+    "network",
+    "env",
+    "other",
+)
+
+_GUARD_RULE_ID_RE = re.compile(r"\b(builtin-[a-z0-9-]+|agy-hook-fail-closed)\b")
+
+
+def _infer_guard_target_kind(tool_name: str, combined_text: str) -> str:
+    low = (tool_name or "").strip().lower()
+    if low in ("read", "read_file", "view_file", "multimodal_view_file", "write", "write_file", "edit", "edit_file"):
+        return "file"
+    if low in ("webfetch", "websearch", "read_url", "search_web"):
+        return "network"
+    if low in ("bash", "run_command", "shell"):
+        if any(k in combined_text for k in ("环境变量", "printenv", "export -p", "env")):
+            return "env"
+        if any(k in combined_text for k in ("profiles.json", ".ssh/", ".netrc", ".env")):
+            return "file"
+        return "shell"
+    return "other"
+
+
+def project_record_guard_block(
+    *,
+    status: str | None = None,
+    reason: str | None = None,
+    body: str | None = None,
+    tool_name: str | None = None,
+    denial_kind: str | None = None,
+) -> dict[str, Any] | None:
+    """Pure Gate 2 projection for Contract 4 (`RecordGuardBlockProjection`).
+
+    Returns None for normal (non-blocked) records. NEVER embeds raw command arguments.
+    """
+    r_text = str(reason or "")
+    b_text = str(body or "")
+    combined = f"{r_text}\n{b_text}"
+    combined_low = combined.lower()
+    t_name = str(tool_name or "")
+
+    is_secret_leak = (
+        "防凭据与敏感环境变量倾倒" in combined
+        or "builtin-bash-secret-env-dump-deny" in combined_low
+        or "secret_leak_guard" in combined_low
+    )
+    is_engine_unavail = (
+        "【安全门暂不可用·已阻断】" in combined
+        or "engine_unavailable_fail_closed" in combined_low
+    )
+    is_high_risk = (
+        "【已拦截·丢弃工作区改动】" in combined
+        or "rm 已被拦下" in combined
+        or "high_risk_fail_closed" in combined_low
+    )
+    is_policy_deny = bool(denial_kind) or status == "denied" or (
+        "tool call denied by pre-tool hook" in combined_low
+        or "【已拦截" in combined
+    )
+
+    if not (is_secret_leak or is_engine_unavail or is_high_risk or is_policy_deny):
+        return None
+
+    target_kind = _infer_guard_target_kind(t_name, combined_low)
+    matched_rule = _GUARD_RULE_ID_RE.search(combined)
+    rule_code = matched_rule.group(1) if matched_rule else None
+
+    if is_secret_leak:
+        if target_kind == "file":
+            action_summary = "read_secret_file"
+        elif target_kind == "env":
+            action_summary = "print_env_secret"
+        else:
+            action_summary = "dump_credentials"
+        return {
+            "category": "secret_leak_guard",
+            "action_summary_code": action_summary,
+            "guidance_code": "avoid_secret_dump",
+            "target_kind": target_kind,
+            "rule_code": rule_code or "builtin-bash-secret-env-dump-deny",
+            "can_expand_raw": False,
+            "hide_call_args": True,
+        }
+
+    if is_engine_unavail:
+        action_summary = "destructive_shell" if target_kind == "shell" else "other"
+        return {
+            "category": "engine_unavailable_fail_closed",
+            "action_summary_code": action_summary,
+            "guidance_code": "retry_after_guard_ready",
+            "target_kind": target_kind,
+            "rule_code": rule_code or "agy-hook-fail-closed",
+            "can_expand_raw": False,
+            "hide_call_args": True,
+        }
+
+    if is_high_risk:
+        return {
+            "category": "high_risk_fail_closed",
+            "action_summary_code": "destructive_shell",
+            "guidance_code": "confirm_high_risk_action",
+            "target_kind": target_kind,
+            "rule_code": rule_code or "builtin-bash-git-discard-worktree-deny",
+            "can_expand_raw": True,
+            "hide_call_args": False,
+        }
+
+    action_summary = (
+        "external_send"
+        if any(k in combined_low for k in ("open ", "xdg-open", "team send", "assist send"))
+        else "other"
+    )
+    return {
+        "category": "policy_deny",
+        "action_summary_code": action_summary,
+        "guidance_code": "use_safe_alternative",
+        "target_kind": target_kind,
+        "rule_code": rule_code,
+        "can_expand_raw": True,
+        "hide_call_args": False,
     }
 
 

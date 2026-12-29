@@ -53,6 +53,7 @@ async def get_status() -> SystemStatusResponse:
         session_counts_by_tier=status.get("session_counts_by_tier") or {},
         session_index_sync=status.get("session_index_sync"),
         tab_count=status.get("tab_count", 0),
+        proxy_advisory=status.get("proxy_advisory"),
     )
 
 

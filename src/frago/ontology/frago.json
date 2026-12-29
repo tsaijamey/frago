@@ -1599,6 +1599,34 @@
           "src/frago/server/routes/workbench.py#get_workbench_index_health"
         ],
         "description": "依附于 MachineRuntimeConfig（+R）的反刚性会话索引同步健康投影态（~R，PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）：携带单调水标 (server_boot_id, sync_rev)、滞后秒数、缺席会话估算、员工账本游标滞后与停滞总数，支持单飞增量重同步与 WS 事件推送。"
+      },
+      {
+        "class_id": "ProxyPathAdvisoryState",
+        "pillar": "人面与跨层底座",
+        "rigidity": "~R",
+        "bearer_type": "ApiProfile",
+        "allowed_values": [
+          "ok",
+          "expiring_soon",
+          "expired",
+          "check_degraded"
+        ],
+        "severity_values": [
+          "none",
+          "advisory",
+          "urgent",
+          "expired"
+        ],
+        "watermark_fields": [
+          "server_boot_id",
+          "advisory_rev"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_proxy_path_advisory",
+          "src/frago/server/services/proxy_advisory_service.py",
+          "src/frago/server/routes/settings.py#recheck_proxy_advisory_endpoint"
+        ],
+        "description": "依附于 ApiProfile（+R）的反刚性本地代理路径临期预警态（~R，PM-RELEASE-20261229-TOP2-SECURITY-GATE-1）：按 cutoff_date 动态计算剩余天数并输出闭集 status / severity / reason_code 及脱敏受影响连接清单，附带单调水标 (server_boot_id, advisory_rev) 驱动前端零硬编码渲染与单飞复检。"
       }
     ],
     "Occurrent.Process": [
@@ -2080,12 +2108,22 @@
           "UserPromptSubmit",
           "PreToolUse",
           "PostToolUse",
-          "Stop"
+          "Stop",
+          "security_gate_denied"
+        ],
+        "guard_block_categories": [
+          "secret_leak_guard",
+          "high_risk_fail_closed",
+          "engine_unavailable_fail_closed",
+          "policy_deny"
         ],
         "current_code_locations": [
-          "src/frago/cli/agy_hook.py"
+          "src/frago/cli/agy_hook.py",
+          "src/frago/ontology/projectors.py#project_record_guard_block",
+          "src/frago/session/adapters/agy_records.py",
+          "src/frago/session/adapters/claude_code_records.py"
         ],
-        "description": "Agent 生命周期中触发会话伴侣（frago-core）介入的瞬时事件。"
+        "description": "Agent 生命周期中触发会话伴侣（frago-core）介入的瞬时事件；security_gate_denied 经 RecordGuardBlockProjection 投影至 UnifiedRecord.payload.guard_block，严禁在拦截正文透传原始命令行入参，secret_leak_guard 强制 raw_available=false 且 /raw 接口返回 HTTP 403。"
       },
       {
         "class_id": "SessionStepEvent",
@@ -2207,10 +2245,11 @@
         "current_code_locations": [
           "~/.frago/hook/builtin-rules.json",
           "~/.frago/hook-rules.json",
-          "src/frago/resources/hook/",
-          "src/frago/cli/hook_rules_commands.py"
+          "src/frago/resources/hook/builtin-rules.json",
+          "src/frago/cli/hook_rules_commands.py",
+          "src/frago/cli/agy_hook.py"
         ],
-        "description": "按事件与条件匹配向 Agent 上下文精准注入 book 速记的静态规则。"
+        "description": "按事件与条件匹配向 Agent 上下文精准注入 book 速记与安全硬拦截的静态规则（含随包 builtin-bash-secret-env-dump-deny 防凭据倾倒硬护栏及 agy_hook 分层 fail-closed 降级语义：引擎不可用时阻断高风险写/执行/外发工具，放行纯只读排障工具）。"
       },
       {
         "class_id": "StopGatePolicy",
@@ -2251,9 +2290,11 @@
           "refuse"
         ],
         "current_code_locations": [
-          "src/frago/team/state.py#RULES_LINE"
+          "src/frago/team/state.py#RULES_LINE",
+          "src/frago/security/redaction.py#redact_records_for_relay",
+          "src/frago/team/sync.py#_push_records"
         ],
-        "description": "远程协助（frago assist / frago team）三档安全策略：只读请求（do/ask，默认 do）、改动请求（do/ask/refuse，手把手远程协助默认 do 并可随时降级或一键断开）、红线请求（泄露秘密/不可逆删除/绕过宪法 → 绝对拒绝）。"
+        "description": "远程协助（frago assist / frago team）三档安全策略：只读请求（do/ask，默认 do）、改动请求（do/ask/refuse，手把手远程协助默认 do 并可随时降级或一键断开）、红线请求（泄露秘密/不可逆删除/绕过宪法 → 绝对拒绝）；外推至中继的会话记录必须经共享脱敏模块 src/frago/security/redaction.py 强制净化后方可出机。"
       },
       {
         "class_id": "SyncConflictPolicy",
@@ -4899,6 +4940,43 @@
         "side_effects": {
           "mutates": [
             "AgentSessionProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "recheck_proxy_path_advisory",
+      "lifecycle_status": "active",
+      "parameters": [
+        "force_refresh"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "ApiProfile",
+        "input_types": {
+          "force_refresh": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "Single-flight recheck lock prevents concurrent duplicate probes."
+        ],
+        "postconditions": [
+          "Returns ProxyPathAdvisoryProjection with monotonically incremented advisory_rev and broadcasts DATA_PROXY_ADVISORY_UPDATED."
+        ],
+        "invariants": [
+          "Probe is strictly read-only and NEVER transmits real API keys or writes profile credentials; host_masked NEVER contains local absolute paths or secrets."
+        ],
+        "side_effects": {
+          "mutates": [
+            "ApiProfile"
+          ],
+          "emits": [
+            "TelemetryEvent"
           ]
         }
       }

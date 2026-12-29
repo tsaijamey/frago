@@ -177,6 +177,7 @@ class MessageType:
     DATA_MODEL_RANKING_UPDATED = "data_model_ranking_updated"
     DATA_HARNESS_SUBSCRIPTIONS_UPDATED = "data_harness_subscriptions_updated"
     DATA_SESSION_INDEX_HEALTH_UPDATED = "data_session_index_health_updated"
+    DATA_PROXY_ADVISORY_UPDATED = "data_proxy_advisory_updated"
 
     # PA event stream (real-time PA decision visibility for Timeline)
     PA_INGESTION = "pa_ingestion"
@@ -425,5 +426,16 @@ async def broadcast_session_index_health_updated(
     snap = dict(health or {})
     snap.setdefault("server_boot_id", get_server_boot_id())
     message = create_message(MessageType.DATA_SESSION_INDEX_HEALTH_UPDATED, snap)
+    await manager.broadcast(message)
+    return snap
+
+
+async def broadcast_proxy_advisory_updated(
+    advisory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播本地代理路径临期预警复检更新事件（含单调 advisory_rev 与 server_boot_id）。"""
+    snap = dict(advisory or {})
+    snap.setdefault("server_boot_id", get_server_boot_id())
+    message = create_message(MessageType.DATA_PROXY_ADVISORY_UPDATED, snap)
     await manager.broadcast(message)
     return snap

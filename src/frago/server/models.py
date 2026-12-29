@@ -329,6 +329,7 @@ class SystemStatusResponse(BaseModel):
     session_counts_by_tier: dict[str, int] = Field(default_factory=dict)
     session_index_sync: dict[str, Any] | None = None
     tab_count: int = 0
+    proxy_advisory: dict[str, Any] | None = None
 
 
 class ServerInfoResponse(BaseModel):

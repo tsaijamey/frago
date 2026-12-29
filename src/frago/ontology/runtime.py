@@ -4168,3 +4168,49 @@ def build_reconcile_stalled_sessions_contract(
         input_types={"apply": bool},
         return_type=dict,
     )
+
+
+def build_recheck_proxy_path_advisory_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `recheck_proxy_path_advisory` kinetic action contract (Top-2 Gate 3)."""
+
+    def _result_valid(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        if res.get("status") not in {"ok", "expiring_soon", "expired", "check_degraded"}:
+            return False
+        if res.get("severity") not in {"none", "advisory", "urgent", "expired"}:
+            return False
+        for conn in res.get("affected_connections") or ():
+            if isinstance(conn, Mapping):
+                host = str(conn.get("host_masked") or "")
+                if host.startswith(("/", "~", "\\")) or "@" in host:
+                    return False
+        return True
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "recheck_proxy_path_advisory",
+        preconditions=(
+            ConditionCheck(
+                description="force_refresh MUST be a bool.",
+                predicate=lambda args: isinstance(args.get("force_refresh"), bool),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Projected proxy advisory MUST NOT expose local paths or credentials.",
+                predicate=lambda ctx: "result" not in ctx or _result_valid(ctx),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns valid ProxyPathAdvisoryProjection closed-set status and severity.",
+                predicate=_result_valid,
+            ),
+        ),
+        input_types={"force_refresh": bool},
+        return_type=dict,
+    )

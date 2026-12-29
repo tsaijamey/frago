@@ -1531,6 +1531,107 @@
       "priority": 195,
       "description": "PM-RELEASE-20261227-WHISPER-GIST-1: 每一条隔空加密来信在 UserPromptSubmit 阶段直接由钩子调 whisper verify --for-hook 核对独立本机投递账并注入主人三档安全约束（dedup always），零手工查册，伪造或跨轮重放当场拦截。",
       "created_at": "2026-12-27T00:50:00"
+    },
+    {
+      "id": "builtin-bash-secret-env-dump-deny",
+      "source": "builtin",
+      "event": "PreToolUse",
+      "match": {
+        "type": "any_of",
+        "clauses": [
+          {
+            "type": "all_of",
+            "clauses": [
+              {
+                "type": "path_regex",
+                "pattern": "(?i)(?:^|[/\\\\])(?:\\.frago[/\\\\]profiles\\.json|\\.ssh[/\\\\]id_[^/\\\\]+|\\.netrc|\\.env(?:\\.[^/\\\\]+)?)$",
+                "tools": [
+                  "Read"
+                ]
+              },
+              {
+                "type": "not",
+                "clause": {
+                  "type": "path_regex",
+                  "pattern": "(?i)\\.env\\.(?:example|sample|template|schema)$",
+                  "tools": [
+                    "Read"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "type": "all_of",
+            "clauses": [
+              {
+                "type": "bash_regex",
+                "pattern": "(?:^|[;&|(\\n`])[ \\t]*(?:(?:env|printenv)(?:[ \\t]+(?:-0|--null))?|export[ \\t]+-p|declare[ \\t]+-x)[ \\t]*(?:$|[;&|\\n)])"
+              },
+              {
+                "type": "not",
+                "clause": {
+                  "type": "bash_regex",
+                  "pattern": "\\b(?:env|printenv)\\b[^;\\n]*\\|[ \\t]*(?:cut[ \\t]+(?:-d[ \\t]*['\"]?=['\"]?[ \\t]+-f[ \\t]*1|-f[ \\t]*1[ \\t]+-d[ \\t]*['\"]?=['\"]?)|awk[ \\t]+(?:-F[ \\t]*['\"]?=['\"]?|FS=['\"]?=['\"]?)[^|;\\n]*\\$1\\b|sed[ \\t]+['\"]?s/=\\.\\*//)"
+                }
+              }
+            ]
+          },
+          {
+            "type": "all_of",
+            "clauses": [
+              {
+                "type": "bash_regex",
+                "pattern": "(?i)(?:^|[;&|(\\n`])[ \\t]*(?:(?:echo|printf)\\b[^\\n;&|]*\\$\\{?[A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|PASSWORD|PASSWD|PRIVATE_KEY|COOKIE|CREDENTIAL|ACCESS_KEY)[A-Z0-9_]*\\}?|printenv[ \\t]+(?:-[A-Za-z0-9]+[ \\t]+)*[A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|PASSWORD|PASSWD|PRIVATE_KEY|COOKIE|CREDENTIAL|ACCESS_KEY)[A-Z0-9_]*\\b|(?:python3?|node|ruby|perl)\\b[^\\n;&|]*(?:os\\.environ|process\\.env)[^\\n;&|]*(?:print|console\\.log|TOKEN|SECRET|API_KEY|PASSWORD|PRIVATE_KEY|COOKIE|CREDENTIAL|items\\(\\)|dict\\())"
+              },
+              {
+                "type": "not",
+                "clause": {
+                  "type": "bash_regex",
+                  "pattern": "(?i)\\b(?:rg|grep)\\b[^\\n;&|]*(?:-[a-zA-Z]*l[a-zA-Z]*|--files-with-matches)"
+                }
+              }
+            ]
+          },
+          {
+            "type": "all_of",
+            "clauses": [
+              {
+                "type": "bash_regex",
+                "pattern": "(?i)(?:^|[;&|(\\n`])[ \\t]*(?:cat|head|tail|less|more|sed|awk|bat|nl|jq|grep|rg|python3?|perl|ruby|base64|xxd|hexdump|strings)\\b[^\\n;&|]*(?:~/\\.frago/profiles\\.json|\\$HOME/\\.frago/profiles\\.json|\\.frago/profiles\\.json|~/\\.ssh/id_[A-Za-z0-9_.-]+|\\$HOME/\\.ssh/id_[A-Za-z0-9_.-]+|/\\.ssh/id_[A-Za-z0-9_.-]+|~/\\.netrc|\\$HOME/\\.netrc|/\\.netrc|(?:^|[\\s'\"=/])\\.env(?:\\.[A-Za-z0-9_-]+)?(?:$|[\\s'\"&;|)]))"
+              },
+              {
+                "type": "not",
+                "clause": {
+                  "type": "any_of",
+                  "clauses": [
+                    {
+                      "type": "bash_regex",
+                      "pattern": "(?i)\\b(?:rg|grep)\\b[^\\n;&|]*(?:-[a-zA-Z]*l[a-zA-Z]*|--files-with-matches)"
+                    },
+                    {
+                      "type": "bash_regex",
+                      "pattern": "(?i)\\.env\\.(?:example|sample|template|schema)\\b"
+                    },
+                    {
+                      "type": "bash_regex",
+                      "pattern": "(?i)\\bfrago[ \\t]+profile\\b"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "action": {
+        "type": "deny_tool_call",
+        "reason": "【已拦截·防凭据与敏感环境变量倾倒】\n检测到试图直接输出全量环境变量、打印敏感凭据变量值或读取本地密钥/凭据文件。为防止密钥进入会话转录或泄露至外部中继，已硬拦截本次操作。\n\n安全替代做法：\n- 仅查看变量名（不吐值）：`printenv | cut -d= -f1 | grep -i <关键词>` 或 `env | awk -F= '{print $1}'`\n- 仅判断变量是否已设置：`[ -n \"${VAR:-}\" ] && echo set || echo unset`\n- 仅检出命中文件名（不打印内容）：`rg -l <模式>` 或 `grep -rl <模式>`\n- 查看已脱敏连接摘要：`frago profile list`"
+      },
+      "dedup_scope": "always",
+      "priority": 295,
+      "description": "PM-RELEASE-20261229-TOP2-SECURITY-GATE-1 (禁豁免正式放行): 随包默认防凭据倾倒硬护栏，拦截裸 env/printenv/export -p、敏感变量取值打印及直读 profiles.json/.ssh/id_*/.netrc/.env；零误杀合法环境变量前缀命令（env FOO=bar pytest、env -u DEBUG ...、NODE_ENV=test ...）、仅列变量名管道与 rg -l / grep -rl 无吐值检查。",
+      "created_at": "2026-12-29T00:00:00"
     }
   ]
 }
