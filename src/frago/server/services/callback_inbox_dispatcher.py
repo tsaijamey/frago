@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import re
 import threading
 import time
@@ -20,11 +22,130 @@ from typing import Any
 from frago.server.services import workbench_queue
 from frago.server.services.timer_wheel import TimerHandle, get_default_timer_scheduler
 from frago.session import async_dispatch, record_reader
+from frago.session.boot_ledger import (
+    get_callback_warmup_remaining_s,
+    get_cold_caller_stagger_seconds,
+    is_in_post_reboot_recovery_window,
+)
 
 logger = logging.getLogger(__name__)
 
 _DEBOUNCE_TIMERS_LOCK = threading.Lock()
 _DEBOUNCE_TIMERS: dict[str, TimerHandle] = {}
+
+#: Top-3 Root Cause 1: cold-caller stagger pacing state (1 cold caller / 5s).
+_STAGGER_LOCK = threading.Lock()
+_LAST_COLD_CALLER_WAKE_MONO: float = 0.0
+
+#: Top-3 Root Cause 4: fake-busy secondary verification threshold (120s).
+DEFAULT_CALLBACK_FAKE_BUSY_CHECK_S: float = 120.0
+
+
+def _fake_busy_threshold_s() -> float:
+    raw = os.environ.get("FRAGO_CALLBACK_FAKE_BUSY_CHECK_S", "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            return max(1.0, float(raw))
+    return DEFAULT_CALLBACK_FAKE_BUSY_CHECK_S
+
+
+def reset_cold_caller_stagger_for_test() -> None:
+    """Reset in-memory cold-caller stagger timer (for unit tests)."""
+    global _LAST_COLD_CALLER_WAKE_MONO
+    with _STAGGER_LOCK:
+        _LAST_COLD_CALLER_WAKE_MONO = 0.0
+
+
+def _maybe_clear_stale_injecting_lock(session_id: str) -> bool:
+    """Detect and clear dead-PID or expired ``workbench-inject.lock`` / queue-state injecting lock."""
+    try:
+        directory = workbench_queue.queue_dir(session_id)
+    except Exception:  # noqa: BLE001
+        return False
+    st = workbench_queue._read_queue_state(directory)
+    if not st or not st.get("injecting"):
+        return False
+    pid = st.get("injecting_pid")
+    started_ms = st.get("injecting_started_at_ms") or 0
+    now_ms = int(time.time() * 1000)
+    stale_by_age = bool(started_ms and (now_ms - int(started_ms)) >= workbench_queue.CROSS_PROCESS_INJECT_STALE_MS)
+    stale_by_dead_pid = isinstance(pid, int) and pid > 0 and not async_dispatch._is_pid_alive(pid)
+    if not (stale_by_age or stale_by_dead_pid):
+        return False
+    with contextlib.suppress(Exception):
+        with workbench_queue._lock_for(session_id):
+            latest = workbench_queue._read_queue_state(directory)
+            if latest.get("injecting"):
+                latest["injecting"] = False
+                latest.pop("injecting_pid", None)
+                latest.pop("injecting_started_at_ms", None)
+                workbench_queue._write_queue_state(directory, latest)
+                logger.warning(
+                    "[callback_fake_busy_unblocked] Cleared stale injecting lock for session=%s "
+                    "(dead_pid=%s, stale_age=%s, pid=%s)",
+                    session_id,
+                    stale_by_dead_pid,
+                    stale_by_age,
+                    pid,
+                )
+                return True
+    return False
+
+
+def _secondary_verify_fake_busy(
+    session_id: str,
+    reason: str,
+    *,
+    pending_jobs: Sequence[async_dispatch.AsyncDispatchJob],
+    records: Sequence[Any] | None = None,
+    now_ts: float | None = None,
+) -> tuple[bool, float]:
+    """Run authoritative secondary verification when jobs stay blocked by busy/not_stopped/injecting >120s.
+
+    Returns ``(unblocked, max_wait_s)``.
+    """
+    if reason not in ("session_busy", "not_stopped", "injecting"):
+        return False, 0.0
+    now = float(now_ts) if now_ts is not None else time.time()
+    threshold_s = _fake_busy_threshold_s()
+    max_wait_s = 0.0
+    for j in pending_jobs:
+        ref_ts = (
+            async_dispatch._parse_utc_ts(getattr(j, "first_eligible_at", None))
+            or async_dispatch._parse_utc_ts(getattr(j, "worker_finished_at", None))
+            or async_dispatch._parse_utc_ts(getattr(j, "updated_at", None))
+        )
+        if ref_ts is not None:
+            max_wait_s = max(max_wait_s, max(0.0, now - ref_ts))
+    if max_wait_s < threshold_s:
+        return False, max_wait_s
+
+    unblocked = False
+    if reason == "injecting":
+        unblocked = _maybe_clear_stale_injecting_lock(session_id)
+    else:
+        # Authoritative secondary probe: confirm whether live process is truly running or fake-busy
+        resident_alive = async_dispatch._is_resident_interactive_alive(session_id)
+        if not resident_alive:
+            # No live resident process exists: session_busy / not_stopped is a fake-busy stall!
+            unblocked = True
+        elif reason == "not_stopped":
+            # Resident process exists, check if transcript already settled on a reply or stop turn
+            recs = list(records) if records is not None else []
+            if recs:
+                last_kind = str(_record_field(recs[-1], "kind") or "")
+                if last_kind in ("agent.say", "error"):
+                    unblocked = True
+
+    logger.warning(
+        "[callback_long_wait_diagnostic] session=%s reason=%s wait_s=%.1f unblocked=%s jobs=%s",
+        session_id,
+        reason,
+        max_wait_s,
+        unblocked,
+        [j.job_id for j in pending_jobs],
+    )
+    return unblocked, max_wait_s
 
 
 def _record_field(rec: Any, key: str) -> Any:
@@ -191,6 +312,16 @@ def try_deliver_callback_inbox(
             records=records,
             check_inject_lock=False,
         )
+        if reason in ("session_busy", "not_stopped"):
+            pending_for_diag = async_dispatch.list_callback_inbox_jobs(sid, states=("queued",))
+            unblocked, _wait_s = _secondary_verify_fake_busy(
+                sid,
+                reason,
+                pending_jobs=pending_for_diag,
+                records=records,
+            )
+            if unblocked:
+                reason = None
         if reason is not None:
             mapped_disp = "session_busy" if reason == "injecting" else reason
             if mapped_disp in async_dispatch.CALLBACK_WAIT_DISPOSITIONS:
@@ -605,8 +736,21 @@ def schedule_debounced_callback_drain(
 def patrol_callback_inboxes(
     *,
     debounce_ms: int = async_dispatch.CALLBACK_INBOX_DEBOUNCE_MS,
+    ignore_warmup: bool = False,
+    now_ts: float | None = None,
+    now_mono: float | None = None,
 ) -> list[str]:
-    """巡检所有存在待投递回执的发起方会话，安全空闲时合并投递。"""
+    """巡检所有存在待投递回执的发起方会话，安全空闲时合并投递（遵循冷重启预热窗与 1路/5s 冷唤醒错峰）。"""
+    global _LAST_COLD_CALLER_WAKE_MONO
+    if not ignore_warmup:
+        remaining_warmup = get_callback_warmup_remaining_s(now_ts=now_ts)
+        if remaining_warmup > 0.0:
+            logger.debug(
+                "CallbackInbox patrol paused during post-boot warmup (%.1fs remaining)",
+                remaining_warmup,
+            )
+            return []
+
     try:
         async_dispatch.ensure_active_dispatch_index_initialized()
     except Exception as exc:  # noqa: BLE001
@@ -616,6 +760,7 @@ def patrol_callback_inboxes(
     except Exception as exc:  # noqa: BLE001
         logger.warning("后台巡检清理陈旧回调认领锁失败：%s", exc)
     delivered_sids: list[str] = []
+    stagger_s = get_cold_caller_stagger_seconds()
     callers = sorted(async_dispatch.list_active_callback_callers())
     for sid in callers:
         try:
@@ -624,6 +769,30 @@ def patrol_callback_inboxes(
             if not pending:
                 async_dispatch.unregister_active_callback_caller(sid)
                 continue
+
+            # Clear dead-PID/stale injecting lock if jobs waited >120s
+            _secondary_verify_fake_busy(
+                sid,
+                "injecting",
+                pending_jobs=pending,
+                now_ts=now_ts,
+            )
+
+            # Cold-caller stagger pacing (active during post-reboot recovery window):
+            # at most 1 cold caller (no live tmux/coreagent) per stagger_s (default 5s)
+            # so host reboot storms never dogpile CLI cold starts.
+            in_reboot_recovery = is_in_post_reboot_recovery_window(now_ts=now_ts)
+            is_warm_caller = async_dispatch._is_resident_interactive_alive(sid)
+            cur_mono = float(now_mono) if now_mono is not None else time.monotonic()
+            if in_reboot_recovery and (not is_warm_caller) and stagger_s > 0.0:
+                with _STAGGER_LOCK:
+                    if (
+                        _LAST_COLD_CALLER_WAKE_MONO > 0.0
+                        and (cur_mono - _LAST_COLD_CALLER_WAKE_MONO) < stagger_s
+                    ):
+                        continue
+                    _LAST_COLD_CALLER_WAKE_MONO = cur_mono
+
             outcome = try_deliver_callback_inbox(
                 sid,
                 debounce_ms=debounce_ms,

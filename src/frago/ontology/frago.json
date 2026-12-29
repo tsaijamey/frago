@@ -1127,7 +1127,7 @@
           "src/frago/server/services/workbench_queue.py",
           "src/frago/server/services/workbench_queue_patrol_service.py"
         ],
-        "description": "异步回传报文的送达状态（queued 已入队 CallbackInbox、delivering 送达中、delivered 已落进发起方会话记录、failed 最终送不到），通过 exhibits_state 挂载于 CallbackDeliveryProcess。合法跃迁：queued→delivering→delivered；delivering→queued（忙态/挂卡/抢占/瞬态投递失败退回排队并携带退避）；delivering→failed、queued→failed；failed→queued（受控恢复边：仅限非永久性故障 failure_kind != 'permanent' 且提供非空 reason 时由恢复巡检重新入队）。delivered 为严格不可逆终态，且不得绕过 delivering 直接到 delivered。"
+        "description": "异步回传报文的送达状态（queued 已入队 CallbackInbox、delivering 送达中、delivered 已落进发起方会话记录、failed 最终送不到），通过 exhibits_state 挂载于 CallbackDeliveryProcess。合法跃迁：queued→delivering→delivered；delivering→queued（忙态/挂卡/抢占/瞬态投递失败退回排队并携带 8 阶 60 分钟长尾退避，剥离宿主机关机时长）；delivering→failed、queued→failed；failed→queued（受控恢复边：非永久性故障 failure_kind != 'permanent' 且提供非空 reason 时由恢复巡检或跨重启打捞重新入队；exit_code == 0 完工单在 24h 内保留可自愈与 hook_piggyback 顺风车资格）。delivered 为严格不可逆终态，且不得绕过 delivering 直接到 delivered。"
       },
       {
         "class_id": "CallbackWaitDisposition",
@@ -1149,6 +1149,24 @@
           "src/frago/ontology/projectors.py#CALLBACK_WAIT_DISPOSITIONS"
         ],
         "description": "异步回传等待处置切面（~R，通过 exhibits_state 挂载于 CallbackDeliveryProcess）：eligible 就绪待投、blocked_by_card 等待人类决策卡（严禁回收）、human_queue_pending 让路人类任务、session_busy 发起方忙碌（含 injecting 归并）、not_stopped 回合未收口、caller_unreachable 发起方物理不可达（普通关闭页面或离线休眠严禁判为此态）。进入 delivered 终态时清空为 null；进入 failed / 孤儿回收终态时保留末态至 prior_wait_disposition 留痕。同步维护单调首次就绪时刻 first_eligible_at（只写一次，不被二次阻塞擦除）以严格切分合法等待时间与真实调度延迟。"
+      },
+      {
+        "class_id": "CallbackWatcherOwnershipState",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "CallbackDeliveryProcess",
+        "allowed_values": [
+          "watcher_owned",
+          "server_adopted",
+          "orphan_reaped"
+        ],
+        "current_code_locations": [
+          "src/frago/session/async_dispatch.py#AsyncDispatchJob",
+          "src/frago/session/async_dispatch.py#adopt_orphan_dispatch_watcher",
+          "src/frago/session/boot_ledger.py#record_server_boot_and_detect_cold_reboot",
+          "src/frago/ontology/projectors.py#CALLBACK_WATCHER_OWNERSHIP_STATES"
+        ],
+        "description": "异步派发与回传过程的跨重启托管归属状态（~R，挂载于 CallbackDeliveryProcess）：watcher_owned（由原始独立 watcher 子进程盯梢）、server_adopted（原 watcher 跨重启或意外退出后由当前 frago server 进程接管托管，不再按 4h 孤儿回收）、orphan_reaped（仅在目标或发起方永久不可达时经受控回收进入终态）。"
       },
       {
         "class_id": "DispatchRunState",
@@ -4978,6 +4996,89 @@
           "emits": [
             "TelemetryEvent"
           ]
+        }
+      }
+    },
+    {
+      "action_id": "adopt_orphan_dispatch_watcher",
+      "lifecycle_status": "active",
+      "parameters": [
+        "job_id",
+        "new_owner_boot_id",
+        "prior_job_status",
+        "prior_delivery_state",
+        "reason"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | AgentKernel",
+        "target_range": "CallbackDeliveryProcess",
+        "input_types": {
+          "job_id": "str",
+          "new_owner_boot_id": "str",
+          "prior_job_status": "str",
+          "prior_delivery_state": "str",
+          "reason": "str"
+        },
+        "return_type": "dict[str, Any]",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "job_id MUST be a non-empty string.",
+          "new_owner_boot_id MUST be a non-empty string.",
+          "prior_delivery_state MUST NOT be 'delivered' and prior_job_status MUST NOT be in {'completed', 'failed', 'superseded', 'cancelled'}."
+        ],
+        "postconditions": [
+          "Job transitions watcher_ownership to 'server_adopted', persists owner_boot_id=new_owner_boot_id and adopted_at timestamp without destroying queued callback payloads."
+        ],
+        "invariants": [
+          "Server adoption NEVER downgrades a delivered job or discards exit_code == 0 callback results."
+        ],
+        "side_effects": {
+          "mutates": [
+            "CallbackDeliveryProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "validate_worker_resume_target_boundary",
+      "lifecycle_status": "active",
+      "parameters": [
+        "target_session_id",
+        "target_employee_id",
+        "mode",
+        "allow_override"
+      ],
+      "signature": {
+        "initiator_domain": "DomainEmployeeRole | PrimarySchedulerRole | HumanPrincipal",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "target_session_id": "str",
+          "target_employee_id": "str | None",
+          "mode": "str",
+          "allow_override": "bool"
+        },
+        "return_type": "dict[str, Any]",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "target_session_id MUST be a non-empty string.",
+          "When allow_override is False and target_employee_id is non-empty, worker/resume targeting an employee-owned session MUST be rejected before creating any disp-* job or spawning any watcher."
+        ],
+        "postconditions": [
+          "Returns boundary validation status dict with target_session_id and allowed flag."
+        ],
+        "invariants": [
+          "Employee-owned sessions are NEVER silently hijacked by generic worker/resume channels."
+        ],
+        "side_effects": {
+          "mutates": []
         }
       }
     }

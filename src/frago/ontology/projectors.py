@@ -859,6 +859,11 @@ CALLBACK_ORPHAN_RUNNING_GRACE_S: float = 300.0
 CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S: float = 1800.0
 CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S: float = 4 * 3600.0
 CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS: int = 2
+CALLBACK_WATCHER_OWNERSHIP_STATES: tuple[str, ...] = (
+    "watcher_owned",
+    "server_adopted",
+    "orphan_reaped",
+)
 CALLBACK_DELIVERY_TRANSITIONS: Mapping[str, frozenset[str]] = {
     "queued": frozenset({"delivering", "failed"}),
     "delivering": frozenset({"delivered", "queued", "failed"}),

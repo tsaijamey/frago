@@ -48,12 +48,20 @@ from frago.ontology import (
     CALLBACK_ORPHAN_RUNNING_GRACE_S,
     CALLBACK_WAIT_DISPOSITIONS,
     ActionContractError,
+    build_adopt_orphan_dispatch_watcher_contract,
     build_claim_callback_inbox_contract,
     build_finalize_dispatch_job_contract,
     build_reap_orphan_dispatch_job_contract,
     build_record_callback_delivery_outcome_contract,
+    build_validate_worker_resume_target_boundary_contract,
     compute_callback_wait_disposition,
     ontological_action,
+)
+from frago.session.boot_ledger import (
+    current_server_boot_id,
+    get_host_boot_time_epoch,
+    has_host_rebooted_since,
+    is_in_post_reboot_recovery_window,
 )
 from frago.session.hot_cache import register_hot_cache
 from frago.session.report_offload import (
@@ -73,8 +81,9 @@ _async_spawner_override: Callable[[Path], None] | None = None
 _callback_sender_override: Callable[[str, str, str | None], bool] | None = None
 
 CALLBACK_DELIVERY_MAX_ATTEMPTS = 8
-CALLBACK_DELIVERY_BACKOFF_SECONDS: tuple[int, ...] = (5, 15, 30, 60, 120, 300, 600, 900)
+CALLBACK_DELIVERY_BACKOFF_SECONDS: tuple[int, ...] = (15, 30, 60, 120, 300, 600, 900, 1800)
 RECOVERABLE_FAILED_WINDOW_SECONDS = 24 * 60 * 60
+CALLBACK_MAX_REBOOT_SALVAGE_COUNT = 3
 DEFAULT_ASYNC_DISPATCH_MAX_WALL_S = 6 * 3600.0
 _LIGHTWEIGHT_QUEUE_MAX_TEXT = 100_000
 
@@ -216,6 +225,9 @@ _TRANSIENT_DELIVERY_MARKERS: tuple[str, ...] = (
     "no module named",
     "connectionrefused",
     "connection refused",
+    "econnrefused",
+    "broken pipe",
+    "reset by peer",
     "timed out",
     "timeout",
     "temporarily",
@@ -226,6 +238,23 @@ _TRANSIENT_DELIVERY_MARKERS: tuple[str, ...] = (
     "retained in queue",
     "transient",
     "patrol",
+    "did not accept",
+    "not_accepted",
+    "did not confirm",
+    "unconfirmed",
+    "cold start",
+    "cold_start",
+    "proxy",
+    "502",
+    "503",
+    "504",
+    "429",
+    "tmux",
+    "socket",
+    "warming",
+    "warmup",
+    "reconnecting",
+    "circuit breaker tripped (transient",
 )
 
 
@@ -255,8 +284,8 @@ def _parse_utc_ts(raw: str | None) -> float | None:
 
 
 CALLBACK_PERMANENT_MAX_ATTEMPTS = 3
-CALLBACK_TRANSIENT_MAX_ATTEMPTS = 5
-CALLBACK_MAX_RETRY_WINDOW_S = 900.0
+CALLBACK_TRANSIENT_MAX_ATTEMPTS = 8
+CALLBACK_MAX_RETRY_WINDOW_S = 3600.0
 _PERMANENT_CALLBACK_ERROR_RE = re.compile(
     r"(?i)(?:eligibility\s+check\s+failed|not\s+found|unknown\s+session|"
     r"archived|unauthorized|forbidden|invalid\s+session|permanently|\beof\b)"
@@ -264,7 +293,15 @@ _PERMANENT_CALLBACK_ERROR_RE = re.compile(
 
 
 def _is_permanent_callback_error(reason: str | None) -> bool:
-    return bool(reason and _PERMANENT_CALLBACK_ERROR_RE.search(reason))
+    if not reason:
+        return False
+    # Never classify explicit transient cold-start/tmux/proxy/unconfirmed failures as permanent.
+    if _is_transient_delivery_error(None, reason) and not re.search(
+        r"(?i)(?:unknown\s+session|invalid\s+session|permanently|archived|unauthorized|forbidden)",
+        reason,
+    ):
+        return False
+    return bool(_PERMANENT_CALLBACK_ERROR_RE.search(reason))
 
 
 def _compute_next_retry_at(attempts: int, *, now_ts: float | None = None) -> str:
@@ -642,6 +679,12 @@ class AsyncDispatchJob:
     caller_audience: str | None = None
     caller_conv_key: str | None = None
     redirected_from: str | None = None
+    active_retry_window_started_at: str | None = None
+    last_attempt_host_boot_epoch: float | None = None
+    reboot_salvage_count: int = 0
+    watcher_ownership: str = "watcher_owned"  # "watcher_owned" | "server_adopted" | "orphan_reaped"
+    owner_boot_id: str | None = None
+    adopted_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -666,6 +709,10 @@ class AsyncDispatchJob:
             filtered["prompt_source"] = "file" if filtered.get("prompt_file") else "inline"
         if "model_source" not in filtered:
             filtered["model_source"] = "unknown"
+        if not filtered.get("watcher_ownership"):
+            filtered["watcher_ownership"] = (
+                "orphan_reaped" if filtered.get("reaped_at") else "watcher_owned"
+            )
         return cls(**filtered)
 
 
@@ -1369,6 +1416,145 @@ _RECORD_DELIVERY_OUTCOME_CONTRACT = build_record_callback_delivery_outcome_contr
 _FINALIZE_DISPATCH_JOB_CONTRACT = build_finalize_dispatch_job_contract()
 _CLAIM_CALLBACK_INBOX_CONTRACT = build_claim_callback_inbox_contract()
 _REAP_ORPHAN_DISPATCH_JOB_CONTRACT = build_reap_orphan_dispatch_job_contract()
+_ADOPT_ORPHAN_DISPATCH_WATCHER_CONTRACT = build_adopt_orphan_dispatch_watcher_contract()
+_VALIDATE_WORKER_RESUME_BOUNDARY_CONTRACT = build_validate_worker_resume_target_boundary_contract()
+
+
+class EmployeeSessionWorkerResumeForbiddenError(ActionContractError):
+    """Pre-submit hard block: generic worker/resume MUST NOT target an employee-owned session."""
+
+    def __init__(
+        self,
+        *,
+        target_session_id: str,
+        target_employee_id: str,
+        caller_employee_id: str | None = None,
+        recommended_command: str,
+    ) -> None:
+        self.target_session_id = target_session_id
+        self.target_employee_id = target_employee_id
+        self.caller_employee_id = caller_employee_id
+        self.recommended_command = recommended_command
+        self.message = (
+            f"禁止通过通用 worker 通道（frago agent --resume）续接数字员工会话 {target_session_id}"
+            f"（归属岗位：{target_employee_id}）。"
+            f"请改用员工专用通道：{recommended_command}"
+        )
+        super().__init__(self.message)
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "error_code": "worker_resume_employee_session_forbidden",
+            "target_session_id": self.target_session_id,
+            "target_employee_id": self.target_employee_id,
+            "caller_employee_id": self.caller_employee_id,
+            "recommended_command": self.recommended_command,
+            "message": self.message,
+        }
+
+
+def _resolve_target_session_employee_owner(target_session_id: str) -> str | None:
+    """Authoritatively resolve whether ``target_session_id`` belongs to a registered employee."""
+    clean_sid = str(target_session_id or "").strip()
+    if not clean_sid:
+        return None
+    candidates = [clean_sid]
+    canonical = _canonical_target_session_id(clean_sid)
+    if canonical and canonical not in candidates:
+        candidates.append(canonical)
+
+    # 1. SessionOntologyService authoritative employee_id lookup
+    with contextlib.suppress(Exception):
+        from frago.session.service import get_default_session_service
+
+        svc = get_default_session_service()
+        for sid in candidates:
+            rec = svc.get_session(sid)
+            if rec is not None:
+                emp_id = str(getattr(rec, "employee_id", None) or "").strip()
+                if emp_id:
+                    return emp_id
+
+    # 2. Employee service / post active_session_ids attribution lookup
+    with contextlib.suppress(Exception):
+        from frago.employee.service import resolve_session_employee_id
+
+        for sid in candidates:
+            emp_id = resolve_session_employee_id(sid)
+            if isinstance(emp_id, str) and emp_id.strip():
+                return emp_id.strip()
+    return None
+
+
+@ontological_action(_VALIDATE_WORKER_RESUME_BOUNDARY_CONTRACT)
+def _enforce_worker_resume_boundary_contract(
+    *,
+    target_session_id: str,
+    target_employee_id: str | None,
+    mode: str,
+    allow_override: bool,
+) -> dict[str, Any]:
+    return {
+        "target_session_id": target_session_id,
+        "target_employee_id": target_employee_id,
+        "mode": mode,
+        "allowed": True,
+    }
+
+
+def validate_worker_resume_target_boundary(
+    target_session_id: str,
+    *,
+    caller_session_id: str | None = None,
+    mode: str = "resume",
+) -> dict[str, Any]:
+    """Pre-submit boundary guard: block ``worker/resume`` targeting employee-owned sessions."""
+    clean_sid = str(target_session_id or "").strip()
+    if not clean_sid:
+        return {"target_session_id": "", "target_employee_id": None, "mode": mode, "allowed": True}
+
+    block_enabled = os.environ.get("FRAGO_BLOCK_WORKER_RESUME_EMPLOYEE", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    target_emp_id = _resolve_target_session_employee_owner(clean_sid)
+    if target_emp_id and block_enabled:
+        caller_emp_id: str | None = None
+        if caller_session_id:
+            with contextlib.suppress(Exception):
+                _, caller_emp_id = is_employee_caller_session(caller_session_id)
+        if caller_emp_id and caller_emp_id == target_emp_id:
+            recommended = (
+                f'frago employee clone --resume {clean_sid} "你的续接指令"'
+            )
+        else:
+            recommended = (
+                f'frago employee invoke {target_emp_id} --resume {clean_sid} "你的跨岗协查指令"'
+            )
+        try:
+            _enforce_worker_resume_boundary_contract(
+                target_session_id=clean_sid,
+                target_employee_id=target_emp_id,
+                mode=mode,
+                allow_override=False,
+            )
+        except ActionContractError as exc:
+            raise EmployeeSessionWorkerResumeForbiddenError(
+                target_session_id=clean_sid,
+                target_employee_id=target_emp_id,
+                caller_employee_id=caller_emp_id,
+                recommended_command=recommended,
+            ) from exc
+
+    return _enforce_worker_resume_boundary_contract(
+        target_session_id=clean_sid,
+        target_employee_id=target_emp_id,
+        mode=mode,
+        allow_override=not block_enabled,
+    )
 
 _ACTIVE_CALLBACK_CALLERS_FILENAME = ".active-callback-callers.json"
 _ACTIVE_CALLBACK_CALLERS_LOCK_FILENAME = ".active-callback-callers.lock"
@@ -2576,6 +2762,35 @@ def recover_stale_delivering_callbacks(
     return recovered
 
 
+def _is_salvageable_transient_failed_job(
+    job: AsyncDispatchJob,
+    *,
+    now_ts: float | None = None,
+) -> bool:
+    """Return True if an ``exit_code == 0`` transient-failed job is within 24h salvage/piggyback window."""
+    if os.environ.get("FRAGO_CALLBACK_REBOOT_SALVAGE", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    if int(getattr(job, "exit_code", 0) or 0) != 0:
+        return False
+    if (getattr(job, "delivery_state", "") or "").strip().lower() != "failed":
+        return False
+    if (getattr(job, "delivery_failure_kind", None) or "").strip().lower() == "permanent":
+        return False
+    if (getattr(job, "failure_kind", None) or "").strip().lower() == "permanent":
+        return False
+    if getattr(job, "reaped_at", None) or getattr(job, "reap_reason", None):
+        return False
+    if (job.status or "").strip().lower() in ("completed", "cancelled", "superseded"):
+        return False
+    now = float(now_ts) if now_ts is not None else time.time()
+    ref_ts = _parse_utc_ts(
+        job.worker_finished_at or job.execution_completed_at or job.updated_at or job.created_at
+    )
+    if ref_ts is None:
+        return False
+    return (now - ref_ts) <= RECOVERABLE_FAILED_WINDOW_SECONDS
+
+
 def claim_ready_callbacks_for_session(
     caller_session_id: str,
     *,
@@ -2592,12 +2807,30 @@ def claim_ready_callbacks_for_session(
         return []
     with callback_claim_lock(sid):
         recover_stale_delivering_callbacks(sid, stale_after_s=stale_after_s)
+        # Top-3 hook_piggyback ride-along: salvage exit_code=0 transient-failed jobs within 24h
+        # via legal failed -> queued transition so completed reports are never lost.
+        if delivery_channel == "hook_piggyback":
+            now_s = time.time()
+            for failed_job in list_callback_inbox_jobs(sid, states=("failed",)):
+                if not _is_salvageable_transient_failed_job(failed_job, now_ts=now_s):
+                    continue
+                with contextlib.suppress(ActionContractError):
+                    record_callback_delivery_outcome(
+                        failed_job.job_id,
+                        from_state="failed",
+                        to_state="queued",
+                        reason="hook_piggyback salvage of transient-failed exit_code=0 job",
+                        prior_delivery_state="failed",
+                        failure_kind="transient",
+                        next_retry_at=None,
+                    )
         queued = list_callback_inbox_jobs(sid, states=("queued",))
         now_epoch_s = time.time()
         queued = [
             j
             for j in queued
-            if not j.next_retry_at
+            if delivery_channel == "hook_piggyback"
+            or not j.next_retry_at
             or (_parse_utc_ts(j.next_retry_at) or 0.0) <= now_epoch_s
         ]
         if not queued:
@@ -2693,19 +2926,49 @@ def finalize_claimed_callbacks(
                             prior_delivery_state=cur_ds,
                         )
                     else:
+                        now_ts = time.time()
+                        cur_boot_epoch = get_host_boot_time_epoch()
+                        prev_boot_epoch = getattr(cur, "last_attempt_host_boot_epoch", None)
+                        rebooted_since_attempt = has_host_rebooted_since(
+                            prev_boot_epoch, current_boot_epoch=cur_boot_epoch
+                        )
+                        # Downtime stripping: measure active retry elapsed strictly from
+                        # active_retry_window_started_at (NEVER raw wall-clock since worker_finished_at),
+                        # and reset the active retry window whenever a host reboot occurred.
+                        active_started_iso = getattr(cur, "active_retry_window_started_at", None)
+                        if rebooted_since_attempt or not active_started_iso:
+                            active_started_ts = now_ts
+                            active_started_iso = _utc_iso_from_ts(now_ts)
+                        else:
+                            active_started_ts = _parse_utc_ts(active_started_iso) or now_ts
+
+                        # Persist updated active window anchor & host boot epoch on disk
+                        jp = dispatch_store_dir() / f"{cur.job_id}.json"
+                        with locked_file(jp):
+                            disk_j = load_dispatch_job(jp)
+                            if disk_j is not None:
+                                disk_j.active_retry_window_started_at = active_started_iso
+                                if cur_boot_epoch is not None:
+                                    disk_j.last_attempt_host_boot_epoch = cur_boot_epoch
+                                if rebooted_since_attempt and not _is_permanent_callback_error(err_text):
+                                    # Reset attempt counter across host reboot so first post-reboot cold fail
+                                    # never immediately trips at attempts==2.
+                                    disk_j.delivery_attempts = 0
+                                save_dispatch_job(disk_j)
+                                cur = disk_j
+
                         next_attempts = int(getattr(cur, "delivery_attempts", 0) or 0) + 1
                         is_permanent = _is_permanent_callback_error(err_text)
-                        started_ts = (
-                            _parse_utc_ts(getattr(cur, "worker_finished_at", None))
-                            or _parse_utc_ts(getattr(cur, "execution_completed_at", None))
-                        )
-                        elapsed_s = (
-                            max(0.0, time.time() - started_ts) if started_ts is not None else 0.0
-                        )
+                        elapsed_s = max(0.0, now_ts - active_started_ts)
+                        in_reboot_window = is_in_post_reboot_recovery_window(now_ts=now_ts)
                         tripped = (
                             (is_permanent and next_attempts >= CALLBACK_PERMANENT_MAX_ATTEMPTS)
                             or (next_attempts >= CALLBACK_TRANSIENT_MAX_ATTEMPTS)
-                            or (next_attempts >= 2 and elapsed_s >= CALLBACK_MAX_RETRY_WINDOW_S)
+                            or (
+                                not in_reboot_window
+                                and next_attempts >= 2
+                                and elapsed_s >= CALLBACK_MAX_RETRY_WINDOW_S
+                            )
                         )
                         failure_kind = "permanent" if is_permanent else "transient"
                         if tripped:
@@ -2722,13 +2985,17 @@ def finalize_claimed_callbacks(
                                 failure_kind=failure_kind,
                                 next_retry_at=None,
                             )
+                            # Protect exit_code == 0 completed jobs on transient exhaustion:
+                            # keep job.status == "delivering" & failure_kind == "transient" so
+                            # 24h salvage & hook_piggyback ride-along remain available!
                             logger.error(
-                                "[callback_circuit_breaker] job=%s caller=%s tripped (%s, attempts=%d, elapsed=%.0fs): %s",
+                                "[callback_circuit_breaker] job=%s caller=%s tripped (%s, attempts=%d, active_elapsed=%.0fs, exit_code=%s): %s",
                                 cur.job_id,
                                 sid,
                                 failure_kind,
                                 next_attempts,
                                 elapsed_s,
+                                cur.exit_code,
                                 err_text,
                             )
                         else:
@@ -2739,7 +3006,7 @@ def finalize_claimed_callbacks(
                                 reason=err_text,
                                 prior_delivery_state=cur_ds,
                                 failure_kind=failure_kind,
-                                next_retry_at=_compute_next_retry_at(next_attempts),
+                                next_retry_at=_compute_next_retry_at(next_attempts - 1, now_ts=now_ts),
                             )
         _refresh_caller_callback_index(sid)
 
@@ -4949,6 +5216,12 @@ def dispatch_worker_turn_async(
     from frago.employee.service import check_execution_role_worker_dispatch_guard
 
     check_execution_role_worker_dispatch_guard(caller_session_id)
+    if mode == "resume" or (resume and str(resume).strip()):
+        validate_worker_resume_target_boundary(
+            target_session_id,
+            caller_session_id=caller_session_id,
+            mode=mode,
+        )
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     eff_caller_audience = _snapshot_caller_audience(caller_audience)
     clean_key = (supersede_key or "").strip() or None
@@ -5680,6 +5953,8 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         }
         if "profile_id" in sig.parameters:
             worker_kwargs["profile_id"] = job.profile_id
+        if "caller_session_id" in sig.parameters:
+            worker_kwargs["caller_session_id"] = job.caller_session_id
 
         last_exc = None
         exc_detail = ""
@@ -6266,28 +6541,84 @@ def reconcile_recoverable_callback_deliveries(
                         continue
                     if getattr(job, "reaped_at", None) or getattr(job, "reap_reason", None):
                         continue
-                    if int(getattr(job, "delivery_attempts", 0) or 0) > 1:
-                        continue
-                    if not _is_transient_delivery_error(None, job.delivery_error):
-                        continue
-                    ref_ts = _parse_utc_ts(job.completed_at or job.updated_at or job.created_at)
+                    ref_ts = _parse_utc_ts(
+                        job.worker_finished_at
+                        or job.execution_completed_at
+                        or job.completed_at
+                        or job.updated_at
+                        or job.created_at
+                    )
                     if ref_ts is None or (now - ref_ts) > RECOVERABLE_FAILED_WINDOW_SECONDS:
                         continue
 
+                    salvage_enabled = os.environ.get("FRAGO_CALLBACK_REBOOT_SALVAGE", "1").strip().lower() not in {
+                        "0",
+                        "false",
+                        "no",
+                        "off",
+                    }
+                    cur_boot_epoch = get_host_boot_time_epoch()
+                    cur_server_bid = current_server_boot_id()
+                    boot_changed = has_host_rebooted_since(
+                        getattr(job, "last_attempt_host_boot_epoch", None),
+                        current_boot_epoch=cur_boot_epoch,
+                    )
+                    server_boot_changed = bool(
+                        cur_server_bid
+                        and getattr(job, "owner_boot_id", None)
+                        and str(job.owner_boot_id).strip() != cur_server_bid
+                    )
+                    salvage_count = int(getattr(job, "reboot_salvage_count", 0) or 0)
+                    legacy_single_attempt_ok = (
+                        int(getattr(job, "delivery_attempts", 0) or 0) <= 1
+                        and _is_transient_delivery_error(None, job.delivery_error)
+                    )
+                    cross_reboot_salvage_ok = (
+                        salvage_enabled
+                        and int(getattr(job, "exit_code", 0) or 0) == 0
+                        and salvage_count < CALLBACK_MAX_REBOOT_SALVAGE_COUNT
+                        and (
+                            boot_changed
+                            or server_boot_changed
+                            or _is_transient_delivery_error(None, job.delivery_error)
+                            or (job.delivery_failure_kind or "").strip().lower() == "transient"
+                        )
+                    )
+                    if not (legacy_single_attempt_ok or cross_reboot_salvage_ok):
+                        continue
+
+                    recovery_reason = (
+                        f"Cross-reboot/transient salvage #{salvage_count + 1} "
+                        f"(boot_changed={boot_changed}, server_changed={server_boot_changed}): "
+                        f"{job.delivery_error or 'transient_failure'}"
+                    )
                     record_callback_delivery_outcome(
                         job.job_id,
                         from_state="failed",
                         to_state="queued",
-                        reason=f"Controlled patrol recovery of transient delivery failure: {job.delivery_error}",
+                        reason=recovery_reason,
                         prior_delivery_state=job.delivery_state,
                         failure_kind="transient",
                         next_retry_at=None,
                     )
                     recovered = load_dispatch_job(job_path) or job
-                    recovered.status = "running"
+                    recovered.status = (
+                        "delivering" if recovered.execution_completed_at else "running"
+                    )
                     recovered.completed_at = None
                     recovered.execution_completed_at = recovered.execution_completed_at or _utc_now()
+                    recovered.delivery_attempts = 0
+                    recovered.active_retry_window_started_at = _utc_iso_from_ts(now)
+                    if cur_boot_epoch is not None:
+                        recovered.last_attempt_host_boot_epoch = cur_boot_epoch
+                    recovered.reboot_salvage_count = salvage_count + 1
+                    recovered.watcher_ownership = "server_adopted"
+                    recovered.adopted_at = _utc_iso_from_ts(now)
+                    if cur_server_bid:
+                        recovered.owner_boot_id = cur_server_bid
                     save_dispatch_job(recovered)
+                    if recovered.caller_session_id:
+                        register_active_callback_caller(recovered.caller_session_id)
 
                     _item_id, already_deliv, _newly = (
                         _ensure_job_enqueued_idempotently_with_status(recovered)
@@ -6849,6 +7180,52 @@ def _try_salvage_completed_orphan_target(
     return True
 
 
+@ontological_action(_ADOPT_ORPHAN_DISPATCH_WATCHER_CONTRACT)
+def adopt_orphan_dispatch_watcher(
+    job_id: str,
+    new_owner_boot_id: str,
+    prior_job_status: str,  # noqa: ARG001 — verified by Ring 3 contract
+    prior_delivery_state: str,  # noqa: ARG001 — verified by Ring 3 contract
+    reason: str = "watcher_dead_server_adopted",
+) -> dict[str, Any]:
+    """Ring 3 action: transition an orphan-watcher dispatch job to ``server_adopted`` ownership."""
+    job_path = dispatch_store_dir() / f"{job_id}.json"
+    clean_boot = str(new_owner_boot_id or "").strip()
+    now_iso = _utc_now()
+    caller_sid = ""
+    with locked_file(job_path):
+        job = load_dispatch_job(job_path)
+        if job is None:
+            raise ActionContractError(
+                f"Dispatch job '{job_id}' does not exist; cannot adopt watcher."
+            )
+        disk_status = (job.status or "").strip().lower()
+        disk_ds = (getattr(job, "delivery_state", "queued") or "queued").strip().lower()
+        if disk_ds == "delivered" or disk_status in ("completed", "failed", "superseded", "cancelled"):
+            raise ActionContractError(
+                f"Dispatch job '{job_id}' is already terminal/delivered on disk; refusing to adopt."
+            )
+        job.watcher_ownership = "server_adopted"
+        job.owner_boot_id = clean_boot
+        job.adopted_at = now_iso
+        job.watcher_pid = None
+        caller_sid = (job.caller_session_id or "").strip()
+        save_dispatch_job(job)
+
+    if caller_sid and disk_status == "delivering":
+        with contextlib.suppress(Exception):
+            register_active_callback_caller(caller_sid)
+    return {
+        "job_id": job_id,
+        "watcher_ownership": "server_adopted",
+        "owner_boot_id": clean_boot,
+        "adopted_at": now_iso,
+        "reason": reason,
+        "status": disk_status,
+        "delivery_state": disk_ds,
+    }
+
+
 @ontological_action(_REAP_ORPHAN_DISPATCH_JOB_CONTRACT)
 def reap_orphan_dispatch_job(
     job_id: str,
@@ -6947,6 +7324,7 @@ def reap_orphan_dispatch_job(
         job.reaped_at = now_iso
         job.reap_reason = reap_reason
         job.reap_trigger = reap_trigger
+        job.watcher_ownership = "orphan_reaped"
         job.elapsed_since_update_s = round(float(elapsed_since_update_s), 3)
         job.grace_s = float(grace_s)
         if not job.error:
@@ -7001,6 +7379,8 @@ def reconcile_callback_ledger_and_orphans(
         "recovered_stale_delivering": [],
         "updated_dispositions": [],
         "salvaged": [],
+        "adopted_running": [],
+        "adopted_delivering": [],
         "finalized_exhausted": [],
         "redelivered_type_b": [],
         "reaped_type_a": [],
@@ -7008,6 +7388,7 @@ def reconcile_callback_ledger_and_orphans(
         "active_callers_healed": 0,
         "active_callers_pruned": 0,
     }
+    cur_server_boot_id = current_server_boot_id() or f"server-{os.getpid()}"
 
     # 1. 先记录初始索引快照，再合并磁盘活跃调用方并恢复卡死在 delivering 超过阈值的回执
     initial_callers, initial_seeded = _read_active_callback_callers_raw()
@@ -7097,13 +7478,48 @@ def reconcile_callback_ledger_and_orphans(
                     created_ts = _parse_utc_ts(job.created_at) or updated_ts
                     elapsed_update = max(0.0, now - updated_ts)
                     elapsed_create = max(0.0, now - created_ts)
-                    if (
+                    job_owner_boot = (getattr(job, "owner_boot_id", None) or "").strip()
+                    cross_restart_owner = bool(job_owner_boot and job_owner_boot != cur_server_boot_id)
+
+                    # Top-3 Root Cause 4: dead watcher or cross-restart running job with live target ->
+                    # adopt under current server ownership instead of leaving unowned or prematurely reaping.
+                    if not watcher_alive and target_alive:
+                        if (
+                            getattr(job, "watcher_ownership", "watcher_owned") != "server_adopted"
+                            or cross_restart_owner
+                        ):
+                            adopt_orphan_dispatch_watcher(
+                                job.job_id,
+                                new_owner_boot_id=cur_server_boot_id,
+                                prior_job_status=cur_status,
+                                prior_delivery_state=cur_ds,
+                                reason="running_target_alive_watcher_dead_adopted",
+                            )
+                            summary["adopted_running"].append(job.job_id)
+                        continue
+
+                    # Dead watcher & dead target: try salvaging completed target output immediately
+                    # if cross-restart OR past grace window (300s / 600s); reap cleanly if no output.
+                    should_salvage_or_reap = (
                         not watcher_alive
                         and not target_alive
-                        and elapsed_update >= CALLBACK_ORPHAN_RUNNING_GRACE_S
-                        and elapsed_create >= CALLBACK_ORPHAN_RUNNING_GRACE_S
-                    ):
+                        and (
+                            (
+                                elapsed_update >= CALLBACK_ORPHAN_RUNNING_GRACE_S
+                                and elapsed_create >= CALLBACK_ORPHAN_RUNNING_GRACE_S
+                            )
+                            or cross_restart_owner
+                        )
+                    )
+                    if should_salvage_or_reap:
                         if _try_salvage_completed_orphan_target(job, now_ts=now):
+                            adopt_orphan_dispatch_watcher(
+                                job.job_id,
+                                new_owner_boot_id=cur_server_boot_id,
+                                prior_job_status="delivering",
+                                prior_delivery_state="queued",
+                                reason="salvaged_completed_orphan_target",
+                            )
                             summary["salvaged"].append(job.job_id)
                             salvaged_cid = (job.caller_session_id or "").strip()
                             if salvaged_cid:
@@ -7122,23 +7538,31 @@ def reconcile_callback_ledger_and_orphans(
                                     summary["updated_dispositions"].append(job.job_id)
                             continue
 
-                        reap_orphan_dispatch_job(
-                            job.job_id,
-                            reap_reason="orphan_watcher_dead",
-                            reap_trigger=trigger,
-                            prior_job_status=cur_status,
-                            prior_delivery_state=cur_ds,
-                            prior_wait_disposition=getattr(job, "wait_disposition", None),
-                            watcher_alive=watcher_alive,
-                            target_session_alive=target_alive,
-                            elapsed_since_update_s=elapsed_update,
-                            elapsed_since_create_s=elapsed_create,
-                            grace_s=CALLBACK_ORPHAN_RUNNING_GRACE_S,
-                        )
-                        summary["reaped_type_a"].append(job.job_id)
+                        if (
+                            elapsed_update >= CALLBACK_ORPHAN_RUNNING_GRACE_S
+                            and elapsed_create >= CALLBACK_ORPHAN_RUNNING_GRACE_S
+                        ):
+                            reap_orphan_dispatch_job(
+                                job.job_id,
+                                reap_reason="orphan_watcher_dead",
+                                reap_trigger=trigger,
+                                prior_job_status=cur_status,
+                                prior_delivery_state=cur_ds,
+                                prior_wait_disposition=getattr(job, "wait_disposition", None),
+                                watcher_alive=watcher_alive,
+                                target_session_alive=target_alive,
+                                elapsed_since_update_s=elapsed_update,
+                                elapsed_since_create_s=elapsed_create,
+                                grace_s=CALLBACK_ORPHAN_RUNNING_GRACE_S,
+                            )
+                            summary["reaped_type_a"].append(job.job_id)
                     continue
 
                 if cur_status == "delivering" and cur_ds == "failed":
+                    # Top-3 exit_code == 0 protection: keep transient-failed completed jobs
+                    # in status="delivering" for 24h salvage & hook_piggyback ride-along.
+                    if _is_salvageable_transient_failed_job(job, now_ts=now):
+                        continue
                     if not job.failure_kind:
                         job.failure_kind = "permanent"
                     if not job.delivery_failure_kind:
@@ -7228,6 +7652,17 @@ def reconcile_callback_ledger_and_orphans(
                             reaped_b = True
 
                     if not reaped_b and not watcher_alive:
+                        delivered_jobs = _read_caller_delivered_job_ids(cid) if cid else set()
+                        if job.job_id in delivered_jobs:
+                            _converge_job_to_delivered_locked(
+                                job.job_id,
+                                exit_code=job.exit_code,
+                                allow_from_failed_reason="Confirmed delivered in caller queue receipt",
+                            )
+                            summary["redelivered_type_b"].append(job.job_id)
+                            continue
+
+                        cur_wd = getattr(job, "wait_disposition", None)
                         ref_ts = (
                             _parse_utc_ts(job.worker_finished_at)
                             or _parse_utc_ts(job.execution_completed_at)
@@ -7236,28 +7671,21 @@ def reconcile_callback_ledger_and_orphans(
                             or now
                         )
                         elapsed_delivering = max(0.0, now - ref_ts)
-                        if elapsed_delivering >= CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S:
-                            delivered_jobs = _read_caller_delivered_job_ids(cid) if cid else set()
-                            if job.job_id in delivered_jobs:
-                                _converge_job_to_delivered_locked(
-                                    job.job_id,
-                                    exit_code=job.exit_code,
-                                    allow_from_failed_reason="Confirmed delivered in caller queue receipt",
-                                )
-                                summary["redelivered_type_b"].append(job.job_id)
-                                continue
-
+                        if (
+                            elapsed_delivering >= CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S
+                            and cid
+                            and cur_wd == "eligible"
+                        ):
                             redelivered = False
-                            if cid and getattr(job, "wait_disposition", None) == "eligible":
-                                with contextlib.suppress(Exception):
-                                    redelivered = bool(
-                                        deliver_callback_to_session(
-                                            cid,
-                                            format_callback_prompt(job),
-                                            job_id=job.job_id,
-                                            cwd_hint=job.caller_cwd,
-                                        )
+                            with contextlib.suppress(Exception):
+                                redelivered = bool(
+                                    deliver_callback_to_session(
+                                        cid,
+                                        format_callback_prompt(job),
+                                        job_id=job.job_id,
+                                        cwd_hint=job.caller_cwd,
                                     )
+                                )
                             if redelivered:
                                 _converge_job_to_delivered_locked(
                                     job.job_id,
@@ -7265,20 +7693,43 @@ def reconcile_callback_ledger_and_orphans(
                                     allow_from_failed_reason="Safe redelivery succeeded during orphan reconcile",
                                 )
                                 summary["redelivered_type_b"].append(job.job_id)
-                            else:
-                                reap_orphan_dispatch_job(
+                                continue
+
+                        # Top-3 Root Cause 4: when original watcher died (e.g. across server/host
+                        # restart) but the caller is STILL reachable / in a legitimate waiting state,
+                        # adopt permanently under server ownership instead of reaping after 4 hours!
+                        caller_is_reachable = (not caller_gone) or (
+                            cur_wd in CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS
+                        )
+                        if caller_is_reachable:
+                            if (
+                                getattr(job, "watcher_ownership", "watcher_owned") != "server_adopted"
+                                or (getattr(job, "owner_boot_id", None) or "") != cur_server_boot_id
+                            ):
+                                adopt_orphan_dispatch_watcher(
                                     job.job_id,
-                                    reap_reason="orphan_delivering_watcher_dead",
-                                    reap_trigger=trigger,
+                                    new_owner_boot_id=cur_server_boot_id,
                                     prior_job_status=cur_status,
                                     prior_delivery_state=cur_ds,
-                                    prior_wait_disposition=getattr(job, "wait_disposition", None),
-                                    watcher_alive=False,
-                                    redelivery_attempted=True,
-                                    elapsed_since_update_s=elapsed_delivering,
-                                    grace_s=CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S,
+                                    reason="delivering_watcher_dead_caller_reachable_adopted",
                                 )
-                                summary["reaped_type_b"].append(job.job_id)
+                                summary["adopted_delivering"].append(job.job_id)
+                            continue
+
+                        if elapsed_delivering >= CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S:
+                            reap_orphan_dispatch_job(
+                                job.job_id,
+                                reap_reason="orphan_delivering_watcher_dead",
+                                reap_trigger=trigger,
+                                prior_job_status=cur_status,
+                                prior_delivery_state=cur_ds,
+                                prior_wait_disposition=cur_wd,
+                                watcher_alive=False,
+                                redelivery_attempted=True,
+                                elapsed_since_update_s=elapsed_delivering,
+                                grace_s=CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S,
+                            )
+                            summary["reaped_type_b"].append(job.job_id)
         except ActionContractError as exc:
             logger.warning(
                 "Orphan/ledger reconciliation skipped %s due to ontology contract error: %s",

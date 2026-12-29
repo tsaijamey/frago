@@ -1449,10 +1449,17 @@ class TestP01CallbackLoopAndDeliveringWatcherDead:
         assert tripped.delivery_attempts == async_dispatch.CALLBACK_TRANSIENT_MAX_ATTEMPTS
         assert "Callback circuit breaker tripped" in (tripped.delivery_error or "")
 
-        # P0-1 reconcile converges delivering+failed -> terminal failed in 1 pass
-        summary = async_dispatch.reconcile_callback_ledger_and_orphans(
+        # Top-3 exit_code == 0 protection: within 24h transient exhaustion stays delivering (salvageable)
+        summary_within_24h = async_dispatch.reconcile_callback_ledger_and_orphans(
             trigger="periodic_reconcile",
             now_ts=now + 60,
+        )
+        assert "disp-p01-exhaust-01" not in summary_within_24h["finalized_exhausted"]
+
+        # Past 24h salvage window -> reconcile converges delivering+failed -> terminal failed
+        summary = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=now + 90_000,
         )
         assert "disp-p01-exhaust-01" in summary["finalized_exhausted"]
         assert CALLER_SID not in async_dispatch.list_active_callback_callers()
@@ -1465,7 +1472,7 @@ class TestP01CallbackLoopAndDeliveringWatcherDead:
         # Second reconcile pass is a no-op
         summary2 = async_dispatch.reconcile_callback_ledger_and_orphans(
             trigger="periodic_reconcile",
-            now_ts=now + 120,
+            now_ts=now + 90_060,
         )
         assert summary2["finalized_exhausted"] == []
 
@@ -1622,21 +1629,25 @@ class TestP01CallbackLoopAndDeliveringWatcherDead:
             trigger="periodic_reconcile",
             now_ts=now,
         )
-        assert "disp-de60db431343" in s2["reaped_type_b"]
+        # Top-3 Root Cause 4: blocked_by_card with reachable caller is adopted permanently
+        # under server ownership (NEVER reaped after 4h!).
+        assert "disp-de60db431343" in s2["adopted_delivering"]
+        assert "disp-de60db431343" not in s2["reaped_type_b"]
+        assert "disp-p01-fresh-card" in s2["adopted_delivering"]
         assert "disp-p01-fresh-card" not in s2["reaped_type_b"]
 
         j_stale = async_dispatch.load_dispatch_job("disp-de60db431343")
         assert j_stale is not None
-        assert j_stale.status == "failed"
-        assert j_stale.delivery_state == "failed"
-        assert j_stale.reap_reason == "orphan_delivering_watcher_dead"
-        assert j_stale.failure_kind == "permanent"
-        assert j_stale.prior_wait_disposition == "blocked_by_card"
+        assert j_stale.status == "delivering"
+        assert j_stale.delivery_state == "queued"
+        assert j_stale.watcher_ownership == "server_adopted"
+        assert j_stale.wait_disposition == "blocked_by_card"
 
         j_fresh = async_dispatch.load_dispatch_job("disp-p01-fresh-card")
         assert j_fresh is not None
         assert j_fresh.status == "delivering"
         assert j_fresh.delivery_state == "queued"
+        assert j_fresh.watcher_ownership == "server_adopted"
         assert j_fresh.wait_disposition == "blocked_by_card"
 
 

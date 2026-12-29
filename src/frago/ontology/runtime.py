@@ -4214,3 +4214,103 @@ def build_recheck_proxy_path_advisory_contract(
         input_types={"force_refresh": bool},
         return_type=dict,
     )
+
+
+def build_adopt_orphan_dispatch_watcher_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `adopt_orphan_dispatch_watcher` contract (Top-3 cross-restart server ownership)."""
+    from frago.ontology.projectors import CALLBACK_DELIVERY_STATES
+
+    terminal_job_statuses = frozenset({"completed", "failed", "superseded", "cancelled"})
+
+    def _norm(val: Any) -> str:
+        return str(val or "").strip().lower()
+
+    def _prior_adoptable(args: Mapping[str, Any]) -> bool:
+        p_ds = _norm(args.get("prior_delivery_state"))
+        p_st = _norm(args.get("prior_job_status"))
+        if p_ds not in CALLBACK_DELIVERY_STATES or p_ds == "delivered":
+            return False
+        return bool(p_st and p_st not in terminal_job_statuses)
+
+    def _post_adopted(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        return (
+            res.get("watcher_ownership") == "server_adopted"
+            and bool(str(res.get("owner_boot_id") or "").strip())
+            and bool(str(res.get("adopted_at") or "").strip())
+        )
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "adopt_orphan_dispatch_watcher",
+        preconditions=(
+            ConditionCheck(
+                description="job_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("job_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="new_owner_boot_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("new_owner_boot_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="prior_delivery_state MUST NOT be 'delivered' and prior_job_status MUST NOT be terminal.",
+                predicate=_prior_adoptable,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Server adoption NEVER downgrades a delivered job.",
+                predicate=lambda args: _norm(args.get("prior_delivery_state")) != "delivered",
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Job transitions watcher_ownership to 'server_adopted' with owner_boot_id and adopted_at.",
+                predicate=_post_adopted,
+            ),
+        ),
+    )
+
+
+def build_validate_worker_resume_target_boundary_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `validate_worker_resume_target_boundary` contract (Top-3 pre-submit hard block)."""
+
+    def _boundary_ok(args: Mapping[str, Any]) -> bool:
+        if bool(args.get("allow_override")):
+            return True
+        target_emp = str(args.get("target_employee_id") or "").strip()
+        return not target_emp
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "validate_worker_resume_target_boundary",
+        preconditions=(
+            ConditionCheck(
+                description="target_session_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("target_session_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="worker/resume MUST NOT target an employee-owned session unless explicitly overridden.",
+                predicate=_boundary_ok,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Employee-owned sessions are NEVER silently hijacked by generic worker/resume channels.",
+                predicate=_boundary_ok,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns boundary validation dict with allowed flag.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and "allowed" in ctx["result"],
+            ),
+        ),
+    )

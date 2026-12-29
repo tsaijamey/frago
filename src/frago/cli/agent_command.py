@@ -867,11 +867,21 @@ def _run_worker_turn_sync(
     model: str | None = None,
     profile_id: str | None = None,
     env_list: list[str] | None = None,
+    caller_session_id: str | None = None,
 ) -> tuple[str, str, str]:
     """供后台异步派发 watcher 调用的同步单轮 Worker 执行器，返回 `(real_session_id, status, text)`。"""
     from frago.employee.service import check_execution_role_worker_dispatch_guard
 
-    check_execution_role_worker_dispatch_guard()
+    # Top-3 Root Cause 3 identity fix: inside a detached async-dispatch watcher child,
+    # sanitize_child_env() sets FRAGO_SESSION_ID to the TARGET session (not the caller).
+    # Calling parameterless check_execution_role_worker_dispatch_guard() would misidentify
+    # the target as the caller! Only guard against explicit caller_session_id (or when
+    # invoked outside FRAGO_ASYNC_DISPATCH_CHILD).
+    is_dispatch_child = os.environ.get("FRAGO_ASYNC_DISPATCH_CHILD") == "1"
+    if caller_session_id:
+        check_execution_role_worker_dispatch_guard(caller_session_id)
+    elif not is_dispatch_child:
+        check_execution_role_worker_dispatch_guard()
 
     from frago.agent_driver.driver import resolve_canonical_session_id, runs_on_kernel
 
@@ -1470,6 +1480,26 @@ def agent_run(
         target_sid, detected_agent_type, existing_native = _resolve_existing_worker_target(
             target_sid
         )
+        # Top-3 Root Cause 3 pre-submit hard block: NEVER allow generic worker/resume
+        # to hijack an employee-owned session (block BEFORE creating disp-* or watcher).
+        from frago.session.async_dispatch import (
+            EmployeeSessionWorkerResumeForbiddenError,
+            validate_worker_resume_target_boundary,
+        )
+
+        try:
+            validate_worker_resume_target_boundary(
+                target_sid,
+                caller_session_id=callback_session_id,
+                mode="resume" if resume_session_id else "session_id",
+            )
+        except EmployeeSessionWorkerResumeForbiddenError as exc:
+            if json_out:
+                click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
+            else:
+                click.echo(exc.message, err=True)
+            sys.exit(_EXIT_CODES["error"])
+
         if not agent_type and detected_agent_type:
             agent_type = detected_agent_type
         if agent_type and is_kernel_disabled(agent_type):

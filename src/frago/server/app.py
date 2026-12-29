@@ -293,7 +293,18 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     )
 
     workbench_queue.mark_server_process(True)
-    # 启动时先做一次可恢复回调对账与全量回调/孤儿对账，自愈索引并清理死孤儿
+    # Top-3: 登记宿主机冷重启台账（冷重启自动激活 90s 预热门控，常规 8093 重启仅 5s 缓冲）
+    try:
+        from frago.server.websocket import get_server_boot_id
+        from frago.session.boot_ledger import record_server_boot_and_detect_cold_reboot
+
+        await asyncio.to_thread(
+            record_server_boot_and_detect_cold_reboot,
+            server_boot_id=get_server_boot_id(),
+        )
+    except Exception:
+        logger.debug("Failed to record server boot ledger", exc_info=True)
+    # 启动时先做一次可恢复回调对账与全量回调/孤儿对账，自愈索引并接管跨重启派单
     try:
         from frago.session.async_dispatch import (
             reconcile_callback_ledger_and_orphans,
