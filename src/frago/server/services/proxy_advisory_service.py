@@ -10,6 +10,7 @@ Implements Contract 3 (`ProxyPathAdvisoryProjection`):
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -29,7 +30,11 @@ from frago.server.websocket import get_server_boot_id
 logger = logging.getLogger(__name__)
 
 _CACHE_TTL_S = 300.0
-_PROBE_TIMEOUT_S = 1.5
+_PROBE_STEP_A_TIMEOUT_S = 2.0
+_PROBE_STEP_B_TIMEOUT_S = 1.5
+_PROBE_HEALTH_TIMEOUT_S = 1.0
+_PROBE_EMPTY_BODY = b"{}"
+_PROBE_DEFAULT_TOKEN = "probe"
 _LOCAL_PROXY_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 
 _state_lock = threading.Lock()
@@ -70,35 +75,182 @@ def _is_proxy_gateway_candidate(url: str | None, endpoint_type: str | None) -> b
     return False
 
 
-def _probe_proxy_endpoint(url: str) -> str:
-    """Non-destructive read-only probe checking `/v1/messages/` path readiness.
+def _build_probe_urls(url: str) -> tuple[str, str, str]:
+    """Derive ``(step_a_url, step_b_url, shallow_health_url)`` from a configured base URL."""
+    raw = url.strip().rstrip("/")
+    if not raw.startswith(("http://", "https://")):
+        raw = f"http://{raw}"
+    parsed = urllib.parse.urlsplit(raw)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = parsed.path.rstrip("/")
+    if path.endswith("/v1/messages"):
+        messages_prefix = f"{origin}{path}"
+    elif path.endswith("/v1"):
+        messages_prefix = f"{origin}{path}/messages"
+    else:
+        messages_prefix = f"{origin}{path}/v1/messages"
+    return (
+        f"{messages_prefix}/",
+        f"{messages_prefix}/_compat_probe",
+        f"{origin}/health?shallow=1",
+    )
+
+
+def _resolve_probe_token(api_key: str | None) -> str:
+    if isinstance(api_key, str):
+        cleaned = api_key.strip()
+        if cleaned and cleaned.lower() != "empty":
+            return cleaned
+    return _PROBE_DEFAULT_TOKEN
+
+
+def _send_probe_request(
+    req: urllib.request.Request,
+    timeout_s: float,
+) -> tuple[int, bytes] | None:
+    """Execute a read-only probe request, bypassing ambient HTTP proxies for loopback hosts.
+
+    Returns ``(status_code, body_bytes)`` for any HTTP response (including 4xx/5xx),
+    or ``None`` on connection failure / DNS error / timeout.
+    """
+    parsed = urllib.parse.urlsplit(req.full_url)
+    host = (parsed.hostname or "").strip().lower()
+    try:
+        if host in _LOCAL_PROXY_HOSTS:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_ctx = opener.open(req, timeout=timeout_s)
+        else:
+            resp_ctx = urllib.request.urlopen(req, timeout=timeout_s)
+        with resp_ctx as resp:
+            code = int(getattr(resp, "status", 200))
+            body = resp.read(16384)
+            return code, body
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(4096)
+        except Exception:
+            body = b""
+        return int(exc.code), body
+    except Exception:
+        return None
+
+
+def _capabilities_confirm_2027_compat(
+    payload: Any,
+    cutoff_date: str = PROXY_PATH_CUTOFF_DATE,
+) -> bool:
+    """Validate auxiliary ``GET /health?shallow=1`` JSON capabilities against 2027-01-05 contract."""
+    if not isinstance(payload, dict):
+        return False
+    caps = payload.get("capabilities")
+    if not isinstance(caps, dict):
+        return False
+    compat_date_raw = caps.get("compatDate")
+    if not isinstance(compat_date_raw, str):
+        return False
+    try:
+        compat_day = date.fromisoformat(compat_date_raw.strip())
+        cutoff_day = date.fromisoformat(cutoff_date)
+    except ValueError:
+        return False
+    if compat_day < cutoff_day:
+        return False
+    if caps.get("messagesSubpathPrefix") is not True:
+        return False
+    if caps.get("bearerAuthWithoutXApiKey") is not True:
+        return False
+    if caps.get("messagesTrailingSlash") is False:
+        return False
+    return True
+
+
+def _probe_shallow_health(
+    health_url: str,
+    *,
+    cutoff_date: str = PROXY_PATH_CUTOFF_DATE,
+) -> bool:
+    """Auxiliary zero-upstream capability probe via ``GET /health?shallow=1``."""
+    req = urllib.request.Request(
+        health_url,
+        method="GET",
+        headers={"Accept": "application/json"},
+    )
+    res = _send_probe_request(req, _PROBE_HEALTH_TIMEOUT_S)
+    if res is None:
+        return False
+    code, body = res
+    if code != 200 or not body:
+        return False
+    try:
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return _capabilities_confirm_2027_compat(payload, cutoff_date=cutoff_date)
+
+
+def _probe_proxy_endpoint(url: str, *, api_key: str | None = None) -> str:
+    """Two-layer zero-upstream read-only probe aligned with report-risk-top2-proxy.md §1.5.
 
     Returns ``"migrated_ok" | "legacy_path" | "unreachable"``.
-    Never sends real API keys and never invokes upstream model completions.
+    - Step A: ``POST /v1/messages/`` with ``Authorization: bearer <probe>`` (lowercase bearer,
+      NO ``x-api-key``) and empty body ``{}`` (timeout 2.0s).
+    - Step B: ``POST /v1/messages/_compat_probe`` with ``Authorization: Bearer <probe>``
+      (NO ``x-api-key``) and empty body ``{}`` (timeout 1.5s).
+    - Auxiliary probe: ``GET /health?shallow=1`` (timeout 1.0s) confirms ``migrated_ok`` ONLY
+      when ``compatDate >= 2027-01-05`` AND ``messagesSubpathPrefix=true`` AND
+      ``bearerAuthWithoutXApiKey=true``.
+    - NEVER classifies HTTP 401 or HTTP 405 as ``migrated_ok``.
     """
-    base = url.strip().rstrip("/")
-    if not base.startswith(("http://", "https://")):
-        base = f"http://{base}"
-    if base.endswith("/v1/messages"):
-        target = base + "/"
-    elif base.endswith("/v1"):
-        target = base + "/messages/"
-    else:
-        target = base + "/v1/messages/"
+    step_a_url, step_b_url, health_url = _build_probe_urls(url)
+    token = _resolve_probe_token(api_key)
 
-    req = urllib.request.Request(target, method="OPTIONS")
-    try:
-        with urllib.request.urlopen(req, timeout=_PROBE_TIMEOUT_S) as resp:
-            code = getattr(resp, "status", 200)
-            return "legacy_path" if code == 404 else "migrated_ok"
-    except urllib.error.HTTPError as exc:
-        # 404 on `/v1/messages/` confirms trailing-slash route is not yet handled.
-        # 401/403/405/400/200 indicate the route itself exists.
-        if exc.code == 404:
-            return "legacy_path"
-        return "migrated_ok"
-    except Exception:
+    # Step A: trailing-slash + lowercase Bearer without x-api-key
+    req_a = urllib.request.Request(
+        step_a_url,
+        data=_PROBE_EMPTY_BODY,
+        method="POST",
+        headers={
+            "Authorization": f"bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    res_a = _send_probe_request(req_a, _PROBE_STEP_A_TIMEOUT_S)
+    if res_a is None:
         return "unreachable"
+    code_a, _body_a = res_a
+    if code_a >= 500:
+        return "unreachable"
+    if code_a == 401:
+        # 401 may indicate a legacy proxy rejecting lowercase/bearer auth OR an upgraded proxy
+        # enforcing an API_KEY different from the probe token. NEVER classify 401 as migrated_ok
+        # unless shallow /health capabilities explicitly confirm 2027-01-05 readiness.
+        return "migrated_ok" if _probe_shallow_health(health_url) else "legacy_path"
+    if code_a != 400:
+        # 404, 405, 403, or unexpected 2xx/3xx -> NEVER migrated_ok.
+        return "legacy_path"
+
+    # Step B: /v1/messages/* subpath prefix readiness + Bearer without x-api-key
+    req_b = urllib.request.Request(
+        step_b_url,
+        data=_PROBE_EMPTY_BODY,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    res_b = _send_probe_request(req_b, _PROBE_STEP_B_TIMEOUT_S)
+    if res_b is None:
+        return "unreachable"
+    code_b, _body_b = res_b
+    if code_b >= 500:
+        return "unreachable"
+    if code_b == 400:
+        return "migrated_ok"
+    if code_b == 401:
+        return "migrated_ok" if _probe_shallow_health(health_url) else "legacy_path"
+    # Includes active legacy d956074 (404 on /v1/messages/_compat_probe) and 405/403/unexpected.
+    return "legacy_path"
 
 
 def _collect_bound_roles_by_profile() -> dict[str, list[str]]:
@@ -156,7 +308,10 @@ def _discover_affected_connections(
             continue
 
         if run_probe and isinstance(url, str) and url.strip():
-            check_status = _probe_proxy_endpoint(url)
+            check_status = _probe_proxy_endpoint(
+                url,
+                api_key=getattr(profile, "api_key", None),
+            )
             if check_status == "unreachable":
                 probe_degraded = True
         else:

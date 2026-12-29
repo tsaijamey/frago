@@ -349,30 +349,78 @@ def test_builtin_secret_rule_zero_false_positives_via_frago_core(
 
 
 def test_redaction_strips_high_confidence_secrets_and_preserves_sha_and_uuid() -> None:
-    git_sha = "c3bdaa40eb79cdbacb1b7d435457a8c769c19f9f"
-    sample_uuid = "69e67ff1-345c-4ec1-8005-79ba83e2555d"
+    git_sha = "fb38cb18ae08ed08f661693577c7140342a0ed18"
+    sample_uuid = "08b77cba-e6cc-431a-9045-efcd9cda08bd"
+    public_sentinel = "FRAGO_DAEMON_SPAWN_TOKEN=frago-sanctioned-daemon-spawn-v1"
+    model_ids = "gemini-4-hydrogen-tiered-high claude-sonnet-4-6"
+    safe_cmds = "env FOO=bar pytest && NODE_ENV=test npm test"
     raw = (
         f"commit={git_sha} session={sample_uuid}\n"
+        f"{public_sentinel}\n"
+        f"models={model_ids}\n"
+        f"cmd={safe_cmds}\n"
         "CLAUDE_CODE_MESSAGING_TOKEN=msg_tok_alpha123456789\n"
         "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload\n"
+        "Authorization: Basic dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk\n"
         "key=sk-ant-api03-abcdefghijklmnopqrstuvwx\n"
+        "openrouter=sk-or-v1-0123456789abcdef0123456789abcdef\n"
+        "google_key=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe\n"
+        "google_access=ya29.a0AfH6SMBx1234567890abcdef\n"
+        "google_refresh=1//0gAbCdEfGhIjKlMnOpQrStUvWxYz1234\n"
+        "groq=gsk_1234567890abcdefghijKLMN\n"
         "gh=ghp_1234567890abcdefghijklmnop\n"
-        "aws=AKIAIOSFODNN7EXAMPLE\n"
+        "aws=AKIAIOSFODNN7EXAMPLE aws_temp=ASIAIOSFODNN7EXAMPLE\n"
+        "FEISHU_APP_SECRET=feishu_secret_value_0123456789\n"
+        "app_secret: feishu_yaml_secret_9876543210\n"
         "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----\n"
     )
     cleaned, hits, cats = redact_text(raw)
-    assert hits >= 6
+    assert hits >= 14
+    # Zero false positives on non-secrets & public sentinel
     assert git_sha in cleaned
     assert sample_uuid in cleaned
-    assert "msg_tok_alpha123456789" not in cleaned
-    assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in cleaned
-    assert "sk-ant-api03-abcdefghijklmnopqrstuvwx" not in cleaned
-    assert "ghp_1234567890abcdefghijklmnop" not in cleaned
-    assert "AKIAIOSFODNN7EXAMPLE" not in cleaned
-    assert "MIIEvQIBADANBgkqhkiG9w0BAQEF" not in cleaned
-    assert "pem_private_key" in cats
-    assert "frago_token" in cats
-    assert "bearer_token" in cats
+    assert public_sentinel in cleaned
+    assert model_ids in cleaned
+    assert safe_cmds in cleaned
+    # All high-confidence secrets stripped
+    for leaked in (
+        "msg_tok_alpha123456789",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk",
+        "sk-ant-api03-abcdefghijklmnopqrstuvwx",
+        "sk-or-v1-0123456789abcdef0123456789abcdef",
+        "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+        "ya29.a0AfH6SMBx1234567890abcdef",
+        "1//0gAbCdEfGhIjKlMnOpQrStUvWxYz1234",
+        "gsk_1234567890abcdefghijKLMN",
+        "ghp_1234567890abcdefghijklmnop",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIAIOSFODNN7EXAMPLE",
+        "feishu_secret_value_0123456789",
+        "feishu_yaml_secret_9876543210",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEF",
+    ):
+        assert leaked not in cleaned, f"Secret not redacted: {leaked}"
+    for expected_cat in (
+        "pem_private_key",
+        "frago_token",
+        "feishu_secret",
+        "bearer_token",
+        "basic_auth",
+        "google_oauth",
+        "google_api_key",
+        "groq_key",
+        "github_token",
+        "aws_access_key",
+        "api_key",
+    ):
+        assert expected_cat in cats, f"Missing category {expected_cat}: {cats}"
+
+    # Idempotency: running redaction a second time produces 0 new hits
+    cleaned2, hits2, cats2 = redact_text(cleaned)
+    assert cleaned2 == cleaned
+    assert hits2 == 0
+    assert cats2 == {}
 
 
 def test_team_sync_push_records_redacts_before_relay_call(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -676,7 +724,9 @@ def test_proxy_advisory_exposed_in_settings_status_and_recheck_broadcasts_ws(
         "frago.init.profile_manager.get_role_bindings",
         lambda: [{"role": "worker", "profile_id": "proxy-8080", "connection": None, "targets": []}],
     )
-    monkeypatch.setattr(proxy_advisory_service, "_probe_proxy_endpoint", lambda _url: "legacy_path")
+    monkeypatch.setattr(
+        proxy_advisory_service, "_probe_proxy_endpoint", lambda _url, **_kw: "legacy_path"
+    )
 
     # 1. GET /api/settings/model-rankings carries top-level proxy_advisory
     rankings_resp = settings_routes.get_model_rankings_endpoint()
@@ -702,6 +752,256 @@ def test_proxy_advisory_exposed_in_settings_status_and_recheck_broadcasts_ws(
     assert len(broadcasted) == 1
     assert broadcasted[0]["type"] == ws_mod.MessageType.DATA_PROXY_ADVISORY_UPDATED
     assert broadcasted[0]["data"]["advisory_rev"] == rechecked["advisory_rev"]
+
+
+def _start_mock_proxy_server(handler_fn: Any) -> tuple[Any, str, list[dict[str, Any]]]:
+    """Spin up an ephemeral local HTTP server on 127.0.0.1:0 recording every probe request."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    seen: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _dispatch(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length > 0 else b""
+            headers_lower = {k.lower(): v for k, v in self.headers.items()}
+            record = {
+                "method": self.command,
+                "path": self.path,
+                "headers": headers_lower,
+                "body": body.decode("utf-8", errors="replace"),
+            }
+            seen.append(record)
+            status, resp_body = handler_fn(record)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            raw_bytes = (
+                json.dumps(resp_body).encode("utf-8")
+                if isinstance(resp_body, (dict, list))
+                else str(resp_body).encode("utf-8")
+            )
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._dispatch()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, f"http://{host}:{port}", seen
+
+
+def test_probe_proxy_endpoint_d956074_legacy_must_never_be_migrated_ok() -> None:
+    """Active legacy d956074 (POST /v1/messages/ -> 400, subpath -> 404) MUST be legacy_path."""
+
+    def _d956074_no_key(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if req["method"] == "POST" and req["path"] == "/v1/messages/":
+            return 400, {"type": "error", "error": {"type": "invalid_request_error"}}
+        if req["method"] == "POST" and req["path"] == "/v1/messages/_compat_probe":
+            return 404, {"error": "Not Found"}
+        return 200, {"status": "ok"}
+
+    srv, base_url, seen = _start_mock_proxy_server(_d956074_no_key)
+    try:
+        status = proxy_advisory_service._probe_proxy_endpoint(base_url)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert status == "legacy_path"
+    assert [(r["method"], r["path"]) for r in seen] == [
+        ("POST", "/v1/messages/"),
+        ("POST", "/v1/messages/_compat_probe"),
+    ]
+    # Verify exact contract headers & empty body, zero x-api-key, and no heavy /health call
+    assert seen[0]["headers"]["authorization"].startswith("bearer ")
+    assert seen[1]["headers"]["authorization"].startswith("Bearer ")
+    assert "x-api-key" not in seen[0]["headers"]
+    assert "x-api-key" not in seen[1]["headers"]
+    assert seen[0]["body"] == "{}"
+    assert seen[1]["body"] == "{}"
+
+
+def test_probe_proxy_endpoint_401_and_405_must_never_be_migrated_ok() -> None:
+    """HTTP 401 (without confirmed shallow /health capabilities) and HTTP 405 MUST be legacy_path."""
+
+    # Case 1: d956074 with API_KEY enabled rejects lowercase `bearer` with 401 and has no capabilities
+    def _d956074_with_key(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if req["path"].startswith("/v1/"):
+            auth = req["headers"].get("authorization", "")
+            if not auth.startswith("Bearer "):  # case-sensitive bug in d956074
+                return 401, {"error": "Unauthorized"}
+            return 400, {"error": "invalid_request_error"}
+        if req["path"] == "/health?shallow=1":
+            return 200, {"status": "ok"}  # legacy /health without capabilities
+        return 404, {"error": "Not Found"}
+
+    srv1, url1, _seen1 = _start_mock_proxy_server(_d956074_with_key)
+    try:
+        assert proxy_advisory_service._probe_proxy_endpoint(url1, api_key="secret-k") == "legacy_path"
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+
+    # Case 2: endpoint returning 405 Method Not Allowed on POST /v1/messages/
+    def _method_not_allowed(_req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return 405, {"error": "Method Not Allowed"}
+
+    srv2, url2, _seen2 = _start_mock_proxy_server(_method_not_allowed)
+    try:
+        assert proxy_advisory_service._probe_proxy_endpoint(url2) == "legacy_path"
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+
+def test_probe_proxy_endpoint_fb38cb1_upgraded_and_shallow_health_auxiliary_contract() -> None:
+    """Upgraded fb38cb1 (Step A+B 400 or confirmed /health?shallow=1) MUST be migrated_ok."""
+
+    # Case 1: upgraded fb38cb1 passes Step A (lowercase bearer -> 400) + Step B (subpath -> 400)
+    def _fb38cb1_handler(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        auth = req["headers"].get("authorization", "")
+        if (
+            req["method"] == "POST"
+            and req["path"] in ("/v1/messages/", "/v1/messages/_compat_probe")
+            and auth.lower().startswith("bearer ")
+            and "x-api-key" not in req["headers"]
+            and req["body"] == "{}"
+        ):
+            return 400, {"type": "error", "error": {"type": "invalid_request_error"}}
+        return 404, {"error": "Not Found"}
+
+    srv1, url1, seen1 = _start_mock_proxy_server(_fb38cb1_handler)
+    try:
+        assert proxy_advisory_service._probe_proxy_endpoint(f"{url1}/v1") == "migrated_ok"
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+    assert [(r["method"], r["path"]) for r in seen1] == [
+        ("POST", "/v1/messages/"),
+        ("POST", "/v1/messages/_compat_probe"),
+    ]
+
+    # Case 2: upgraded fb38cb1 with mismatched API_KEY (401 on /v1) confirmed by /health?shallow=1
+    def _fb38cb1_keyed_with_shallow_health(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if req["path"].startswith("/v1/"):
+            return 401, {"error": "Invalid API key"}
+        if req["method"] == "GET" and req["path"] == "/health?shallow=1":
+            return 200, {
+                "status": "ok",
+                "shallow": True,
+                "capabilities": {
+                    "compatDate": "2027-01-05",
+                    "messagesTrailingSlash": True,
+                    "messagesSubpathPrefix": True,
+                    "bearerAuthWithoutXApiKey": True,
+                    "identityScrubbing": True,
+                },
+            }
+        return 404, {"error": "Not Found"}
+
+    srv2, url2, seen2 = _start_mock_proxy_server(_fb38cb1_keyed_with_shallow_health)
+    try:
+        assert proxy_advisory_service._probe_proxy_endpoint(url2) == "migrated_ok"
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+    assert ("GET", "/health?shallow=1") in [(r["method"], r["path"]) for r in seen2]
+
+    # Case 3: /health?shallow=1 with stale compatDate or missing capability flag MUST stay legacy_path
+    for bad_caps in (
+        {"compatDate": "2026-12-31", "messagesSubpathPrefix": True, "bearerAuthWithoutXApiKey": True},
+        {"compatDate": "2027-01-05", "messagesSubpathPrefix": False, "bearerAuthWithoutXApiKey": True},
+        {"compatDate": "2027-01-05", "messagesSubpathPrefix": True, "bearerAuthWithoutXApiKey": False},
+    ):
+
+        def _bad_health(req: dict[str, Any], caps: dict[str, Any] = bad_caps) -> tuple[int, dict[str, Any]]:
+            if req["path"].startswith("/v1/"):
+                return 401, {"error": "Unauthorized"}
+            return 200, {"status": "ok", "capabilities": caps}
+
+        srv_bad, url_bad, _ = _start_mock_proxy_server(_bad_health)
+        try:
+            assert proxy_advisory_service._probe_proxy_endpoint(url_bad) == "legacy_path"
+        finally:
+            srv_bad.shutdown()
+            srv_bad.server_close()
+
+
+def test_probe_proxy_endpoint_5xx_degrades_and_e2e_recheck_flips_legacy_to_ok(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5xx yields unreachable -> check_degraded; flipping d956074 -> fb38cb1 clears urgent alert."""
+    from frago.init.profile_manager import APIProfile, ProfileStore
+
+    mode = {"state": "d956074"}
+
+    def _switchable_proxy(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if mode["state"] == "503":
+            return 503, {"error": "Service Unavailable"}
+        if req["method"] == "POST" and req["path"] == "/v1/messages/":
+            return 400, {"error": "invalid_request_error"}
+        if req["method"] == "POST" and req["path"] == "/v1/messages/_compat_probe":
+            if mode["state"] == "fb38cb1":
+                return 400, {"error": "invalid_request_error"}
+            return 404, {"error": "Not Found"}
+        return 404, {"error": "Not Found"}
+
+    srv, base_url, _ = _start_mock_proxy_server(_switchable_proxy)
+    try:
+        proxy_advisory_service.reset_proxy_advisory_cache()
+        fake_store = ProfileStore(
+            profiles=[
+                APIProfile(
+                    id="proxy-8080",
+                    name="本地中转代理",
+                    endpoint_type="custom",
+                    url=base_url,
+                    api_key="dummy-probe-token",
+                )
+            ],
+            worker_profile_id="proxy-8080",
+        )
+        monkeypatch.setattr("frago.init.profile_manager.load_profiles", lambda: fake_store)
+        monkeypatch.setattr("frago.init.profile_manager.get_role_bindings", lambda: [])
+
+        # 1. d956074 -> legacy_path + urgent alert on 2026-12-29
+        snap_legacy = proxy_advisory_service.recheck_proxy_advisory(today=date(2026, 12, 29))
+        assert snap_legacy["affected_connections"][0]["check_status"] == "legacy_path"
+        assert snap_legacy["status"] == "expiring_soon"
+        assert snap_legacy["severity"] == "urgent"
+        assert snap_legacy["reason_code"] == "proxy.pathChangeUrgent"
+
+        # 2. 503 -> unreachable + check_degraded
+        mode["state"] = "503"
+        snap_degraded = proxy_advisory_service.recheck_proxy_advisory(today=date(2026, 12, 29))
+        assert snap_degraded["affected_connections"][0]["check_status"] == "unreachable"
+        assert snap_degraded["status"] == "check_degraded"
+        assert snap_degraded["reason_code"] == "proxy.probeDegraded"
+
+        # 3. fb38cb1 -> migrated_ok + alert cleared
+        mode["state"] = "fb38cb1"
+        snap_ok = proxy_advisory_service.recheck_proxy_advisory(today=date(2026, 12, 29))
+        assert snap_ok["affected_connections"][0]["check_status"] == "migrated_ok"
+        assert snap_ok["status"] == "ok"
+        assert snap_ok["severity"] == "none"
+        assert snap_ok["reason_code"] == "proxy.ok"
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 # ---------------------------------------------------------------------------

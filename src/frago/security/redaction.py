@@ -18,49 +18,76 @@ import copy
 import re
 from typing import Any
 
+# Public fixed sentinels that are intentionally non-secret and must never be redacted.
+PUBLIC_SENTINEL_VALUES: frozenset[str] = frozenset(
+    {
+        "frago-sanctioned-daemon-spawn-v1",
+    }
+)
+
 # Placeholder values that must not be treated as real secrets.
 _PLACEHOLDER_VALUE_RE = re.compile(
     r"^(?:\[REDACTED:[^\]]+\]|<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\*+|x+|null|none|true|false|0|1|unset|empty|redacted|example|placeholder|your[_-]?key)$",
     re.IGNORECASE,
 )
 
-# Ordered most-specific first.
+# Ordered most-specific first (aligned with report-risk-top2-proxy.md §1.6).
 _PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
 )
 _FRAGO_INTERNAL_TOKEN_RE = re.compile(
     r"\b(CLAUDE_CODE_MESSAGING_TOKEN|FRAGO_DAEMON_SPAWN_TOKEN|FRAGO_RELAY_TOKEN|FRAGO_SESSION_TOKEN)"
-    r"(\s*[=:]\s*)(['\"]?)([^\s'\"`;&|,}\]]+)\3"
+    r"(\s*[=:]\s*)(['\"]?)(?!\[REDACTED)([^\s'\"`;&|,}\]]+)\3"
+)
+_FEISHU_SECRET_RE = re.compile(
+    r"(?i)\b(FEISHU_APP_SECRET|app_secret)(\s*[:=]\s*)(['\"]?)(?!\[REDACTED)([A-Za-z0-9_\-]{16,})\3"
 )
 _BEARER_AUTH_RE = re.compile(
-    r"(?i)\b(Authorization\s*:\s*Bearer|Bearer)(\s+)([A-Za-z0-9._~+/-]{12,}=*)"
+    r"(?i)\b(Authorization\s*:\s*Bearer|Bearer)(\s+)(?!\[REDACTED)([A-Za-z0-9._~+/-]{12,}=*)"
 )
-_X_API_KEY_RE = re.compile(
-    r"(?i)\b(x-api-key\s*:\s*)([^\s'\"`,}\]]{8,})"
+_BASIC_AUTH_RE = re.compile(
+    r"(?i)\b(Basic)(\s+)(?!\[REDACTED)([A-Za-z0-9+/=]{12,})"
 )
+_SENSITIVE_HEADER_KEY_RE = re.compile(
+    r"(?i)\b((?:x-api-key|x-anthropic-api-key|x-auth-token|x-webui-password|x-goog-api-key)\s*:\s*)"
+    r"(?!\[REDACTED)([^\s'\"`,}\]]{8,})"
+)
+_GOOGLE_OAUTH_ACCESS_RE = re.compile(r"\bya29\.[A-Za-z0-9._\-]{16,}")
+_GOOGLE_OAUTH_REFRESH_RE = re.compile(r"(?<![A-Za-z0-9_/:])1//[0-9A-Za-z_\-]{20,}\b")
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_\-]{35,}\b")
 _GITHUB_TOKEN_RE = re.compile(
-    r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|"
-    r"ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
 )
-_SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
-_AWS_ACCESS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b")
+_GROQ_KEY_RE = re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b")
+_AWS_ACCESS_KEY_RE = re.compile(r"\bA(?:K|S)IA[0-9A-Z]{16}\b")
 _API_KEY_PREFIX_RE = re.compile(
-    r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"
+    r"\bsk-(?:ant-|or-v1-|proj-|live-|test-)?[A-Za-z0-9._\-]{16,}"
 )
 _ENV_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|"
-    r"REFRESH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|CREDENTIAL|SECRET|TOKEN|COOKIE)[A-Z0-9_]*)"
-    r"(\s*=\s*)(['\"]?)([^\s'\"`;&|,}\]]{6,})\3"
+    r"(?i)\b("
+    r"CLAUDE_CODE_MESSAGING_TOKEN|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY|"
+    r"OPENAI_API_KEY|OPENROUTER_API_KEY|DEEPSEEK_API_KEY|WEBUI_PASSWORD|"
+    r"FEISHU_APP_SECRET|"
+    r"[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|"
+    r"REFRESH_TOKEN|CLIENT_SECRET|APP_SECRET|PRIVATE_KEY|PASSWORD|PASSWD)"
+    r")(\s*[:=]\s*)(['\"]?)(?!\[REDACTED)([^\s'\"`;&|,}\]]{8,})\3"
 )
 _JSON_SECRET_FIELD_RE = re.compile(
-    r'(?i)("(?:api_key|apiKey|secret|token|password|passwd|private_key|privateKey|'
-    r'access_token|refresh_token|authorization|cookie|credential)"\s*:\s*")([^"]{6,})(")'
+    r'(?i)("(?:api_key|apiKey|secret|app_secret|feishu_app_secret|client_secret|'
+    r'token|auth_token|claude_code_messaging_token|password|passwd|webui_password|'
+    r'private_key|privateKey|access_token|refresh_token|authorization|cookie|credential)"'
+    r'\s*:\s*")([^"]{6,})(")'
 )
 
 
 def _is_placeholder(val: str) -> bool:
     s = val.strip()
-    return not s or _PLACEHOLDER_VALUE_RE.match(s) is not None
+    if not s:
+        return True
+    if s.lower() in PUBLIC_SENTINEL_VALUES:
+        return True
+    return _PLACEHOLDER_VALUE_RE.match(s) is not None
 
 
 def _bump(counts: dict[str, int], category: str) -> None:
@@ -96,6 +123,15 @@ def redact_text(text: str) -> tuple[str, int, dict[str, int]]:
 
     out = _FRAGO_INTERNAL_TOKEN_RE.sub(_repl_frago_token, out)
 
+    def _repl_feishu_secret(m: re.Match[str]) -> str:
+        val = m.group(4)
+        if _is_placeholder(val):
+            return m.group(0)
+        _bump(counts, "feishu_secret")
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}[REDACTED:feishu_secret]{m.group(3)}"
+
+    out = _FEISHU_SECRET_RE.sub(_repl_feishu_secret, out)
+
     def _repl_bearer(m: re.Match[str]) -> str:
         val = m.group(3)
         if _is_placeholder(val):
@@ -105,17 +141,30 @@ def redact_text(text: str) -> tuple[str, int, dict[str, int]]:
 
     out = _BEARER_AUTH_RE.sub(_repl_bearer, out)
 
-    def _repl_x_api_key(m: re.Match[str]) -> str:
+    def _repl_basic(m: re.Match[str]) -> str:
+        val = m.group(3)
+        if _is_placeholder(val):
+            return m.group(0)
+        _bump(counts, "basic_auth")
+        return f"{m.group(1)}{m.group(2)}[REDACTED:basic_auth]"
+
+    out = _BASIC_AUTH_RE.sub(_repl_basic, out)
+
+    def _repl_header_key(m: re.Match[str]) -> str:
         val = m.group(2)
         if _is_placeholder(val):
             return m.group(0)
         _bump(counts, "api_key")
         return f"{m.group(1)}[REDACTED:api_key]"
 
-    out = _X_API_KEY_RE.sub(_repl_x_api_key, out)
+    out = _SENSITIVE_HEADER_KEY_RE.sub(_repl_header_key, out)
 
+    out = _sub_simple(_GOOGLE_OAUTH_ACCESS_RE, "google_oauth", out)
+    out = _sub_simple(_GOOGLE_OAUTH_REFRESH_RE, "google_oauth", out)
+    out = _sub_simple(_GOOGLE_API_KEY_RE, "google_api_key", out)
     out = _sub_simple(_GITHUB_TOKEN_RE, "github_token", out)
     out = _sub_simple(_SLACK_TOKEN_RE, "slack_token", out)
+    out = _sub_simple(_GROQ_KEY_RE, "groq_key", out)
     out = _sub_simple(_AWS_ACCESS_KEY_RE, "aws_access_key", out)
     out = _sub_simple(_API_KEY_PREFIX_RE, "api_key", out)
 
