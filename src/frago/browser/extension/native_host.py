@@ -24,6 +24,7 @@ import contextlib
 import hmac
 import json
 import sys
+import time
 from pathlib import Path
 
 from .protocol import (
@@ -65,6 +66,8 @@ class Daemon:
         self._pending: dict[str, tuple[asyncio.StreamWriter, str | None]] = {}
         self._clients: set[asyncio.StreamWriter] = set()
         self._next_id = 0
+        self._started_at: float = time.time()
+        self._last_activity_at: float = self._started_at
 
     def _alloc_id(self) -> str:
         self._next_id += 1
@@ -160,6 +163,24 @@ class Daemon:
 
     async def _route_from_client(self, msg: dict,
                                  client: asyncio.StreamWriter) -> None:
+        method = str(msg.get("method") or "").strip()
+        if method == "system.activity":
+            now = time.time()
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg.get("id"),
+                "result": {
+                    "in_flight": len(self._pending),
+                    "last_activity_at": self._last_activity_at,
+                    "idle_secs": max(0.0, now - self._last_activity_at),
+                    "extension_connected": self._extension_writer is not None,
+                    "started_at": self._started_at,
+                },
+            }
+            client.write(encode_frame(resp))
+            await client.drain()
+            return
+
         # Client → extension. Rewrite id for fan-in demux, record mapping.
         if self._extension_writer is None:
             err = {"jsonrpc": "2.0", "id": msg.get("id"),
@@ -168,6 +189,8 @@ class Daemon:
             client.write(encode_frame(err))
             await client.drain()
             return
+        if method and method not in ("system.info", "system.activity"):
+            self._last_activity_at = time.time()
         original_id = msg.get("id")
         daemon_id = self._alloc_id()
         out = dict(msg)

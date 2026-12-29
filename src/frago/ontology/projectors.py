@@ -891,6 +891,7 @@ def is_legal_callback_delivery_transition(from_state: str, to_state: str) -> boo
 # ============================================================================
 
 DISPATCH_RUN_STATES: tuple[str, ...] = (
+    "queued",
     "running",
     "awaiting_child_decision",
     "awaiting_callback_delivery",
@@ -903,6 +904,7 @@ DISPATCH_RUN_STATES: tuple[str, ...] = (
 )
 DISPATCH_RUN_ACTIVE_STATES: frozenset[str] = frozenset(
     {
+        "queued",
         "running",
         "awaiting_child_decision",
         "awaiting_callback_delivery",
@@ -1045,6 +1047,8 @@ def derive_dispatch_run_state(
     if not expects_callback:
         if status in ("completed", "failed", "cancelled", "superseded", "sync_finished") or exec_done:
             return "sync_finished"
+        if status == "queued":
+            return "queued"
         return "stalled" if is_stalled else "running"
 
     if status == "cancelled":
@@ -1055,6 +1059,9 @@ def derive_dispatch_run_state(
         return "callback_delivered"
     if status == "failed" or delivery_state == "failed" or reaped_at:
         return "failed_no_callback"
+
+    if status == "queued" and not exec_done:
+        return "queued"
 
     if status == "delivering" or (exec_done and delivery_state in ("queued", "delivering")):
         if is_stalled:
@@ -3069,6 +3076,189 @@ def project_serverless_channel(
     )
 
 
+# ============================================================================
+# Host Resource Boundary Policy & Pressure State Shadow Projection (v1.8.0)
+# ============================================================================
+
+HOST_RESOURCE_BOUNDARY_PUBLIC_FIELDS: tuple[str, ...] = (
+    "machine_id",
+    "pressure_state",
+    "soft_limit_ratio",
+    "self_memory_ratio",
+    "self_memory_bytes",
+    "total_memory_bytes",
+    "l0_concurrency_limit",
+    "host_free_ratio",
+    "host_swap_used_ratio",
+    "host_pressure_warning",
+    "host_pressure_critical",
+    "queued_dispatch_count",
+    "managed_cft_bytes",
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HostResourceBoundaryProjection:
+    """Zero-intrusion shadow projection of `MachineRuntimeConfig` (+R),
+    `HostResourcePressureState` (~R), and `HostResourceBoundaryPolicy` (+R).
+    """
+
+    machine_id: str
+    pressure_state: str
+    soft_limit_ratio: float
+    self_memory_ratio: float
+    self_memory_bytes: int
+    total_memory_bytes: int
+    l0_concurrency_limit: int
+    host_free_ratio: float
+    host_swap_used_ratio: float
+    host_pressure_warning: bool
+    host_pressure_critical: bool
+    queued_dispatch_count: int
+    managed_cft_bytes: int
+    machine: Resource
+    pressure_node: QualityState
+    policy: RulePolicy
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {field: getattr(self, field) for field in HOST_RESOURCE_BOUNDARY_PUBLIC_FIELDS}
+
+
+def project_host_resource_boundary(
+    raw_snapshot: Mapping[str, Any],
+    *,
+    queued_job_ids: Sequence[str] = (),
+    browser_group_ids: Sequence[str] = (),
+    daemon_ids: Sequence[str] = (),
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> HostResourceBoundaryProjection:
+    """Pure shadow projector for host resource boundary policy and pressure state.
+
+    All measurements and active resource IDs are explicitly injected by the caller
+    (never reads disk or probes OS directly).
+    """
+    from frago.ontology.runtime import (
+        HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS,
+        HOST_RESOURCE_PRESSURE_STATES,
+        compute_l0_concurrency_limit,
+    )
+
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    machine_id = str(raw_snapshot.get("machine_id") or "local").strip() or "local"
+    pressure_state = str(raw_snapshot.get("pressure_state") or "L0_normal").strip()
+    if pressure_state not in HOST_RESOURCE_PRESSURE_STATES:
+        raise ProjectionValidationError(
+            f"Invalid HostResourcePressureState '{pressure_state}'; "
+            f"expected one of {list(HOST_RESOURCE_PRESSURE_STATES)}."
+        )
+
+    total_bytes = max(0, int(raw_snapshot.get("total_memory_bytes") or 0))
+    self_bytes = max(0, int(raw_snapshot.get("self_memory_bytes") or 0))
+    soft_limit_ratio = float(
+        raw_snapshot.get("soft_limit_ratio")
+        or HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS.get("soft_memory_ratio", 0.60)
+    )
+    self_ratio = (
+        float(raw_snapshot["self_memory_ratio"])
+        if raw_snapshot.get("self_memory_ratio") is not None
+        else (self_bytes / total_bytes if total_bytes > 0 else 0.0)
+    )
+    total_gib = total_bytes / (1024**3) if total_bytes > 0 else 0.0
+    l0_limit = (
+        int(raw_snapshot["l0_concurrency_limit"])
+        if raw_snapshot.get("l0_concurrency_limit") is not None
+        else compute_l0_concurrency_limit(total_gib)
+    )
+    host_free_ratio = float(raw_snapshot.get("host_free_ratio") or 1.0)
+    host_swap_used_ratio = float(raw_snapshot.get("host_swap_used_ratio") or 0.0)
+    host_pressure_warning = bool(raw_snapshot.get("host_pressure_warning", False))
+    host_pressure_critical = bool(raw_snapshot.get("host_pressure_critical", False))
+    managed_cft_bytes = max(0, int(raw_snapshot.get("managed_cft_bytes") or 0))
+
+    machine = registry.create("MachineRuntimeConfig", uid=f"machine:{machine_id}")
+    assert isinstance(machine, Resource)
+    pressure_node = registry.create(
+        "HostResourcePressureState",
+        bearer_id=machine.ontological_id(),
+        context_id=f"machine:{machine_id}:host_resource_pressure",
+        value=pressure_state,
+    )
+    assert isinstance(pressure_node, QualityState)
+    g.link(machine, "exhibits_state", pressure_node, replace_functional=True)
+
+    policy = registry.create(
+        "HostResourceBoundaryPolicy",
+        norm_id="policy:host-resource-boundary",
+    )
+    assert isinstance(policy, RulePolicy)
+    g.register_entity(policy)
+
+    clean_queued_ids: list[str] = []
+    for raw_jid in queued_job_ids:
+        jid = str(raw_jid or "").strip()
+        if not jid:
+            continue
+        clean_queued_ids.append(jid)
+        proc = registry.create("DispatchRunProcess", process_uid=f"dispatch:{jid}")
+        assert isinstance(proc, Process)
+        q_state = registry.create(
+            "DispatchRunState",
+            bearer_id=proc.ontological_id(),
+            context_id=f"dispatch:{jid}:state",
+            value="queued",
+        )
+        assert isinstance(q_state, QualityState)
+        g.link(proc, "exhibits_state", q_state, replace_functional=True)
+        g.link(proc, "governed_by", policy)
+
+    for raw_gid in browser_group_ids:
+        gid = str(raw_gid or "").strip()
+        if not gid:
+            continue
+        grp = registry.create("BrowserTabGroup", uid=f"browser_group:{gid}")
+        assert isinstance(grp, Resource)
+        g.register_entity(grp)
+        bproc = registry.create(
+            "SupervisedDaemonProcess",
+            process_uid=f"daemon:managed_browser:{gid}",
+        )
+        assert isinstance(bproc, Process)
+        g.link(bproc, "mutates", grp)
+        g.link(bproc, "governed_by", policy)
+
+    for raw_did in daemon_ids:
+        did = str(raw_did or "").strip()
+        if not did:
+            continue
+        dproc = registry.create("SupervisedDaemonProcess", process_uid=f"daemon:{did}")
+        assert isinstance(dproc, Process)
+        g.link(dproc, "governed_by", policy)
+
+    return HostResourceBoundaryProjection(
+        machine_id=machine_id,
+        pressure_state=pressure_state,
+        soft_limit_ratio=soft_limit_ratio,
+        self_memory_ratio=self_ratio,
+        self_memory_bytes=self_bytes,
+        total_memory_bytes=total_bytes,
+        l0_concurrency_limit=l0_limit,
+        host_free_ratio=host_free_ratio,
+        host_swap_used_ratio=host_swap_used_ratio,
+        host_pressure_warning=host_pressure_warning,
+        host_pressure_critical=host_pressure_critical,
+        queued_dispatch_count=len(clean_queued_ids),
+        managed_cft_bytes=managed_cft_bytes,
+        machine=machine,
+        pressure_node=pressure_node,
+        policy=policy,
+        graph=g,
+    )
+
+
 class FivePillarShadowProjector:
     """Thin shadow-projector facade sharing one `DomainClassRegistry` and `OntologyGraph`."""
 
@@ -3092,6 +3282,44 @@ class FivePillarShadowProjector:
         """Project a `ServerlessGistChannel` (+R) and `ServerlessChannelState` (~R) onto `self.graph`."""
         return project_serverless_channel(
             raw_channel,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+    def project_host_resource_boundary(
+        self,
+        raw_snapshot: Mapping[str, Any],
+        *,
+        queued_job_ids: Sequence[str] = (),
+        browser_group_ids: Sequence[str] = (),
+        daemon_ids: Sequence[str] = (),
+    ) -> HostResourceBoundaryProjection:
+        """Project host resource boundary policy, pressure state, and queued dispatches onto `self.graph`."""
+        return project_host_resource_boundary(
+            raw_snapshot,
+            queued_job_ids=queued_job_ids,
+            browser_group_ids=browser_group_ids,
+            daemon_ids=daemon_ids,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+    def project_dispatch_run(
+        self,
+        raw_job: Mapping[str, Any],
+        *,
+        employee_title: str | None = None,
+        session_jump_ready: bool | None = None,
+        is_stalled: bool = False,
+        child_awaiting_decision: bool = False,
+    ) -> DispatchRunProjection:
+        """Project a `DispatchRunProcess` (+R) and `DispatchRunState` (~R, including `queued`) onto `self.graph`."""
+        return project_dispatch_run_dict(
+            raw_job,
+            employee_title=employee_title,
+            session_jump_ready=session_jump_ready,
+            is_stalled=is_stalled,
+            child_awaiting_decision=child_awaiting_decision,
             registry=self._registry,
             graph=self._graph,
         )

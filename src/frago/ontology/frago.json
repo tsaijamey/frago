@@ -1174,6 +1174,7 @@
         "rigidity": "~R",
         "bearer_type": "DispatchRunProcess",
         "allowed_values": [
+          "queued",
           "running",
           "awaiting_child_decision",
           "awaiting_callback_delivery",
@@ -1185,6 +1186,7 @@
           "sync_finished"
         ],
         "active_awaiting_callback_states": [
+          "queued",
           "running",
           "awaiting_child_decision",
           "awaiting_callback_delivery",
@@ -1202,7 +1204,7 @@
           "src/frago/session/async_dispatch.py#AsyncDispatchJob",
           "src/frago/server/routes/workbench.py"
         ],
-        "description": "单次派遣执行过程（DispatchRunProcess）的权威实时运行态质量属性（~R，通过 exhibits_state 挂载于 DispatchRunProcess）：非终态四态（running 正在启动认领或执行 / awaiting_child_decision 子会话挂起交互决策卡待人类拍板 / awaiting_callback_delivery 子会话已跑完待并入父会话 / stalled 看护异常或疑似卡滞待排查）在 expects_callback == true 时计入「运行中 = 尚未回传」（awaiting_callback == true）；终态五态（callback_delivered 回执已可靠送达 / cancelled 人类手动停止即时关单 / superseded 被同子会话新续派顶替 / failed_no_callback 孤儿回收或永久熔断确认不会再回传 / sync_finished 同步调用完结）严格不可逆且立即移出运行中清单。"
+        "description": "单次派遣执行过程（DispatchRunProcess）的权威实时运行态质量属性（~R，通过 exhibits_state 挂载于 DispatchRunProcess）：非终态五态（queued 跨会话资源边界准入等待队列，与单会话发言队列 workbench_queue 严格正交分工——前者管跨会话进程准入等待且排队耗时不计入执行超时，后者管单会话内发言顺序 / running 正在启动认领或执行 / awaiting_child_decision 子会话挂起交互决策卡待人类拍板 / awaiting_callback_delivery 子会话已跑完待并入父会话 / stalled 看护异常或疑似卡滞待排查）在 expects_callback == true 时计入「运行中 = 尚未回传」（awaiting_callback == true）；终态五态（callback_delivered 回执已可靠送达 / cancelled 人类手动停止即时关单 / superseded 被同子会话新续派顶替 / failed_no_callback 孤儿回收或永久熔断确认不会再回传 / sync_finished 同步调用完结）严格不可逆且立即移出运行中清单。"
       },
       {
         "class_id": "HarnessLifecycleState",
@@ -1645,6 +1647,26 @@
           "src/frago/server/routes/settings.py#recheck_proxy_advisory_endpoint"
         ],
         "description": "依附于 ApiProfile（+R）的反刚性本地代理路径临期预警态（~R，PM-RELEASE-20261229-TOP2-SECURITY-GATE-1）：按 cutoff_date 动态计算剩余天数并输出闭集 status / severity / reason_code 及脱敏受影响连接清单，附带单调水标 (server_boot_id, advisory_rev) 驱动前端零硬编码渲染与单飞复检。"
+      },
+      {
+        "class_id": "HostResourcePressureState",
+        "pillar": "5. 边界 / 人面与跨层底座",
+        "rigidity": "~R",
+        "bearer_type": "MachineRuntimeConfig",
+        "identity": "composite(machine_fingerprint, 'host_resource_pressure')",
+        "allowed_values": [
+          "L0_normal",
+          "L1_warning",
+          "L2_throttle",
+          "L3_critical"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#HostResourcePressureLevel",
+          "src/frago/ontology/projectors.py#project_host_resource_boundary",
+          "src/frago/resource_boundary/pressure_monitor.py#HostPressureStateMachine",
+          "src/frago/session/store.py"
+        ],
+        "description": "依附于 MachineRuntimeConfig（+R）的反刚性宿主机资源压力质量态（~R，通过函数性关系 exhibits_state 挂载，严禁内嵌至 MachineRuntimeConfig 静态配置）：L0_normal 常态、L1_warning 警戒（自身内存 50%-60% 或整机预警）、L2_throttle 降温（自身内存 60%-75% 软边界）、L3_critical 临界自保（自身 >= 75% 或整机临界压力）。"
       }
     ],
     "Occurrent.Process": [
@@ -1714,6 +1736,7 @@
         "rigidity": "+R",
         "temporality": "interval",
         "states": [
+          "queued",
           "running",
           "awaiting_child_decision",
           "awaiting_callback_delivery",
@@ -2706,6 +2729,105 @@
           "src/frago/whisper/state.py#WhisperSecurityPolicy"
         ],
         "description": "好友（frago friends / 兼容别名 frago whisper）低权安全治理策略（+R）：默认不绑定自动触发会话，由主人手动采纳转交；绑定答疑会话时只读请求默认 allow、本机改动默认 deny（界面仅开放 deny | ask，兼容读取历史 allow 并强制警示切回 deny）；涉密/不可逆删除/绕过规则或宪法硬红线无条件拒绝，严禁被消息正文覆写。"
+      },
+      {
+        "class_id": "HostResourceBoundaryPolicy",
+        "pillar": "5. 边界 / 人面与跨层底座",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "governs": [
+          "DispatchRunProcess",
+          "AgentSessionProcess",
+          "BrowserTabGroup",
+          "SupervisedDaemonProcess"
+        ],
+        "defaults": {
+          "soft_memory_ratio": 0.6,
+          "l1_enter_ratio": 0.5,
+          "l1_exit_ratio": 0.45,
+          "l2_enter_ratio": 0.6,
+          "l2_exit_ratio": 0.52,
+          "l3_enter_ratio": 0.75,
+          "l3_exit_ratio": 0.6,
+          "sample_interval_s": 5.0,
+          "escalation_consecutive_samples": 2,
+          "deescalation_consecutive_samples": 6,
+          "l3_deescalation_consecutive_samples": 9,
+          "host_swap_warning_ratio": 0.8,
+          "host_free_warning_ratio": 0.2,
+          "host_swap_critical_ratio": 0.9,
+          "host_free_critical_ratio": 0.1,
+          "l0_concurrency_formula": "max(3, floor(total_memory_gib / 4))",
+          "l1_p2_concurrency_ratio": 0.5,
+          "cft_l2_idle_sleep_secs": 180.0,
+          "cft_l3_idle_sleep_secs": 0.0,
+          "include_managed_cft_in_self_memory": true,
+          "exclude_attached_daily_browser": true,
+          "idle_reclaim_cooling_secs": {
+            "L0_normal": {
+              "normal": 1800.0,
+              "worker": 300.0,
+              "grace": 120.0
+            },
+            "L1_warning": {
+              "normal": 300.0,
+              "worker": 60.0,
+              "grace": 60.0
+            },
+            "L2_throttle": {
+              "normal": 30.0,
+              "worker": 30.0,
+              "grace": 30.0
+            },
+            "L3_critical": {
+              "normal": 15.0,
+              "worker": 15.0,
+              "grace": 15.0
+            }
+          },
+          "priority_levels": [
+            "P0",
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "exempt_priorities": [
+            "P0",
+            "P1"
+          ],
+          "controlled_priorities": [
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "macos_memory_metric": "phys_footprint",
+          "linux_memory_metric": "pss_plus_private_swap",
+          "windows_memory_metric": "private_working_set",
+          "excluded_external_tools": [
+            "cargo",
+            "rustc",
+            "tsc",
+            "vite",
+            "docker",
+            "orbstack",
+            "ffmpeg",
+            "blender",
+            "ollama"
+          ]
+        },
+        "current_code_locations": [
+          "src/frago/ontology/frago.json",
+          "src/frago/ontology/runtime.py#HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS",
+          "src/frago/ontology/projectors.py#project_host_resource_boundary",
+          "src/frago/resource_boundary/memory_meter.py",
+          "src/frago/resource_boundary/pressure_monitor.py",
+          "src/frago/resource_boundary/admission.py",
+          "src/frago/resource_boundary/browser_sleep.py",
+          "src/frago/server/services/harness_lifecycle_coordinator.py",
+          "src/frago/browser/extension/lifecycle.py"
+        ],
+        "description": "宿主机机器性能边界治理策略规范体（+R，PM-RELEASE-20261229-RESOURCE-BOUNDARY-P1P2-1）：通过既有 governed_by 关系统一治理 DispatchRunProcess、AgentSessionProcess、BrowserTabGroup 与 SupervisedDaemonProcess。锁定 Frago 自身内存 60% 软上限（macOS 按 phys_footprint 口径并严格按血缘截断剔除外部编译链/容器/软件）、专属 Chrome for Testing 计入自身内存且 L2 闲置超 3 分钟休眠（附着用户日常浏览器绝对排除）、整机压力预警（交换区 >= 80% 或空余率 <= 20%）叠加 L1 轻度排队、L0 常态并发软上限 max(3, floor(物理内存 GiB / 4))、L0-L3 迟滞防抖阈值、P0（人类直连与通道入口）与 P1（已完工异步回执）绝对豁免、P2-P4 后台扇出受控入队与压力联动无损回收冷却时长，并死守任何压力档位永不强杀忙碌会话红线。"
       }
     ],
     "NormativeEntity.Contract": [
@@ -3827,14 +3949,15 @@
       },
       "contract": {
         "preconditions": [
-          "Target AgentHarness MUST NOT be in 'protected' state.",
+          "Target AgentHarness MUST NOT be in 'protected' state or actively busy (even under L2_throttle / L3_critical pressure).",
           "strategy MUST be one of {'pool_evict', 'named_kill', 'borrowed_quit'}."
         ],
         "postconditions": [
           "Target AgentHarness is safely released according to strategy with zero orphan resource leakage."
         ],
         "invariants": [
-          "Borrowed harness NEVER executes kill-session; batch kill-server is globally prohibited."
+          "Borrowed harness NEVER executes kill-session; batch kill-server is globally prohibited.",
+          "Host resource pressure (L0-L3) ONLY tightens idle cooling thresholds and NEVER weakens the six safety guards or kills busy sessions."
         ],
         "side_effects": {
           "mutates": [
@@ -5079,6 +5202,145 @@
         ],
         "side_effects": {
           "mutates": []
+        }
+      }
+    },
+    {
+      "action_id": "admit_or_queue_dispatch",
+      "lifecycle_status": "active",
+      "parameters": [
+        "priority",
+        "pressure_state",
+        "active_background_count",
+        "concurrency_limit",
+        "reuses_idle_resident"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | DomainEmployeeRole",
+        "target_range": "DispatchRunProcess",
+        "input_types": {
+          "priority": "str",
+          "pressure_state": "str",
+          "active_background_count": "int",
+          "concurrency_limit": "int",
+          "reuses_idle_resident": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "priority MUST be in {'P0', 'P1', 'P2', 'P3', 'P4'}.",
+          "pressure_state MUST be in {'L0_normal', 'L1_warning', 'L2_throttle', 'L3_critical'}.",
+          "active_background_count >= 0 and concurrency_limit >= 1."
+        ],
+        "postconditions": [
+          "Returns a dict with decision in {'admit', 'queue'} and deterministic reason.",
+          "P0 (human/channel direct) and P1 (completed async callback delivery) MUST ALWAYS receive decision == 'admit'."
+        ],
+        "invariants": [
+          "P0 and P1 are NEVER blocked or queued under any HostResourcePressureState (L0-L3).",
+          "Queue wait duration is strictly excluded from execution timeout."
+        ],
+        "side_effects": {
+          "mutates": [
+            "DispatchRunProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "dequeue_dispatch_run",
+      "lifecycle_status": "active",
+      "parameters": [
+        "job_id",
+        "priority",
+        "prior_state",
+        "pressure_state",
+        "active_background_count"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole",
+        "target_range": "DispatchRunProcess",
+        "input_types": {
+          "job_id": "str",
+          "priority": "str",
+          "prior_state": "str",
+          "pressure_state": "str",
+          "active_background_count": "int"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "job_id MUST be non-empty and prior_state MUST equal 'queued'.",
+          "priority MUST be in {'P2', 'P3', 'P4'}.",
+          "pressure_state MUST NOT equal 'L3_critical' (all background dequeue frozen at L3).",
+          "Under L2_throttle, dequeue is only permitted for anti-starvation serial floor when active_background_count == 0."
+        ],
+        "postconditions": [
+          "DispatchRunProcess transitions from 'queued' to 'running' and records dequeue timestamp."
+        ],
+        "invariants": [
+          "Dequeue ordering strictly obeys P2 > P3 > P4 then FIFO within each priority."
+        ],
+        "side_effects": {
+          "mutates": [
+            "DispatchRunProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "sleep_idle_managed_browser",
+      "lifecycle_status": "active",
+      "parameters": [
+        "profile_dir",
+        "is_managed_cft",
+        "pressure_state",
+        "idle_secs",
+        "active_call_count"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole",
+        "target_range": "BrowserTabGroup",
+        "input_types": {
+          "profile_dir": "str",
+          "is_managed_cft": "bool",
+          "pressure_state": "str",
+          "idle_secs": "float",
+          "active_call_count": "int"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "is_managed_cft MUST be True (user daily browsers attached via system profile are strictly forbidden from sleeping).",
+          "active_call_count MUST equal 0 (NEVER sleep a browser with in-flight calls).",
+          "pressure_state MUST be in {'L2_throttle', 'L3_critical'}.",
+          "Under L2_throttle, idle_secs MUST be >= 180.0 seconds (3 minutes)."
+        ],
+        "postconditions": [
+          "Managed Chrome for Testing process is gracefully terminated and profile singleton locks cleaned so next browser demand relaunches cleanly."
+        ],
+        "invariants": [
+          "User daily Chrome/Edge/Brave/Vivaldi browsers are NEVER included in Frago self-memory or slept."
+        ],
+        "side_effects": {
+          "mutates": [
+            "BrowserTabGroup"
+          ]
         }
       }
     }

@@ -3279,7 +3279,9 @@ def build_reclaim_harness_contract(
     def _not_protected(args: Mapping[str, Any]) -> bool:
         if args.get("is_protected") is True:
             return False
-        return str(args.get("lifecycle_state") or "").strip() != "protected"
+        if args.get("is_busy") is True:
+            return False
+        return str(args.get("lifecycle_state") or "").strip() not in {"protected", "active"}
 
     def _borrowed_and_no_kill_server(args: Mapping[str, Any]) -> bool:
         if args.get("kill_server") is True:
@@ -4313,4 +4315,331 @@ def build_validate_worker_resume_target_boundary_contract(
                 and "allowed" in ctx["result"],
             ),
         ),
+    )
+
+
+# ============================================================================
+# Host Resource Boundary Management Policy, Pressure State & Contracts (v1.8.0)
+# ============================================================================
+
+
+class HostResourcePressureLevel(StrEnum):
+    L0_NORMAL = "L0_normal"
+    L1_WARNING = "L1_warning"
+    L2_THROTTLE = "L2_throttle"
+    L3_CRITICAL = "L3_critical"
+
+
+HOST_RESOURCE_PRESSURE_STATES: tuple[str, ...] = tuple(
+    _get_domain_spec("HostResourcePressureState").get("allowed_values")
+    or tuple(s.value for s in HostResourcePressureLevel)
+)
+DISPATCH_ADMISSION_PRIORITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3", "P4")
+DISPATCH_EXEMPT_PRIORITIES: frozenset[str] = frozenset({"P0", "P1"})
+DISPATCH_CONTROLLED_PRIORITIES: tuple[str, ...] = ("P2", "P3", "P4")
+
+_DEFAULT_HOST_RESOURCE_BOUNDARY_FALLBACK: dict[str, Any] = {
+    "soft_memory_ratio": 0.60,
+    "l1_enter_ratio": 0.50,
+    "l1_exit_ratio": 0.45,
+    "l2_enter_ratio": 0.60,
+    "l2_exit_ratio": 0.52,
+    "l3_enter_ratio": 0.75,
+    "l3_exit_ratio": 0.60,
+    "sample_interval_s": 5.0,
+    "escalation_consecutive_samples": 2,
+    "deescalation_consecutive_samples": 6,
+    "l3_deescalation_consecutive_samples": 9,
+    "host_swap_warning_ratio": 0.80,
+    "host_free_warning_ratio": 0.20,
+    "host_swap_critical_ratio": 0.90,
+    "host_free_critical_ratio": 0.10,
+    "l0_concurrency_formula": "max(3, floor(total_memory_gib / 4))",
+    "l1_p2_concurrency_ratio": 0.5,
+    "cft_l2_idle_sleep_secs": 180.0,
+    "cft_l3_idle_sleep_secs": 0.0,
+    "include_managed_cft_in_self_memory": True,
+    "exclude_attached_daily_browser": True,
+    "idle_reclaim_cooling_secs": {
+        "L0_normal": {"normal": 1800.0, "worker": 300.0, "grace": 120.0},
+        "L1_warning": {"normal": 300.0, "worker": 60.0, "grace": 60.0},
+        "L2_throttle": {"normal": 30.0, "worker": 30.0, "grace": 30.0},
+        "L3_critical": {"normal": 15.0, "worker": 15.0, "grace": 15.0},
+    },
+    "priority_levels": list(DISPATCH_ADMISSION_PRIORITIES),
+    "exempt_priorities": ["P0", "P1"],
+    "controlled_priorities": ["P2", "P3", "P4"],
+    "macos_memory_metric": "phys_footprint",
+    "linux_memory_metric": "pss_plus_private_swap",
+    "windows_memory_metric": "private_working_set",
+}
+HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS: Mapping[str, Any] = {
+    **_DEFAULT_HOST_RESOURCE_BOUNDARY_FALLBACK,
+    **dict(_get_domain_spec("HostResourceBoundaryPolicy").get("defaults") or {}),
+}
+
+
+def compute_l0_concurrency_limit(total_memory_gib: float) -> int:
+    """Compute adaptive L0 steady-state concurrency cap: `max(3, floor(total_memory_gib / 4))`."""
+    import math
+
+    if not isinstance(total_memory_gib, (int, float)) or isinstance(total_memory_gib, bool):
+        return 3
+    if total_memory_gib <= 0:
+        return 3
+    return max(3, math.floor(float(total_memory_gib) / 4.0))
+
+
+def compute_l1_p2_concurrency_limit(total_memory_gib: float) -> int:
+    """Compute L1 warning-tier P2 concurrency quota (half of L0 limit, minimum 1)."""
+    ratio = float(HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS.get("l1_p2_concurrency_ratio", 0.5))
+    l0 = compute_l0_concurrency_limit(total_memory_gib)
+    return max(1, int(l0 * ratio))
+
+
+def resolve_idle_reclaim_cooling_secs(
+    pressure_state: str,
+    *,
+    is_worker: bool = False,
+    default_normal_secs: float | None = None,
+    default_worker_secs: float | None = None,
+    default_grace_secs: float | None = None,
+) -> tuple[float, float]:
+    """Return `(idle_timeout_secs, observed_cooling_grace_secs)` for the given pressure tier.
+
+    Pure policy projection: never weakens safety guards, only tightens cooling thresholds.
+    """
+    state = str(pressure_state or HostResourcePressureLevel.L0_NORMAL.value).strip()
+    tiers = HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS.get("idle_reclaim_cooling_secs") or {}
+    tier_cfg = tiers.get(state) if isinstance(tiers, Mapping) else None
+    if not isinstance(tier_cfg, Mapping):
+        tier_cfg = _DEFAULT_HOST_RESOURCE_BOUNDARY_FALLBACK["idle_reclaim_cooling_secs"]["L0_normal"]
+
+    if state == HostResourcePressureLevel.L0_NORMAL.value:
+        base_normal = float(default_normal_secs) if default_normal_secs is not None else float(tier_cfg.get("normal", 1800.0))
+        base_worker = float(default_worker_secs) if default_worker_secs is not None else float(tier_cfg.get("worker", 300.0))
+        base_grace = float(default_grace_secs) if default_grace_secs is not None else float(tier_cfg.get("grace", 120.0))
+        return (base_worker if is_worker else base_normal), base_grace
+
+    tier_normal = float(tier_cfg.get("normal", 300.0))
+    tier_worker = float(tier_cfg.get("worker", 60.0))
+    tier_grace = float(tier_cfg.get("grace", 30.0))
+    timeout = tier_worker if is_worker else tier_normal
+    if default_normal_secs is not None and not is_worker:
+        timeout = min(timeout, float(default_normal_secs))
+    if default_worker_secs is not None and is_worker:
+        timeout = min(timeout, float(default_worker_secs))
+    grace = min(tier_grace, float(default_grace_secs)) if default_grace_secs is not None else tier_grace
+    return timeout, grace
+
+
+def build_admit_or_queue_dispatch_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `admit_or_queue_dispatch` pure kinetic action contract (Gate 3)."""
+
+    def _valid_priority(args: Mapping[str, Any]) -> bool:
+        return str(args.get("priority") or "").strip() in DISPATCH_ADMISSION_PRIORITIES
+
+    def _valid_pressure(args: Mapping[str, Any]) -> bool:
+        return str(args.get("pressure_state") or "").strip() in HOST_RESOURCE_PRESSURE_STATES
+
+    def _valid_counts(args: Mapping[str, Any]) -> bool:
+        active = args.get("active_background_count")
+        limit = args.get("concurrency_limit")
+        return (
+            isinstance(active, int)
+            and not isinstance(active, bool)
+            and active >= 0
+            and isinstance(limit, int)
+            and not isinstance(limit, bool)
+            and limit >= 1
+        )
+
+    def _p0_p1_never_queued(ctx: Mapping[str, Any]) -> bool:
+        priority = str(ctx.get("priority") or "").strip()
+        if ctx.get("force_queue") is True and priority in DISPATCH_EXEMPT_PRIORITIES:
+            return False
+        if "result" not in ctx:
+            return True
+        res = ctx["result"]
+        if not isinstance(res, Mapping):
+            return False
+        decision = str(res.get("decision") or "").strip()
+        if decision not in {"admit", "queue"}:
+            return False
+        if priority in DISPATCH_EXEMPT_PRIORITIES:
+            return decision == "admit"
+        return True
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "admit_or_queue_dispatch",
+        preconditions=(
+            ConditionCheck(
+                description="priority MUST be in {'P0', 'P1', 'P2', 'P3', 'P4'}.",
+                predicate=_valid_priority,
+            ),
+            ConditionCheck(
+                description="pressure_state MUST be in {'L0_normal', 'L1_warning', 'L2_throttle', 'L3_critical'}.",
+                predicate=_valid_pressure,
+            ),
+            ConditionCheck(
+                description="active_background_count >= 0 and concurrency_limit >= 1.",
+                predicate=_valid_counts,
+            ),
+            ConditionCheck(
+                description="P0 (human/channel) and P1 (completed callback) MUST NEVER be forced into queue.",
+                predicate=lambda args: not (
+                    args.get("force_queue") is True
+                    and str(args.get("priority") or "").strip() in DISPATCH_EXEMPT_PRIORITIES
+                ),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="P0 and P1 ALWAYS resolve to decision == 'admit' across all pressure states.",
+                predicate=_p0_p1_never_queued,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns mapping with decision in {'admit', 'queue'} and non-empty reason.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and str(ctx["result"].get("decision") or "").strip() in {"admit", "queue"}
+                    and bool(str(ctx["result"].get("reason") or "").strip())
+                ),
+            ),
+        ),
+        input_types={
+            "priority": str,
+            "pressure_state": str,
+            "active_background_count": int,
+            "concurrency_limit": int,
+            "reuses_idle_resident": bool,
+        },
+        return_type=dict,
+    )
+
+
+def build_dequeue_dispatch_run_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `dequeue_dispatch_run` pure kinetic action contract (Gate 3)."""
+
+    def _l2_serial_floor(args: Mapping[str, Any]) -> bool:
+        state = str(args.get("pressure_state") or "").strip()
+        if state == HostResourcePressureLevel.L3_CRITICAL.value:
+            return False
+        if state == HostResourcePressureLevel.L2_THROTTLE.value:
+            return int(args.get("active_background_count", 1)) == 0
+        return state in HOST_RESOURCE_PRESSURE_STATES
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "dequeue_dispatch_run",
+        preconditions=(
+            ConditionCheck(
+                description="job_id MUST be non-empty and prior_state MUST equal 'queued'.",
+                predicate=lambda args: (
+                    bool(str(args.get("job_id") or "").strip())
+                    and str(args.get("prior_state") or "").strip() == "queued"
+                ),
+            ),
+            ConditionCheck(
+                description="priority MUST be in {'P2', 'P3', 'P4'}.",
+                predicate=lambda args: str(args.get("priority") or "").strip() in DISPATCH_CONTROLLED_PRIORITIES,
+            ),
+            ConditionCheck(
+                description="Dequeue is forbidden at L3_critical and requires active_background_count == 0 at L2_throttle.",
+                predicate=_l2_serial_floor,
+            ),
+        ),
+        invariants=(),
+        postconditions=(
+            ConditionCheck(
+                description="Returns mapping transitioning state to 'running'.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and str(ctx["result"].get("state") or "").strip() == "running"
+                ),
+            ),
+        ),
+        input_types={
+            "job_id": str,
+            "priority": str,
+            "prior_state": str,
+            "pressure_state": str,
+            "active_background_count": int,
+        },
+        return_type=dict,
+    )
+
+
+def build_sleep_idle_managed_browser_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `sleep_idle_managed_browser` pure kinetic action contract (Gate 3)."""
+    l2_min_idle = float(HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS.get("cft_l2_idle_sleep_secs", 180.0))
+
+    def _eligible_pressure_and_idle(args: Mapping[str, Any]) -> bool:
+        state = str(args.get("pressure_state") or "").strip()
+        idle_secs = args.get("idle_secs")
+        if not isinstance(idle_secs, (int, float)) or isinstance(idle_secs, bool) or idle_secs < 0:
+            return False
+        if state == HostResourcePressureLevel.L3_CRITICAL.value:
+            return True
+        if state == HostResourcePressureLevel.L2_THROTTLE.value:
+            return float(idle_secs) >= l2_min_idle
+        return False
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "sleep_idle_managed_browser",
+        preconditions=(
+            ConditionCheck(
+                description="profile_dir MUST be non-empty.",
+                predicate=lambda args: bool(str(args.get("profile_dir") or "").strip()),
+            ),
+            ConditionCheck(
+                description="is_managed_cft MUST be True; sleeping user daily browser is strictly forbidden.",
+                predicate=lambda args: args.get("is_managed_cft") is True,
+            ),
+            ConditionCheck(
+                description="active_call_count MUST equal 0 (cannot sleep browser with active calls).",
+                predicate=lambda args: (
+                    isinstance(args.get("active_call_count"), int)
+                    and not isinstance(args.get("active_call_count"), bool)
+                    and int(args["active_call_count"]) == 0
+                ),
+            ),
+            ConditionCheck(
+                description=f"pressure_state MUST be L2_throttle (idle >= {l2_min_idle:.0f}s) or L3_critical.",
+                predicate=_eligible_pressure_and_idle,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="User daily browser is NEVER slept.",
+                predicate=lambda ctx: ctx.get("is_managed_cft") is True,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns mapping with boolean 'slept' field.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and isinstance(ctx["result"].get("slept"), bool)
+                ),
+            ),
+        ),
+        input_types={
+            "profile_dir": str,
+            "is_managed_cft": bool,
+            "pressure_state": str,
+            "idle_secs": (int, float),
+            "active_call_count": int,
+        },
+        return_type=dict,
     )

@@ -685,6 +685,14 @@ class AsyncDispatchJob:
     watcher_ownership: str = "watcher_owned"  # "watcher_owned" | "server_adopted" | "orphan_reaped"
     owner_boot_id: str | None = None
     adopted_at: str | None = None
+    admission_priority: str | None = None
+    queued_at: str | None = None
+    dequeued_at: str | None = None
+    started_at: float | None = None
+    queue_reason: str | None = None
+    enqueued_memory_ratio: float | None = None
+    queue_position: int | None = None
+    watcher_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -934,7 +942,7 @@ def _get_sorted_bucket_jobs_locked(bucket: _DispatchDirBucket) -> list[AsyncDisp
 
 _DISPATCH_FAST_PATH_MIN_ENTRIES = 64
 _DISPATCH_FULL_SCAN_INTERVAL_S = 120.0
-_DISPATCH_ACTIVE_STATUSES = frozenset({"pending", "running", "delivering"})
+_DISPATCH_ACTIVE_STATUSES = frozenset({"queued", "pending", "running", "delivering"})
 
 
 _DISPATCH_WRITE_GEN: int = 0
@@ -2620,7 +2628,7 @@ def cancel_active_dispatches_for_target(
         return []
     candidates: list[AsyncDispatchJob] = []
     for raw_job in _refresh_dispatch_bucket(root):
-        if raw_job.status not in ("pending", "running"):
+        if raw_job.status not in ("queued", "pending", "running"):
             continue
         if raw_job.target_session_id != tid and (raw_job.launch_handle or "") != tid:
             continue
@@ -2636,7 +2644,7 @@ def cancel_active_dispatches_for_target(
             persisted = load_dispatch_job(job_path)
             if persisted is None:
                 continue
-            if persisted.status not in ("pending", "running"):
+            if persisted.status not in ("queued", "pending", "running"):
                 continue
             if getattr(persisted, "execution_completed_at", None):
                 continue
@@ -3448,10 +3456,30 @@ def list_dispatch_jobs(
             continue
         if target_session_id and job.target_session_id != target_session_id:
             continue
-        if active_only and job.status not in ("pending", "running", "delivering"):
+        if active_only and job.status not in ("queued", "pending", "running", "delivering"):
             continue
         jobs.append(_clone_dispatch_job(job) if job is raw_job else job)
     return jobs
+
+
+def list_queued_dispatch_jobs() -> list[AsyncDispatchJob]:
+    """列出全部跨会话资源边界排队中的派发单，严格按 ``P2 > P3 > P4`` 与 ``queued_at`` FIFO 排序。"""
+    prio_rank = {"P2": 2, "P3": 3, "P4": 4}
+    queued = [
+        j
+        for j in list_dispatch_jobs(active_only=True, _reconcile=False)
+        if j.status == "queued"
+        and not getattr(j, "execution_completed_at", None)
+        and not getattr(j, "superseded_by", None)
+    ]
+    queued.sort(
+        key=lambda j: (
+            prio_rank.get(str(getattr(j, "admission_priority", None) or "P2"), 2),
+            str(getattr(j, "queued_at", None) or j.created_at or ""),
+            j.job_id,
+        )
+    )
+    return queued
 
 
 def has_pending_async_work(session_id: str) -> bool:
@@ -3990,7 +4018,60 @@ def sanitize_child_env(
 
 
 def format_dispatched_receipt(job: AsyncDispatchJob, *, output_format: str = "text") -> str:
-    """生成秒级返回的 ``[dispatched]`` 派发回执文本或 JSON。"""
+    """生成秒级返回的 ``[dispatched]`` 或资源边界排队 ``[queued]`` 派发回执文本或 JSON。"""
+    is_queued = (job.status or "").strip().lower() == "queued"
+    if is_queued:
+        q_pos = getattr(job, "queue_position", None)
+        if q_pos is None:
+            with contextlib.suppress(Exception):
+                from frago.resource_boundary.admission import compute_queue_position_for_job
+
+                q_pos = compute_queue_position_for_job(job.job_id)
+        q_pos_int = int(q_pos) if q_pos is not None else 1
+        mem_ratio = getattr(job, "enqueued_memory_ratio", None)
+        mem_pct = round(float(mem_ratio) * 100.0, 1) if isinstance(mem_ratio, (int, float)) else 0.0
+        prio = str(getattr(job, "admission_priority", None) or "P2")
+        q_reason = str(getattr(job, "queue_reason", None) or "resource_boundary_queue")
+        if output_format == "json":
+            payload: dict[str, Any] = {
+                "status": "queued",
+                "job_id": job.job_id,
+                "kind": job.kind,
+                "mode": job.mode,
+                "session_id": job.target_session_id,
+                "target_session_id": job.target_session_id,
+                "caller_session_id": job.caller_session_id,
+                "employee_id": job.employee_id,
+                "agent": job.agent,
+                "cwd": job.cwd,
+                "priority": prio,
+                "queue_position": q_pos_int,
+                "self_memory_pct": mem_pct,
+                "queue_reason": q_reason,
+                "message": (
+                    f"Task smoothly queued by host resource boundary "
+                    f"(job_id={job.job_id}, position=#{q_pos_int}, self_mem={mem_pct:.1f}%). "
+                    f"Will auto-start when memory/concurrency headroom opens; queue wait does not count toward timeout."
+                ),
+            }
+            if job.kind == "clone":
+                payload["clone_session_id"] = job.target_session_id
+                payload["depth"] = max(1, int(job.clone_depth or 1))
+                if job.clone_label:
+                    payload["label"] = job.clone_label
+            return json.dumps(payload, ensure_ascii=False, indent=2)
+
+        mode_label = f"employee_{job.mode}" if job.kind in ("employee", "clone") else f"worker_{job.mode}"
+        return (
+            f"[queued] job_id={job.job_id} mode={mode_label} priority={prio} "
+            f"queue_pos={q_pos_int} self_mem_pct={mem_pct:.1f}% "
+            f"target_session_id={job.target_session_id} caller_session_id={job.caller_session_id}\n"
+            f"status: queued_by_resource_boundary ({q_reason})\n"
+            f"callback: 任务已平滑进入全局资源边界等待队列（第 {q_pos_int} 位，当前 Frago 自身内存占比 {mem_pct:.1f}%），"
+            f"排队耗时不计入执行超时；水位回落或并发槽位释放后将自动唤醒执行并在完成后回投当前会话（{job.caller_session_id}）。"
+            f"请勿重复提交或盲目重试，正常结束当前回合等待回传报文即可。"
+        )
+
     if output_format == "json":
         payload = {
             "status": "dispatched",
@@ -4931,6 +5012,73 @@ def deliver_callback_to_session(
             return False
 
 
+def _is_target_idle_resident(target_session_id: str) -> bool:
+    """判断目标会话当前是否已作为常驻空闲会话存活（L1 警戒档位下复用常驻优先于冷启动）。"""
+    tid = (target_session_id or "").strip()
+    if not tid:
+        return False
+    if not _is_resident_interactive_alive(tid):
+        return False
+    try:
+        from frago.server.services import workbench_queue
+
+        return not workbench_queue.is_session_busy(tid)
+    except Exception:
+        return False
+
+
+def _evaluate_background_dispatch_admission(
+    *,
+    job_id: str,
+    caller_session_id: str,
+    target_session_id: str,
+    clone_depth: int = 0,
+    is_resume_or_existing: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """通过本体 `@ontological_action(admit_or_queue_dispatch)` 裁决本次后台派发立即放行或平滑入队。
+
+    返回 ``(should_admit, meta)``。
+    """
+    if os.environ.get("FRAGO_RESOURCE_ADMISSION_ENABLED", "1").strip() == "0":
+        return True, {"priority": "P2", "pressure_state": "L0_normal", "self_memory_ratio": 0.0, "reason": "disabled"}
+
+    from frago.resource_boundary.admission import (
+        classify_admission_priority,
+        count_active_background_runs,
+        evaluate_dispatch_admission,
+        infer_caller_dispatch_depth,
+        resolve_current_pressure_context,
+    )
+
+    caller_depth = max(
+        0,
+        int(clone_depth) - 1 if int(clone_depth) >= 2 else infer_caller_dispatch_depth(caller_session_id),
+    )
+    priority = classify_admission_priority(
+        is_async_dispatch=True,
+        caller_session_id=caller_session_id,
+        caller_depth=caller_depth,
+    )
+    pressure_ctx = resolve_current_pressure_context()
+    active_bg = count_active_background_runs()
+    reuses_idle = bool(is_resume_or_existing and _is_target_idle_resident(target_session_id))
+    decision = evaluate_dispatch_admission(
+        priority=priority,
+        pressure_ctx=pressure_ctx,
+        active_background_count=active_bg,
+        reuses_idle_resident=reuses_idle,
+        job_id=job_id,
+    )
+    return decision.decision == "admit", {
+        "priority": decision.priority,
+        "pressure_state": decision.pressure_state,
+        "self_memory_ratio": decision.self_memory_ratio,
+        "reason": decision.reason,
+        "active_background_count": decision.active_background_count,
+        "concurrency_limit": decision.concurrency_limit,
+    }
+
+
 def _spawn_detached_watcher(
     job_path: Path,
     *,
@@ -5019,8 +5167,16 @@ def dispatch_employee_turn_async(
             target_session_id,
             caller_session_id=caller_session_id,
         )
+        job_id = f"disp-{uuid.uuid4().hex[:12]}"
+        admitted, adm_meta = _evaluate_background_dispatch_admission(
+            job_id=job_id,
+            caller_session_id=caller_session_id,
+            target_session_id=target_session_id,
+            is_resume_or_existing=bool(resume),
+        )
+        now_iso = _utc_now()
         job = AsyncDispatchJob(
-            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            job_id=job_id,
             kind="employee",
             mode=mode,
             caller_session_id=caller_session_id,
@@ -5044,9 +5200,14 @@ def dispatch_employee_turn_async(
             expects_callback=bool(expects_callback),
             caller_tool_call_id=clean_tool_call_id,
             launch_handle=target_session_id,
-            claimed_at=_utc_now() if jump_ready else None,
+            claimed_at=now_iso if jump_ready else None,
             session_jump_ready=jump_ready,
-            status="running",
+            status="running" if admitted else "queued",
+            admission_priority=str(adm_meta.get("priority") or "P2"),
+            queued_at=None if admitted else now_iso,
+            started_at=time.time() if admitted else None,
+            queue_reason=None if admitted else str(adm_meta.get("reason") or "resource_boundary_queue"),
+            enqueued_memory_ratio=float(adm_meta.get("self_memory_ratio") or 0.0),
             turn_seq=_next_turn_seq_for_target(
                 target_session_id,
                 agent_kernel=agent,
@@ -5059,6 +5220,11 @@ def dispatch_employee_turn_async(
             caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
         )
         job_path = save_dispatch_job(job)
+        if not admitted:
+            from frago.resource_boundary.admission import compute_queue_position_for_job
+
+            job.queue_position = compute_queue_position_for_job(job.job_id)
+            save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
         _record_dispatch_relation_best_effort(
             child_session_id=target_session_id,
@@ -5074,11 +5240,12 @@ def dispatch_employee_turn_async(
                 caller_session_id=caller_session_id,
                 supersede_key=None if replace_active else clean_key,
             )
-    _spawn_detached_watcher(
-        job_path,
-        target_session_id=target_session_id,
-        target_employee_id=employee_id,
-    )
+    if admitted:
+        _spawn_detached_watcher(
+            job_path,
+            target_session_id=target_session_id,
+            target_employee_id=employee_id,
+        )
     return job
 
 
@@ -5128,8 +5295,17 @@ def dispatch_employee_clone_async(
             target_session_id,
             caller_session_id=caller_session_id,
         )
+        job_id = f"disp-{uuid.uuid4().hex[:12]}"
+        admitted, adm_meta = _evaluate_background_dispatch_admission(
+            job_id=job_id,
+            caller_session_id=caller_session_id,
+            target_session_id=target_session_id,
+            clone_depth=1,
+            is_resume_or_existing=bool(resume),
+        )
+        now_iso = _utc_now()
         job = AsyncDispatchJob(
-            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            job_id=job_id,
             kind="clone",
             mode=mode,
             caller_session_id=caller_session_id,
@@ -5153,12 +5329,17 @@ def dispatch_employee_clone_async(
             expects_callback=bool(expects_callback),
             caller_tool_call_id=clean_tool_call_id,
             launch_handle=target_session_id,
-            claimed_at=_utc_now() if jump_ready else None,
+            claimed_at=now_iso if jump_ready else None,
             session_jump_ready=jump_ready,
             timeout=timeout,
             clone_depth=1,
             clone_label=clean_label,
-            status="running",
+            status="running" if admitted else "queued",
+            admission_priority=str(adm_meta.get("priority") or "P2"),
+            queued_at=None if admitted else now_iso,
+            started_at=time.time() if admitted else None,
+            queue_reason=None if admitted else str(adm_meta.get("reason") or "resource_boundary_queue"),
+            enqueued_memory_ratio=float(adm_meta.get("self_memory_ratio") or 0.0),
             turn_seq=_next_turn_seq_for_target(
                 target_session_id,
                 agent_kernel=agent,
@@ -5171,6 +5352,11 @@ def dispatch_employee_clone_async(
             caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
         )
         job_path = save_dispatch_job(job)
+        if not admitted:
+            from frago.resource_boundary.admission import compute_queue_position_for_job
+
+            job.queue_position = compute_queue_position_for_job(job.job_id)
+            save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
         with contextlib.suppress(Exception):
             if _can_write_relation_ledger():
@@ -5193,12 +5379,13 @@ def dispatch_employee_clone_async(
                 caller_session_id=caller_session_id,
                 supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
             )
-    _spawn_detached_watcher(
-        job_path,
-        target_session_id=target_session_id,
-        target_employee_id=employee_id,
-        clone_depth=1,
-    )
+    if admitted:
+        _spawn_detached_watcher(
+            job_path,
+            target_session_id=target_session_id,
+            target_employee_id=employee_id,
+            clone_depth=1,
+        )
     return job
 
 
@@ -5252,8 +5439,16 @@ def dispatch_worker_turn_async(
             target_session_id,
             caller_session_id=caller_session_id,
         )
+        job_id = f"disp-{uuid.uuid4().hex[:12]}"
+        admitted, adm_meta = _evaluate_background_dispatch_admission(
+            job_id=job_id,
+            caller_session_id=caller_session_id,
+            target_session_id=target_session_id,
+            is_resume_or_existing=bool(resume),
+        )
+        now_iso = _utc_now()
         job = AsyncDispatchJob(
-            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            job_id=job_id,
             kind="worker",
             mode=mode,
             caller_session_id=caller_session_id,
@@ -5277,11 +5472,16 @@ def dispatch_worker_turn_async(
             expects_callback=bool(expects_callback),
             caller_tool_call_id=clean_tool_call_id,
             launch_handle=target_session_id,
-            claimed_at=_utc_now() if jump_ready else None,
+            claimed_at=now_iso if jump_ready else None,
             session_jump_ready=jump_ready,
             timeout=timeout,
             env_list=list(env_list or []),
-            status="running",
+            status="running" if admitted else "queued",
+            admission_priority=str(adm_meta.get("priority") or "P2"),
+            queued_at=None if admitted else now_iso,
+            started_at=time.time() if admitted else None,
+            queue_reason=None if admitted else str(adm_meta.get("reason") or "resource_boundary_queue"),
+            enqueued_memory_ratio=float(adm_meta.get("self_memory_ratio") or 0.0),
             turn_seq=_next_turn_seq_for_target(
                 target_session_id,
                 agent_kernel=agent,
@@ -5293,6 +5493,11 @@ def dispatch_worker_turn_async(
             caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
         )
         job_path = save_dispatch_job(job)
+        if not admitted:
+            from frago.resource_boundary.admission import compute_queue_position_for_job
+
+            job.queue_position = compute_queue_position_for_job(job.job_id)
+            save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
         _record_dispatch_relation_best_effort(
             child_session_id=target_session_id,
@@ -5309,11 +5514,12 @@ def dispatch_worker_turn_async(
                 caller_session_id=caller_session_id,
                 supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
             )
-    _spawn_detached_watcher(
-        job_path,
-        target_session_id=target_session_id,
-        target_employee_id=None,
-    )
+    if admitted:
+        _spawn_detached_watcher(
+            job_path,
+            target_session_id=target_session_id,
+            target_employee_id=None,
+        )
     return job
 
 
@@ -5357,8 +5563,16 @@ def dispatch_drive_send_async(
             target_session_id,
             caller_session_id=caller_session_id,
         )
+        job_id = f"disp-{uuid.uuid4().hex[:12]}"
+        admitted, adm_meta = _evaluate_background_dispatch_admission(
+            job_id=job_id,
+            caller_session_id=caller_session_id,
+            target_session_id=target_session_id,
+            is_resume_or_existing=True,
+        )
+        now_iso = _utc_now()
         job = AsyncDispatchJob(
-            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            job_id=job_id,
             kind="drive_send",
             mode="send",
             caller_session_id=caller_session_id,
@@ -5381,10 +5595,15 @@ def dispatch_drive_send_async(
             expects_callback=bool(expects_callback),
             caller_tool_call_id=clean_tool_call_id,
             launch_handle=target_session_id,
-            claimed_at=_utc_now(),
+            claimed_at=now_iso,
             session_jump_ready=True,
             timeout=int(timeout),
-            status="running",
+            status="running" if admitted else "queued",
+            admission_priority=str(adm_meta.get("priority") or "P2"),
+            queued_at=None if admitted else now_iso,
+            started_at=time.time() if admitted else None,
+            queue_reason=None if admitted else str(adm_meta.get("reason") or "resource_boundary_queue"),
+            enqueued_memory_ratio=float(adm_meta.get("self_memory_ratio") or 0.0),
             turn_seq=_next_turn_seq_for_target(
                 target_session_id,
                 agent_kernel=agent,
@@ -5396,6 +5615,11 @@ def dispatch_drive_send_async(
             caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
         )
         job_path = save_dispatch_job(job)
+        if not admitted:
+            from frago.resource_boundary.admission import compute_queue_position_for_job
+
+            job.queue_position = compute_queue_position_for_job(job.job_id)
+            save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
         if replace_active or clean_key is not None:
             supersede_active_jobs_for_target(
@@ -5404,11 +5628,12 @@ def dispatch_drive_send_async(
                 caller_session_id=caller_session_id,
                 supersede_key=None if replace_active else clean_key,
             )
-    _spawn_detached_watcher(
-        job_path,
-        target_session_id=target_session_id,
-        target_employee_id=None,
-    )
+    if admitted:
+        _spawn_detached_watcher(
+            job_path,
+            target_session_id=target_session_id,
+            target_employee_id=None,
+        )
     return job
 
 
@@ -6215,6 +6440,8 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
 
         job.watcher_pid = os.getpid()
         job.watcher_started_at = _get_process_start_time(job.watcher_pid) or time.time()
+        # Execution timeout starts ONLY when actually dequeued/started, NEVER including queue wait.
+        job.started_at = job.started_at or time.time()
         job.status = "running"
         save_dispatch_job(job)
 
@@ -7487,13 +7714,27 @@ def reconcile_callback_ledger_and_orphans(
                 ):
                     continue
 
+                if cur_status == "queued":
+                    # Resource-boundary waiting queue is a legitimate wait state; never reap as orphan.
+                    continue
+
                 if cur_status in ("pending", "running"):
+                    dequeued_ts = _parse_utc_ts(getattr(job, "dequeued_at", None))
+                    started_ts = getattr(job, "started_at", None)
                     updated_ts = (
                         _parse_utc_ts(job.updated_at) or _parse_utc_ts(job.created_at) or now
                     )
-                    created_ts = _parse_utc_ts(job.created_at) or updated_ts
+                    # Queue wait duration MUST NOT count toward execution orphan grace.
+                    active_origin_ts = max(
+                        t
+                        for t in (
+                            _parse_utc_ts(job.created_at) or updated_ts,
+                            dequeued_ts or 0.0,
+                            float(started_ts) if isinstance(started_ts, (int, float)) else 0.0,
+                        )
+                    )
                     elapsed_update = max(0.0, now - updated_ts)
-                    elapsed_create = max(0.0, now - created_ts)
+                    elapsed_create = max(0.0, now - active_origin_ts)
                     job_owner_boot = (getattr(job, "owner_boot_id", None) or "").strip()
                     cross_restart_owner = bool(job_owner_boot and job_owner_boot != cur_server_boot_id)
 

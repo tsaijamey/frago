@@ -233,6 +233,12 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     tab_cleanup = TabCleanupService.get_instance()
     await tab_cleanup.start()
 
+    # Start host resource boundary 5s pressure monitor (phys_footprint + L0-L3 hysteresis + CfT sleep)
+    from frago.resource_boundary.pressure_monitor import HostResourceMonitorService
+
+    resource_monitor = HostResourceMonitorService.get_instance()
+    await resource_monitor.start()
+
     # Start WebUI session idle-reclaim service (periodic eviction of idle tmux
     # claude sessions driven from the claude-sessions page).
     from frago.server.services.ui_session_lifecycle import UiSessionLifecycleService
@@ -524,6 +530,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         set_ingestion_scheduler(None)
     await tab_cleanup.stop()
     await ui_session_lifecycle.stop()
+    await resource_monitor.stop()
     await virtual_os.stop()
     await orphan_cleanup.stop()
     await skill_sync.stop()
