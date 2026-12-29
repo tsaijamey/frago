@@ -48,6 +48,7 @@ import {
 
 import { deleteCalendarAffair, getCalendarAffairs, getTokenCalendar } from '@/api';
 import type { CalendarAffairsResponse, TokenCalendarResponse } from '@/api/client';
+import { isSessionRunningProjection } from '@/ontology/runtime';
 import i18n from '@/i18n';
 import type { ForYouState } from '@/hooks/useForYou';
 import type { SessionTodayState } from '@/hooks/useSessionToday';
@@ -831,7 +832,7 @@ export default function SessionTimeline({
   );
 
   const forYouCount = shownLanes.filter((x) => forYou?.infoOf(x.s.session_id)).length;
-  const runningCount = shownLanes.filter((x) => x.s.status === 'running').length;
+  const runningCount = shownLanes.filter((x) => isSessionRunningProjection(x.s)).length;
   const spanLabel = fitAll ? t('workbench.timeline.everything') : t(SPAN_KEYS[spanIndex]);
   const timelineListComponents = useMemo(
     () => ({

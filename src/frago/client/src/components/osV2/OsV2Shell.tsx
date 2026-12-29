@@ -31,6 +31,7 @@ import {
 import { useWorkbenchSessions, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { useEmployeeModalQueue } from '@/hooks/useEmployeeModalQueue';
 import { useDecisionInbox } from '@/hooks/useDecisionInbox';
+import { useSessionIndexHealth } from '@/hooks/useSessionIndexHealth';
 import { useSessionRealtimeOverlays } from '@/hooks/useOptimisticSessionProjection';
 import { useSessionLaunch, type SessionLaunch } from '@/hooks/useSessionLaunch';
 import {
@@ -57,6 +58,7 @@ import {
 import GitHubGuardBanner from '@/components/github/GitHubGuardBanner';
 import { UnconfiguredModelBanner } from '@/components/init';
 import AutoUpdateBanner from '@/components/layout/AutoUpdateBanner';
+import SessionIndexHealthBanner from '@/components/sessionWorkbench/SessionIndexHealthBanner';
 import AutoUpdateRestartModal from '@/components/layout/AutoUpdateRestartModal';
 import EnvironmentModal from '@/components/layout/EnvironmentModal';
 import TmuxSessionsModal from '@/components/layout/TmuxSessionsModal';
@@ -290,6 +292,8 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     reloadWorkbench();
     void refreshDecisionInbox();
   }, [reloadEmployees, reloadWorkbench, refreshDecisionInbox]);
+
+  const indexHealth = useSessionIndexHealth({ onSynced: reloadAll });
 
   useAutoRefresh(reloadAll, { intervalMs: REFRESH_MS });
 
@@ -1607,6 +1611,14 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
 
       {/* C-5: 全局守卫横幅轻量化悬浮槽位 */}
       <div className="v2-banner-slot" data-testid="v2-banner-slot">
+        <SessionIndexHealthBanner
+          variant="os2"
+          health={indexHealth.health}
+          syncing={indexHealth.syncing}
+          recovered={indexHealth.recovered}
+          onTriggerSync={() => void indexHealth.triggerSync('incremental')}
+          onDismissRecovered={indexHealth.dismissRecovered}
+        />
         <GitHubGuardBanner />
         <UnconfiguredModelBanner onOpenInitWizard={onOpenInitWizard ?? (() => {})} />
         <AutoUpdateBanner />

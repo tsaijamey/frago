@@ -51,9 +51,17 @@ import {
   X,
 } from 'lucide-react';
 import { DecisionCard, DecisionCardContext } from './DecisionCard';
-import { countInFlightDispatches, isSessionRunningProjection } from '@/ontology/runtime';
+import {
+  countInFlightDispatches,
+  hasGuardBlockProjection,
+  isSessionRunningProjection,
+  projectGuardBlock,
+  sanitizeDiagnosticText,
+  shouldHideGuardCallArgs,
+} from '@/ontology/runtime';
 import { jumpToPendingCard } from './ReportPanel';
 import RecordCard, {
+  GuardHiddenCallIdsContext,
   KIND_GROUP,
   RecordStreamActionsContext,
   SystemRun,
@@ -212,6 +220,13 @@ export function isTalkBubbleRecord(
   dispatchLookup?: DispatchLookupMaps
 ): boolean {
   if (record.kind === 'agent.think') return false;
+  if (
+    !record.agent_path.length &&
+    (record.kind === 'tool.result' || record.kind === 'permission.outcome') &&
+    hasGuardBlockProjection(record.payload)
+  ) {
+    return true;
+  }
   if (
     (record.kind === 'tool.result' || record.kind === 'tool.call') &&
     !record.agent_path.length &&
@@ -921,6 +936,14 @@ export function talkView(
       continue;
     }
     if (
+      !record.agent_path.length &&
+      (record.kind === 'tool.result' || record.kind === 'permission.outcome') &&
+      hasGuardBlockProjection(record.payload)
+    ) {
+      out.push(record);
+      continue;
+    }
+    if (
       record.kind === 'tool.result' &&
       !record.agent_path.length &&
       record.payload.ui_component_delegated !== true
@@ -1012,8 +1035,17 @@ export function buildTalkSegments(
 
   // 预扫描：记录所有关联到确定性派遣动作的 call_id 与首选锚定记录（优先 tool.result，缺省退回 tool.call）
   const dispatchCallIds = new Set<string>();
+  const guardCallIds = new Set<string>();
   const dispatchAnchorByJobId = new Map<string, { recordId: string; proj: DispatchRunProjection }>();
   for (const rec of normalized) {
+    if (
+      !rec.agent_path.length &&
+      (rec.kind === 'tool.result' || rec.kind === 'permission.outcome') &&
+      hasGuardBlockProjection(rec.payload)
+    ) {
+      const gcid = typeof rec.payload.call_id === 'string' ? rec.payload.call_id.trim() : '';
+      if (gcid) guardCallIds.add(gcid);
+    }
     const proj = resolveDispatchProjectionForRecord(
       rec,
       dispatchLookup?.byJobId,
@@ -1087,7 +1119,7 @@ export function buildTalkSegments(
 
     if (record.kind === 'tool.call') {
       const cid = typeof record.payload.call_id === 'string' ? record.payload.call_id.trim() : '';
-      if (cid && dispatchCallIds.has(cid)) {
+      if ((cid && (dispatchCallIds.has(cid) || guardCallIds.has(cid))) || hasGuardBlockProjection(record.payload)) {
         continue;
       }
       pendingTools += 1;
@@ -1097,6 +1129,15 @@ export function buildTalkSegments(
     if (record.kind === 'agent.think') {
       pendingThinking += 1;
       pendingRecords.push(record);
+      continue;
+    }
+    if (
+      !record.agent_path.length &&
+      (record.kind === 'tool.result' || record.kind === 'permission.outcome') &&
+      hasGuardBlockProjection(record.payload)
+    ) {
+      flushPreResponse(record.group_id);
+      out.push({ kind: 'record', record });
       continue;
     }
     if (
@@ -1392,6 +1433,15 @@ export function describeActivity(
   since: number,
   t: (key: string, opts?: Record<string, unknown>) => string
 ): string {
+  const hiddenCallIds = new Set<string>();
+  for (const r of records) {
+    const guard = projectGuardBlock(r.payload);
+    if (shouldHideGuardCallArgs(guard)) {
+      const cid = typeof r.payload.call_id === 'string' ? r.payload.call_id.trim() : '';
+      if (cid) hiddenCallIds.add(cid);
+    }
+  }
+
   let last: WorkbenchRecord | null = null;
   for (const r of records) {
     if (r.ts >= since - 1_000 && AGENT_ACTIVITY.has(r.kind)) last = r;
@@ -1405,10 +1455,23 @@ export function describeActivity(
     case 'agent.say':
       return t('workbench.progress.doingReplying');
     case 'tool.call': {
-      const title = typeof p.title === 'string' && p.title ? p.title : previewArgs((p.args ?? {}) as Record<string, unknown>);
-      return `${tool} ${title}`.trim().slice(0, 120);
+      const cid = typeof p.call_id === 'string' ? p.call_id.trim() : '';
+      if (
+        shouldHideGuardCallArgs(projectGuardBlock(p)) ||
+        (cid && hiddenCallIds.has(cid))
+      ) {
+        return t('workbench.record.guardBlock.activityRedacted');
+      }
+      const title =
+        typeof p.title === 'string' && p.title
+          ? p.title
+          : previewArgs((p.args ?? {}) as Record<string, unknown>);
+      return sanitizeDiagnosticText(`${tool} ${title}`.trim(), 120);
     }
     case 'tool.result':
+      if (hasGuardBlockProjection(p)) {
+        return t('workbench.record.guardBlock.activityBlocked');
+      }
       return t('workbench.progress.doingToolResult', { tool });
     case 'subagent.dispatch':
       return t('workbench.progress.doingSubagent');
@@ -3965,6 +4028,19 @@ export default function RecordStream({
     onStreamScrollbarWidthChange,
   ]);
 
+  // Top-2 防回显：汇总本流中所有需隐藏命令入参的 call_id 集合，通过上下文透传至全部 ToolCall / ToolRun（必须在任何早返回之前调用）
+  const hiddenGuardCallIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const r of records) {
+      const guard = projectGuardBlock(r.payload);
+      if (shouldHideGuardCallArgs(guard)) {
+        const cid = typeof r.payload.call_id === 'string' ? r.payload.call_id.trim() : '';
+        if (cid) ids.add(cid);
+      }
+    }
+    return ids;
+  }, [records]);
+
   if (!sessionId && !pendingLaunch) {
     return (
       <div className="wb-empty-fill">
@@ -4014,6 +4090,7 @@ export default function RecordStream({
       (Boolean(childrenLoading) && !scopedChildrenData));
 
   return (
+    <GuardHiddenCallIdsContext.Provider value={hiddenGuardCallIds}>
     <div className="streamcol flex h-full min-h-0 min-w-0 flex-col">
       {(records.length > 0 || hasAnyChildrenContext) && !watcherWaitingForInitial ? (
         <div
@@ -5377,5 +5454,6 @@ export default function RecordStream({
           })()
         : null}
     </div>
+    </GuardHiddenCallIdsContext.Provider>
   );
 }

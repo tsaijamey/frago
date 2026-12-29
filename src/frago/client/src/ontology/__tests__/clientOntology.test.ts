@@ -24,6 +24,19 @@ import {
   projectRightAsidePendingDecisions,
   projectSessionWithRealtimeOverlay,
   projectSessionsWithRealtimeOverlay,
+  GUARD_ACTION_SUMMARY_CODES,
+  GUARD_BLOCK_CATEGORIES,
+  GUARD_GUIDANCE_CODES,
+  GUARD_TARGET_KINDS,
+  PROXY_ADVISORY_CHECK_STATUSES,
+  PROXY_ADVISORY_MIGRATION_STEP_CODES,
+  PROXY_ADVISORY_REASON_CODES,
+  PROXY_ADVISORY_SEVERITIES,
+  PROXY_ADVISORY_STATUSES,
+  SESSION_INDEX_HEALTH_REASON_CODES,
+  SESSION_INDEX_HEALTH_STATUSES,
+  SESSION_LIVENESS_TIERS,
+  STALLED_REASON_CODES,
   WHISPER_CHANNEL_ROLES,
   WHISPER_CHANNEL_STATES,
   WHISPER_EXTENDED_PUBLIC_FIELDS,
@@ -38,6 +51,19 @@ import {
   RELAY_LINK_HEALTH_STATES,
   REMOTE_ASSIST_RULE_READ_CHOICES,
   REMOTE_ASSIST_RULE_CHANGE_CHOICES,
+  canReconcileStalledSession,
+  hasGuardBlockProjection,
+  isSessionPlaceholderHandle,
+  isSessionRunningProjection,
+  isSessionSuspectStalled,
+  normalizeProxyPathAdvisorySnapshot,
+  normalizeSessionIndexHealthSnapshot,
+  projectGuardBlock,
+  projectProxyPathAdvisory,
+  projectSessionIndexHealth,
+  shouldHideGuardCallArgs,
+  shouldHideGuardRaw,
+  shouldShowSettingsProxyBadge,
   buildDesktopHandoffLayout,
   getWhisperChannelPriorityTier,
   groupChannelConversations,
@@ -186,12 +212,14 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.9.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表含 RightAsidePendingDecisionsProjection 并通过全部自省与零密钥剥离验证', () => {
+  it('v2.9.0 轻投影增量声明：+R 严格锁定 3 个不新增，14 项只读表面投影登记表全量通过自省与零密钥剥离验证', () => {
     expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.9.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
-      'PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2',
+      'PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2 / PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1 / PM-RELEASE-20261229-TOP2-SECURITY-GATE-1',
     );
     expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('dispatch_rev');
+    expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('sync_rev');
+    expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('advisory_rev');
     expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
     const projIds = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.map((p) => p.projection_id);
     expect(projIds).toEqual([
@@ -205,6 +233,10 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       'ServerlessGistChannelProjection',
       'RemoteAssistSessionProjection',
       'RightAsidePendingDecisionsProjection',
+      'SessionLivenessProjection',
+      'SessionIndexHealthProjection',
+      'ProxyPathAdvisoryProjection',
+      'RecordGuardBlockProjection',
     ]);
 
     const rightAsideProjSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
@@ -2368,5 +2400,269 @@ describe('Gate 1–3：ChannelSessionRolloverProjection（事项 B 消息通道�
     // 批量投影无命中时保持原引用不变
     const list = [staleSession];
     expect(projectSessionsWithRealtimeOverlay(list, {}, replyTsMs)).toBe(list);
+  });
+});
+
+describe('v2.9.0 Gate 1 & Gate 3: Top-1/Top-2 readonly projections and anti-regression invariants', () => {
+  it('registers all 4 new readonly projections with matching controlled enums and watermarks', () => {
+    const livenessSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'SessionLivenessProjection'
+    ) as { allowed_liveness_tiers?: string[]; allowed_stalled_reason_codes?: string[] } | undefined;
+    expect(livenessSchema?.allowed_liveness_tiers).toEqual([...SESSION_LIVENESS_TIERS]);
+    expect(livenessSchema?.allowed_stalled_reason_codes).toEqual([...STALLED_REASON_CODES]);
+
+    const indexSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'SessionIndexHealthProjection'
+    ) as
+      | {
+          watermark_fields?: string[];
+          allowed_statuses?: string[];
+          allowed_reason_codes?: string[];
+        }
+      | undefined;
+    expect(indexSchema?.watermark_fields).toEqual(['server_boot_id', 'sync_rev']);
+    expect(indexSchema?.allowed_statuses).toEqual([...SESSION_INDEX_HEALTH_STATUSES]);
+    expect(indexSchema?.allowed_reason_codes).toEqual([...SESSION_INDEX_HEALTH_REASON_CODES]);
+
+    const proxySchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'ProxyPathAdvisoryProjection'
+    ) as
+      | {
+          watermark_fields?: string[];
+          allowed_statuses?: string[];
+          allowed_severities?: string[];
+          allowed_reason_codes?: string[];
+          allowed_check_statuses?: string[];
+          allowed_migration_step_codes?: string[];
+        }
+      | undefined;
+    expect(proxySchema?.watermark_fields).toEqual(['server_boot_id', 'advisory_rev']);
+    expect(proxySchema?.allowed_statuses).toEqual([...PROXY_ADVISORY_STATUSES]);
+    expect(proxySchema?.allowed_severities).toEqual([...PROXY_ADVISORY_SEVERITIES]);
+    expect(proxySchema?.allowed_reason_codes).toEqual([...PROXY_ADVISORY_REASON_CODES]);
+    expect(proxySchema?.allowed_check_statuses).toEqual([...PROXY_ADVISORY_CHECK_STATUSES]);
+    expect(proxySchema?.allowed_migration_step_codes).toEqual([
+      ...PROXY_ADVISORY_MIGRATION_STEP_CODES,
+    ]);
+
+    const guardSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'RecordGuardBlockProjection'
+    ) as
+      | {
+          allowed_categories?: string[];
+          allowed_action_summary_codes?: string[];
+          allowed_guidance_codes?: string[];
+          allowed_target_kinds?: string[];
+        }
+      | undefined;
+    expect(guardSchema?.allowed_categories).toEqual([...GUARD_BLOCK_CATEGORIES]);
+    expect(guardSchema?.allowed_action_summary_codes).toEqual([...GUARD_ACTION_SUMMARY_CODES]);
+    expect(guardSchema?.allowed_guidance_codes).toEqual([...GUARD_GUIDANCE_CODES]);
+    expect(guardSchema?.allowed_target_kinds).toEqual([...GUARD_TARGET_KINDS]);
+  });
+
+  it('SessionLivenessProjection excludes suspect_stalled and placeholder handles from running unless local optimistic intent overrides', () => {
+    const stalled = {
+      session_id: 's-stalled',
+      status: 'running',
+      running: true,
+      lifecycle_state: 'running',
+      liveness_tier: 'suspect_stalled' as const,
+      stalled_reason_code: 'no_live_process' as const,
+      can_reconcile_close: true,
+    };
+    expect(isSessionSuspectStalled(stalled)).toBe(true);
+    expect(canReconcileStalledSession(stalled)).toBe(true);
+    expect(isSessionRunningProjection(stalled)).toBe(false);
+    // Local immediate user send overrides suspect_stalled until backend confirms
+    expect(isSessionRunningProjection({ ...stalled, sending: true })).toBe(true);
+
+    const placeholder = {
+      session_id: 's-placeholder',
+      status: 'running',
+      running: true,
+      is_placeholder_handle: true,
+    };
+    expect(isSessionPlaceholderHandle(placeholder)).toBe(true);
+    expect(isSessionRunningProjection(placeholder)).toBe(false);
+
+    // Legacy backend omitting liveness_tier degrades safely
+    expect(isSessionSuspectStalled({ liveness_tier: undefined })).toBe(false);
+    expect(isSessionPlaceholderHandle({ is_placeholder_handle: undefined })).toBe(false);
+
+    // Optimistic outbound intent upgrades suspect_stalled session cleanly
+    const projected = projectSessionWithOptimistic(
+      { ...stalled, last_active_at: 5_000 },
+      [mkIntent({ sessionId: 's-stalled', createdAt: 10_000 })],
+      12_000
+    );
+    expect(projected.liveness_tier).toBe('active_running');
+    expect(isSessionRunningProjection(projected)).toBe(true);
+
+    // Employee work_summary strips suspect_stalled tasks defensively
+    const empSummary = projectEmployeeWorkSummaryWithOptimistic(
+      {
+        activity_state: 'running',
+        active_task_count: 1,
+        pending_decision_count: 0,
+        total_session_count: 3,
+        running_worker_count: 0,
+        running_collab_count: 0,
+        active_source_counts: { human: 1, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+        active_tasks: [
+          {
+            session_id: 's-stalled',
+            title: 'Stale zombie',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'human',
+            work_source_label: '',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: 5_000,
+            liveness_tier: 'suspect_stalled',
+          },
+        ],
+      },
+      {},
+      { nowMs: 12_000 }
+    );
+    expect(empSummary.active_tasks).toHaveLength(0);
+    expect(empSummary.active_task_count).toBe(0);
+    expect(empSummary.activity_state).toBe('recent_active');
+  });
+
+  it('SessionIndexHealthProjection enforces monotonic (server_boot_id, sync_rev) watermark and silent healthy null', () => {
+    expect(projectSessionIndexHealth(null)).toBeNull();
+    expect(projectSessionIndexHealth({ status: 'healthy', sync_rev: 10 })).toBeNull();
+
+    const lagging = normalizeSessionIndexHealthSnapshot({
+      server_boot_id: 'boot-1',
+      sync_rev: 42,
+      status: 'lagging',
+      reason_code: 'index.lagging',
+      lag_seconds: 417564,
+      last_indexed_at: '2026-12-24T13:02:14+08:00',
+      missing_session_estimate: 733,
+      ledger_cursor_lagging: true,
+      ledger_unclaimed_ratio_pct: 80.9,
+      stalled_total_count: 285,
+      can_trigger_sync: true,
+    });
+    expect(lagging).not.toBeNull();
+    expect(projectSessionIndexHealth(lagging)?.stalled_total_count).toBe(285);
+
+    const d1 = acceptMonotonicReadonlySnapshot(null, null, {
+      serverBootId: lagging!.server_boot_id,
+      rev: lagging!.sync_rev,
+      payload: lagging,
+    });
+    expect(d1.accepted).toBe(true);
+
+    // Out-of-order lower sync_rev under same server_boot_id is rejected
+    const dStale = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-1',
+      rev: 41,
+      payload: normalizeSessionIndexHealthSnapshot({ status: 'healthy', sync_rev: 41 }),
+    });
+    expect(dStale.accepted).toBe(false);
+    expect(dStale.reason).toBe('stale_rev');
+
+    // New server_boot_id resets cleanly
+    const dReset = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-2',
+      rev: 1,
+      payload: normalizeSessionIndexHealthSnapshot({ status: 'healthy', sync_rev: 1 }),
+    });
+    expect(dReset.accepted).toBe(true);
+    expect(dReset.bootReset).toBe(true);
+    expect(projectSessionIndexHealth(dReset.payload)).toBeNull();
+  });
+
+  it('ProxyPathAdvisoryProjection enforces monotonic watermark, secondary host masking, and urgent/expired nav badge rule', () => {
+    expect(projectProxyPathAdvisory(null)).toBeNull();
+    expect(projectProxyPathAdvisory({ status: 'ok', severity: 'none' })).toBeNull();
+
+    const urgent = normalizeProxyPathAdvisorySnapshot({
+      server_boot_id: 'boot-1',
+      advisory_rev: 5,
+      status: 'expiring_soon',
+      severity: 'urgent',
+      reason_code: 'proxy.pathChangeUrgent',
+      cutoff_date: '2027-01-05',
+      days_remaining: 7,
+      checked_at: '2026-12-29T11:00:00+08:00',
+      affected_connections: [
+        {
+          profile_id: 'proxy-8080',
+          profile_name: 'Local Proxy',
+          host_masked: 'https://user:secret@127.0.0.1:8080/v1?api_key=sk-LEAKEDSECRET1234567890',
+          bound_roles: ['worker'],
+          check_status: 'legacy_path',
+        },
+      ],
+      migration_step_codes: [
+        'verify_guard_active',
+        'switch_proxy_path_and_rotate',
+        'recheck_probe_clear',
+      ],
+    });
+    expect(urgent).not.toBeNull();
+    expect(urgent?.affected_connections[0].host_masked).toBe('127.0.0.1:8080/v1');
+    expect(urgent?.affected_connections[0].host_masked).not.toContain('sk-LEAKEDSECRET');
+    expect(shouldShowSettingsProxyBadge(urgent)).toBe(true);
+    expect(shouldShowSettingsProxyBadge({ status: 'expiring_soon', severity: 'advisory' })).toBe(
+      false
+    );
+    expect(shouldShowSettingsProxyBadge({ status: 'expired', severity: 'expired' })).toBe(true);
+
+    const d1 = acceptMonotonicReadonlySnapshot(null, null, {
+      serverBootId: urgent!.server_boot_id,
+      rev: urgent!.advisory_rev,
+      payload: urgent,
+    });
+    const dStale = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-1',
+      rev: 4,
+      payload: normalizeProxyPathAdvisorySnapshot({ status: 'ok', severity: 'none', advisory_rev: 4 }),
+    });
+    expect(dStale.accepted).toBe(false);
+  });
+
+  it('RecordGuardBlockProjection never regex-guesses prose and forces anti-echo locks for secret_leak_guard', () => {
+    // Plain English error prose without structured guard_block MUST return null
+    expect(
+      projectGuardBlock({
+        body: 'ERROR: blocked by PreToolUse secret leak guard',
+        status: 'denied',
+      })
+    ).toBeNull();
+    expect(hasGuardBlockProjection({ body: 'Permission denied by hook' })).toBe(false);
+
+    // Even if backend payload mistakenly sets can_expand_raw=true / hide_call_args=false,
+    // secret_leak_guard unconditionally locks both on the client side.
+    const secretGuard = projectGuardBlock({
+      guard_block: {
+        category: 'secret_leak_guard',
+        action_summary_code: 'print_env_secret',
+        guidance_code: 'avoid_secret_dump',
+        target_kind: 'env',
+        rule_code: 'builtin-bash-secret-env-dump-deny',
+        can_expand_raw: true,
+        hide_call_args: false,
+      },
+    });
+    expect(secretGuard).toEqual({
+      category: 'secret_leak_guard',
+      action_summary_code: 'print_env_secret',
+      guidance_code: 'avoid_secret_dump',
+      target_kind: 'env',
+      rule_code: 'builtin-bash-secret-env-dump-deny',
+      can_expand_raw: false,
+      hide_call_args: true,
+    });
+    expect(shouldHideGuardRaw(secretGuard)).toBe(true);
+    expect(shouldHideGuardCallArgs(secretGuard)).toBe(true);
   });
 });

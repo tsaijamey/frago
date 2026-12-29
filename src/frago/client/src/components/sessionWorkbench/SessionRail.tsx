@@ -50,11 +50,19 @@ import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
 import {
   buildDesktopHandoffLayout,
+  canReconcileStalledSession,
   groupChannelConversations,
   isChannelSessionProjection,
+  isSessionPlaceholderHandle,
   isSessionRunningProjection,
+  isSessionSuspectStalled,
   type ChannelConversationGroup,
 } from '@/ontology/runtime';
+import {
+  useStalledReconcile,
+  type SessionIndexHealthState,
+} from '@/hooks/useSessionIndexHealth';
+import SessionIndexHealthBanner from './SessionIndexHealthBanner';
 import {
   activityTs,
   expandSessionGroupIds,
@@ -140,6 +148,20 @@ type RailRow =
       genNumber: number | null;
       hasSelectedInDrawer: boolean;
       isLastInDrawer: boolean;
+    }
+  | {
+      kind: 'stalled-header';
+      open: boolean;
+      count: number;
+      reconcilableIds: string[];
+    }
+  | {
+      kind: 'stalled-item';
+      session: WorkbenchSession;
+    }
+  | {
+      kind: 'stalled-foot';
+      extraCount: number;
     };
 
 export type RailSection = 'pinned' | 'rest';
@@ -209,6 +231,8 @@ export interface SessionRailProps {
   inbox?: DecisionInboxHookState;
   isInboxOpen?: boolean;
   onOpenInbox?: (proposalId?: string) => void;
+  /** Top-1：会话索引同步健康投影（缺省或健康态时零占位渲染）。 */
+  indexHealth?: SessionIndexHealthState | null;
 }
 
 export default function SessionRail({
@@ -234,6 +258,7 @@ export default function SessionRail({
   inbox,
   isInboxOpen = false,
   onOpenInbox,
+  indexHealth = null,
 }: SessionRailProps) {
   const {
     sessions: rawSessions,
@@ -263,10 +288,18 @@ export default function SessionRail({
   /** 事项 B：各外部对话「前序换代」抽屉手动展开表（按 channel_conv_key 索引，默认收起）。 */
   const [manualGenOpen, setManualGenOpen] = useState<Record<string, boolean>>({});
   const [dismissedGenAutoForId, setDismissedGenAutoForId] = useState<string | null>(null);
+  /** Top-1：底部「待核实停滞」独立分组默认收起，选中停滞会话时自动临时展开。 */
+  const [manualStalledOpen, setManualStalledOpen] = useState(false);
+  const [dismissedStalledAutoForId, setDismissedStalledAutoForId] = useState<string | null>(null);
+
+  const stalledReconcile = useStalledReconcile(() => {
+    void reload();
+  });
 
   useEffect(() => {
     setDismissedChannelAutoForId(null);
     setDismissedGenAutoForId(null);
+    setDismissedStalledAutoForId(null);
   }, [selectedId]);
   const prevPropFilter = useRef(filter);
   const pendingParentFilterRef = useRef<WorkbenchSessionsState['filter'] | null>(null);
@@ -456,6 +489,7 @@ export default function SessionRail({
     }
 
     const isHiddenNoise = (s: WorkbenchSession): boolean => {
+      if (isSessionPlaceholderHandle(s)) return true;
       if (s.session_id === selectedId || pins.isPinned(s.session_id) || pickedDirectIds.has(s.session_id)) {
         return false;
       }
@@ -489,9 +523,13 @@ export default function SessionRail({
     let foryou = 0;
     const channelItems: WorkbenchSession[] = [];
     for (const s of visiblePool) {
+      if (isSessionPlaceholderHandle(s)) continue;
       if (isChannelSessionProjection(s)) {
         channelItems.push(s);
         if (pinSet.has(s.session_id)) trunkAll += 1;
+        continue;
+      }
+      if (isSessionSuspectStalled(s) && !pinSet.has(s.session_id)) {
         continue;
       }
       trunkAll += 1;
@@ -627,7 +665,11 @@ export default function SessionRail({
     }
 
     const desktopPool = activeSourcePool.filter(
-      (s) => !isChannelSessionProjection(s) && matchesRail(s)
+      (s) =>
+        !isChannelSessionProjection(s) &&
+        !isSessionPlaceholderHandle(s) &&
+        !(isSessionSuspectStalled(s) && !pinRank.has(s.session_id)) &&
+        matchesRail(s)
     );
     const desktopById = new Map(desktopPool.map((s) => [s.session_id, s]));
     const branches = new Map<string, WorkbenchSession[]>();
@@ -737,6 +779,45 @@ export default function SessionRail({
   const loadable = restPlaced.length;
   const loaded = pagedRest.length;
   const hasMore = loaded < loadable;
+
+  const stalledSessions = useMemo(() => {
+    const pinSet = new Set(pins.pinned);
+    return sessions
+      .filter((s) => {
+        if (isSessionPlaceholderHandle(s)) return false;
+        if (isChannelSessionProjection(s)) return false;
+        if (!isSessionSuspectStalled(s)) return false;
+        if (pinSet.has(s.session_id)) return false;
+        if (empFilter && s.employee_id !== empFilter) return false;
+        return true;
+      })
+      .sort((a, b) => activityTs(b) - activityTs(a));
+  }, [sessions, pins.pinned, empFilter]);
+
+  const stalledReconcilableIds = useMemo(
+    () => stalledSessions.filter((s) => canReconcileStalledSession(s)).map((s) => s.session_id),
+    [stalledSessions]
+  );
+
+  const hasSelectedInStalled = useMemo(
+    () => Boolean(selectedId && stalledSessions.some((s) => s.session_id === selectedId)),
+    [selectedId, stalledSessions]
+  );
+
+  const effectiveStalledOpen =
+    manualStalledOpen || (hasSelectedInStalled && dismissedStalledAutoForId !== selectedId);
+
+  const handleToggleStalledSection = useCallback(() => {
+    if (effectiveStalledOpen) {
+      setManualStalledOpen(false);
+      if (hasSelectedInStalled && selectedId) {
+        setDismissedStalledAutoForId(selectedId);
+      }
+    } else {
+      setManualStalledOpen(true);
+      setDismissedStalledAutoForId(null);
+    }
+  }, [effectiveStalledOpen, hasSelectedInStalled, selectedId]);
 
   const hasSelectedInUnpinnedChannel = useMemo(
     () =>
@@ -922,6 +1003,28 @@ export default function SessionRail({
       }
     }
 
+    // Top-1：底部独立默认收起「待核实停滞」分组（不占 50 条主干分页）
+    if (stalledSessions.length > 0) {
+      out.push({
+        kind: 'stalled-header',
+        open: effectiveStalledOpen,
+        count: stalledSessions.length,
+        reconcilableIds: stalledReconcilableIds,
+      });
+      if (effectiveStalledOpen) {
+        for (const s of stalledSessions) {
+          if (seen.has(s.session_id)) continue;
+          seen.add(s.session_id);
+          out.push({ kind: 'stalled-item', session: s });
+        }
+        const totalStalled = indexHealth?.health?.stalled_total_count ?? 0;
+        const extraIsolated = Math.max(0, totalStalled - stalledSessions.length);
+        if (extraIsolated > 0) {
+          out.push({ kind: 'stalled-foot', extraCount: extraIsolated });
+        }
+      }
+    }
+
     return out;
   }, [
     pinnedPlaced,
@@ -935,6 +1038,10 @@ export default function SessionRail({
     effectiveChannelOpen,
     manualGenOpen,
     dismissedGenAutoForId,
+    stalledSessions,
+    stalledReconcilableIds,
+    effectiveStalledOpen,
+    indexHealth?.health?.stalled_total_count,
     selectedId,
     railFilter,
     empFilter,
@@ -945,7 +1052,11 @@ export default function SessionRail({
   const sessionRowCount = useMemo(
     () =>
       rows.filter(
-        (r) => r.kind === 'session' || r.kind === 'handoff-prev' || r.kind === 'channel-prev'
+        (r) =>
+          r.kind === 'session' ||
+          r.kind === 'handoff-prev' ||
+          r.kind === 'channel-prev' ||
+          r.kind === 'stalled-item'
       ).length,
     [rows]
   );
@@ -957,7 +1068,10 @@ export default function SessionRail({
       selectedId
         ? rows.findIndex(
             (r) =>
-              (r.kind === 'session' || r.kind === 'handoff-prev' || r.kind === 'channel-prev') &&
+              (r.kind === 'session' ||
+                r.kind === 'handoff-prev' ||
+                r.kind === 'channel-prev' ||
+                r.kind === 'stalled-item') &&
               r.session.session_id === selectedId
           )
         : -1,
@@ -1115,6 +1229,18 @@ export default function SessionRail({
           </button>
         </div>
       </div>
+
+      {/* 1.5 Top-1 会话索引同步滞后固定提示槽（位于 .rail-top 正下方，绝不进入 Virtuoso rows；健康态零占位） */}
+      {indexHealth ? (
+        <SessionIndexHealthBanner
+          variant="rail"
+          health={indexHealth.health}
+          syncing={indexHealth.syncing}
+          recovered={indexHealth.recovered}
+          onTriggerSync={() => void indexHealth.triggerSync('incremental')}
+          onDismissRecovered={indexHealth.dismissRecovered}
+        />
+      ) : null}
 
       {/* 2. 统一待拍板收件箱胶囊（紧接在 .rail-top 正下方、三态筛选条正上方） */}
       {inbox ? (
@@ -1504,10 +1630,100 @@ export default function SessionRail({
               if (!row) return `row-${index}`;
               if (row.kind === 'channel-header') return 'rail-channel-header';
               if (row.kind === 'channel-subhead') return 'rail-channel-subhead';
+              if (row.kind === 'stalled-header') return 'rail-stalled-header';
+              if (row.kind === 'stalled-foot') return 'rail-stalled-foot';
               return row.session.session_id;
             }}
             itemContent={(_index, row) => {
               if (!row) return null;
+              if (row.kind === 'stalled-header') {
+                return (
+                  <div className="rail-stalled-sec-head" data-testid="rail-stalled-group">
+                    <div className="rail-stalled-hd-row">
+                      <button
+                        type="button"
+                        data-testid="rail-stalled-toggle"
+                        aria-expanded={row.open}
+                        title={t('workbench.stalled.sectionHint')}
+                        onClick={handleToggleStalledSection}
+                        className={`rail-stalled-hd ${row.open ? 'is-open' : ''}`}
+                      >
+                        {row.open ? (
+                          <ChevronDown
+                            size={13}
+                            strokeWidth={1.8}
+                            className="shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ChevronRight
+                            size={13}
+                            strokeWidth={1.8}
+                            className="shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="rst-dot" aria-hidden="true" />
+                        <span className="lbl">{t('workbench.stalled.sectionTitle')}</span>
+                        <span className="cnt" data-testid="rail-stalled-cnt">
+                          {row.count}
+                        </span>
+                      </button>
+                      {row.reconcilableIds.length > 0 ? (
+                        <button
+                          type="button"
+                          className="rail-stalled-archive-btn"
+                          data-testid="rail-stalled-archive-all"
+                          disabled={stalledReconcile.reconcilingBatch}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void stalledReconcile.reconcileAll(row.reconcilableIds);
+                          }}
+                        >
+                          {stalledReconcile.reconcilingBatch
+                            ? t('workbench.stalled.archiving')
+                            : t('workbench.stalled.archiveAll')}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              }
+              if (row.kind === 'stalled-item') {
+                const session = row.session;
+                return (
+                  <div className="px-1 pb-0.5" data-testid={`rail-stalled-item-${session.session_id}`}>
+                    <SessionItem
+                      live={false}
+                      session={session}
+                      selected={session.session_id === selectedId}
+                      copied={copiedId === session.session_id}
+                      pinned={false}
+                      inPinnedGroup={false}
+                      isStalledRow
+                      reconcilingStalled={
+                        stalledReconcile.reconcilingBatch ||
+                        stalledReconcile.reconcilingIds.has(session.session_id)
+                      }
+                      onReconcileStalled={(s) => void stalledReconcile.reconcileOne(s.session_id)}
+                      onSelect={handleSelect}
+                      onCopy={handleCopy}
+                      onTogglePin={handleTogglePin}
+                      pickedToday={pickedGroupIds.has(session.session_id)}
+                      onRemoveToday={today ? handleRemoveToday : undefined}
+                      onStopped={handleStopped}
+                      onDeleted={handleDeleted}
+                    />
+                  </div>
+                );
+              }
+              if (row.kind === 'stalled-foot') {
+                return (
+                  <div className="rail-stalled-foot" data-testid="rail-stalled-foot">
+                    {t('workbench.stalled.moreIsolatedFoot', { n: row.extraCount })}
+                  </div>
+                );
+              }
               if (row.kind === 'channel-header') {
                 return (
                   <div className="rail-ch-sec-head" data-testid="rail-channel-group">

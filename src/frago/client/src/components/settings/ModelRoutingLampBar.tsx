@@ -26,11 +26,13 @@ import type {
   ClearQuotaSignalsRequest,
   ModelRankingItem,
   ModelRankingRecommendations,
+  ProxyPathAdvisorySnapshot,
 } from '@/types/api';
 import {
   isQuotaPctExhausted,
   QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD,
   QUOTA_WEEKLY_TIGHT_THRESHOLD,
+  sanitizeEndpointHost,
   type HarnessQuotaProjection,
   type ModelRoutingLampProjectionState,
   type RuntimeQuotaSignalProjection,
@@ -44,6 +46,11 @@ import type { CooldownClearFeedback, ModelEfficiencyErrorCode } from './useModel
 
 interface ModelRoutingLampBarProps {
   routingLamp: ModelRoutingLampProjectionState | null;
+  proxyAdvisory?: ProxyPathAdvisorySnapshot | null;
+  recheckingProxyAdvisory?: boolean;
+  proxyAdvisoryErrorCode?: ModelEfficiencyErrorCode | null;
+  onRecheckProxy?: () => void;
+  onDismissProxyAdvisoryNotice?: () => void;
   recommendations: ModelRankingRecommendations | null | undefined;
   readyItems: readonly ModelRankingItem[];
   neverProbed: boolean;
@@ -92,6 +99,11 @@ function resolveQuotaBarClass(pct: number | null, tightThreshold: number): strin
 
 export default function ModelRoutingLampBar({
   routingLamp,
+  proxyAdvisory = null,
+  recheckingProxyAdvisory = false,
+  proxyAdvisoryErrorCode = null,
+  onRecheckProxy,
+  onDismissProxyAdvisoryNotice,
   recommendations,
   readyItems,
   neverProbed,
@@ -105,6 +117,7 @@ export default function ModelRoutingLampBar({
 }: ModelRoutingLampBarProps) {
   const { t } = useTranslation();
   const [detailOpen, setDetailOpen] = useState(false);
+  const [proxyStepsOpen, setProxyStepsOpen] = useState(true);
 
   const primaryQuota: HarnessQuotaProjection | null = useMemo(() => {
     if (!routingLamp || routingLamp.harness_quotas.length === 0) return null;
@@ -181,9 +194,206 @@ export default function ModelRoutingLampBar({
     };
   }, [readyItems, recommendations, routingLamp]);
 
-  // 旧版后端缺省 routing_mode：静默降级不渲染，零报错
-  if (!routingLamp) {
+  // 旧版后端同时缺省 routing_mode 与 proxy_advisory：静默降级不渲染，零报错
+  if (!routingLamp && !proxyAdvisory) {
     return null;
+  }
+
+  const renderProxyAdvisoryBlock = () => {
+    if (!proxyAdvisory) return null;
+    const isUrgent =
+      proxyAdvisory.severity === 'urgent' || proxyAdvisory.severity === 'expired';
+    const isExpired = proxyAdvisory.severity === 'expired' || proxyAdvisory.status === 'expired';
+    const isDegraded = proxyAdvisory.status === 'check_degraded';
+    const days = proxyAdvisory.days_remaining;
+    const cutoff = proxyAdvisory.cutoff_date || '—';
+
+    const title = isExpired
+      ? t('settings.models.proxyAdvisory.titleExpired')
+      : isDegraded
+        ? t('settings.models.proxyAdvisory.titleDegraded')
+        : isUrgent
+          ? t('settings.models.proxyAdvisory.titleUrgent')
+          : t('settings.models.proxyAdvisory.titleAdvisory');
+
+    const pill = isExpired
+      ? t('settings.models.proxyAdvisory.badgeOverdue')
+      : isDegraded
+        ? t('settings.models.proxyAdvisory.badgeDegraded')
+        : isUrgent && days !== null
+          ? t('settings.models.proxyAdvisory.badgeLastWeek', { days })
+          : days !== null
+            ? t('settings.models.proxyAdvisory.badgeDaysLeft', { days })
+            : t('settings.models.proxyAdvisory.badgeDegraded');
+
+    const reasonKey = `settings.models.proxyAdvisory.reason.${proxyAdvisory.reason_code.replace(/^proxy\./, '')}`;
+    const reason = t(reasonKey, {
+      date: cutoff,
+      days: days ?? '—',
+      defaultValue: t('settings.models.proxyAdvisory.reason.pathChangeUpcoming', {
+        date: cutoff,
+        days: days ?? '—',
+      }),
+    });
+
+    return (
+      <div
+        className={`mrank-proxy-adv ${isUrgent ? 'is-urgent' : 'is-advisory'}`}
+        data-testid="mrank-proxy-advisory"
+        data-severity={proxyAdvisory.severity}
+        data-status={proxyAdvisory.status}
+      >
+        <div className="mrank-proxy-adv-hd">
+          <div className="mrank-proxy-adv-hd-l">
+            <AlertTriangle size={14} className="mrank-proxy-adv-ic" aria-hidden="true" />
+            <span className="mrank-proxy-adv-title">{title}</span>
+            <span className="mrank-proxy-adv-pill" data-testid="mrank-proxy-advisory-pill">
+              {pill}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="mrank-cool-btn"
+            data-testid="mrank-proxy-steps-toggle"
+            aria-expanded={proxyStepsOpen}
+            onClick={() => setProxyStepsOpen((v) => !v)}
+          >
+            <span>
+              {proxyStepsOpen
+                ? t('settings.models.proxyAdvisory.stepsToggleHide')
+                : t('settings.models.proxyAdvisory.stepsToggleShow')}
+            </span>
+            {proxyStepsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          </button>
+        </div>
+
+        <p className="mrank-proxy-adv-desc">{reason}</p>
+
+        <div className="mrank-proxy-adv-facts">
+          <div className="mrank-proxy-adv-fact">
+            <span className="mrank-proxy-adv-fk">
+              {t('settings.models.proxyAdvisory.cutoffLabel')}
+            </span>
+            <span className="mrank-proxy-adv-fv is-accent" data-testid="mrank-proxy-cutoff">
+              {cutoff}
+              {days !== null && !isExpired
+                ? ` (${t('settings.models.proxyAdvisory.badgeDaysLeft', { days })})`
+                : ''}
+            </span>
+          </div>
+          <div className="mrank-proxy-adv-fact">
+            <span className="mrank-proxy-adv-fk">
+              {t('settings.models.proxyAdvisory.orderFactLabel')}
+            </span>
+            <span className="mrank-proxy-adv-fv">
+              {t('settings.models.proxyAdvisory.orderFactValue')}
+            </span>
+          </div>
+        </div>
+
+        {proxyAdvisory.affected_connections.length > 0 && (
+          <div className="mrank-proxy-adv-conns" data-testid="mrank-proxy-affected-list">
+            {proxyAdvisory.affected_connections.map((conn) => {
+              const safeHost = sanitizeEndpointHost(conn.host_masked);
+              return (
+                <div
+                  key={conn.profile_id}
+                  className="mrank-proxy-conn-chip"
+                  data-testid={`mrank-proxy-conn-${conn.profile_id}`}
+                >
+                  <span className="mrank-proxy-conn-name">{conn.profile_name}</span>
+                  {safeHost ? <code className="mrank-proxy-conn-host">{safeHost}</code> : null}
+                  <span className={`mrank-proxy-conn-st is-${conn.check_status}`}>
+                    {t(`settings.models.proxyAdvisory.checkStatus.${conn.check_status}`)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {proxyStepsOpen && proxyAdvisory.migration_step_codes.length > 0 && (
+          <ol className="mrank-proxy-steps" data-testid="mrank-proxy-steps">
+            {proxyAdvisory.migration_step_codes.map((code, idx) => (
+              <li key={code} className="mrank-proxy-step">
+                <span className="mrank-proxy-step-num">{idx + 1}</span>
+                <div className="mrank-proxy-step-body">
+                  <b>{t(`settings.models.proxyAdvisory.steps.${code}.title`)}</b>
+                  <span>{t(`settings.models.proxyAdvisory.steps.${code}.desc`)}</span>
+                </div>
+              </li>
+            ))}
+          </ol>
+        )}
+
+        {proxyAdvisoryErrorCode && (
+          <div
+            className="salert err mrank-lamp-inline-alert"
+            role="alert"
+            data-testid="mrank-proxy-recheck-error"
+          >
+            <AlertTriangle size={14} className="mrank-alert-ico" />
+            <div className="mrank-alert-body">
+              <span>{t('settings.models.proxyAdvisory.recheckFailed')}</span>
+            </div>
+            {onDismissProxyAdvisoryNotice && (
+              <button
+                type="button"
+                className="mrank-alert-close"
+                aria-label={t('settings.models.dismiss')}
+                onClick={onDismissProxyAdvisoryNotice}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="mrank-proxy-adv-ft">
+          <span className="mrank-proxy-adv-note">
+            {t('settings.models.proxyAdvisory.directUnaffected')}
+          </span>
+          <div className="mrank-proxy-adv-actions">
+            {onRecheckProxy && (
+              <button
+                type="button"
+                className="mrank-cool-btn"
+                data-testid="mrank-proxy-recheck-btn"
+                disabled={recheckingProxyAdvisory}
+                onClick={onRecheckProxy}
+              >
+                <RefreshCw
+                  size={11}
+                  className={recheckingProxyAdvisory ? 'mrank-spin' : undefined}
+                />
+                <span>
+                  {recheckingProxyAdvisory
+                    ? t('settings.models.proxyAdvisory.recheckingBtn')
+                    : t('settings.models.proxyAdvisory.recheckBtn')}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="mrank-cool-btn"
+              data-testid="mrank-proxy-go-profiles-btn"
+              onClick={onJumpToProfiles}
+            >
+              <span>{t('settings.models.proxyAdvisory.goConnectionsBtn')}</span>
+              <ArrowRight size={11} />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  if (!routingLamp) {
+    return (
+      <section className="mrank-lamp is-proxy-only" data-testid="mrank-routing-lamp">
+        <div className="mrank-lamp-bd">{renderProxyAdvisoryBlock()}</div>
+      </section>
+    );
   }
 
   const isNeverProbedState =
@@ -354,6 +564,7 @@ export default function ModelRoutingLampBar({
       </div>
 
       <div className="mrank-lamp-bd">
+        {renderProxyAdvisoryBlock()}
         {isNeutralGuide ? (
           <div className="mrank-lamp-reason" data-testid="mrank-lamp-trigger-reason">
             <div className="mrank-lamp-reason-l">

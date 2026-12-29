@@ -36,7 +36,12 @@ import {
   getProfiles,
   getTaskIngestion,
 } from '../../api/client';
-import { partitionModelRankingItems } from '@/ontology/readonlyProjection';
+import { getWebSocketClient, MessageType } from '@/api/websocket';
+import {
+  partitionModelRankingItems,
+  projectProxyPathAdvisory,
+  shouldShowSettingsProxyBadge,
+} from '@/ontology/readonlyProjection';
 
 interface SettingsPageProps {
   onOpenInitWizard?: () => void;
@@ -106,6 +111,8 @@ interface PanelContext extends SettingsPageProps {
   onOpenGeneralSubTab: (sub: GeneralSubTab) => void;
   /** Keep the left nav active-model badge in sync when the Models panel refreshes. */
   onActiveModelCountChange: (count: number) => void;
+  /** Keep the left nav proxy-advisory dot in sync when the Models panel rechecks. */
+  onProxyAdvisoryBadgeChange: (show: boolean) => void;
 }
 
 interface TabDef {
@@ -137,10 +144,15 @@ const TABS: TabDef[] = [
   {
     id: 'models',
     Icon: Gauge,
-    render: ({ onOpenGeneralSubTab, onActiveModelCountChange }) => (
+    render: ({
+      onOpenGeneralSubTab,
+      onActiveModelCountChange,
+      onProxyAdvisoryBadgeChange,
+    }) => (
       <ModelEfficiencySettings
         onOpenGeneralSubTab={onOpenGeneralSubTab}
         onActiveModelCountChange={onActiveModelCountChange}
+        onProxyAdvisoryBadgeChange={onProxyAdvisoryBadgeChange}
       />
     ),
   },
@@ -175,6 +187,7 @@ export default function SettingsPage({
   const [modelCount, setModelCount] = useState<number | null>(null);
   const [channelCount, setChannelCount] = useState<number | null>(null);
   const [capabilityWarn, setCapabilityWarn] = useState(false);
+  const [modelsProxyWarn, setModelsProxyWarn] = useState(false);
 
   const selectTab = useCallback((nextTab: TabId, sub?: GeneralSubTab) => {
     setActive(nextTab);
@@ -243,6 +256,9 @@ export default function SettingsPage({
             : null,
         );
         setModelCount(partitioned.readyItems.length);
+        setModelsProxyWarn(
+          shouldShowSettingsProxyBadge(projectProxyPathAdvisory(res.proxy_advisory)),
+        );
       })
       .catch(() => {});
     getTaskIngestion()
@@ -275,6 +291,18 @@ export default function SettingsPage({
   useEffect(() => {
     refreshNavBadges();
   }, [active, refreshNavBadges]);
+
+  useEffect(() => {
+    const ws = getWebSocketClient();
+    return ws.on(MessageType.DATA_PROXY_ADVISORY_UPDATED, (msg) => {
+      const payload = (msg.data ?? msg) as Record<string, unknown>;
+      setModelsProxyWarn(
+        shouldShowSettingsProxyBadge(
+          projectProxyPathAdvisory(payload.proxy_advisory ?? payload),
+        ),
+      );
+    });
+  }, []);
 
   const badgeFor = (id: TabId): number | null => {
     if (id === 'general') return profileCount;
@@ -336,6 +364,14 @@ export default function SettingsPage({
                     !
                   </span>
                 )}
+                {tab.id === 'models' && modelsProxyWarn && (
+                  <span
+                    className="settings-nav-dot-warn"
+                    title={t('settings.models.proxyAdvisory.navBadgeHint')}
+                    aria-label={t('settings.models.proxyAdvisory.navBadgeHint')}
+                    data-testid="settings-models-proxy-badge"
+                  />
+                )}
                 {count !== null && <span className="settings-nav-badge">{count}</span>}
               </button>
             );
@@ -375,6 +411,7 @@ export default function SettingsPage({
                 generalSubTabSignal,
                 onOpenGeneralSubTab: handleOpenGeneralSubTab,
                 onActiveModelCountChange: setModelCount,
+                onProxyAdvisoryBadgeChange: setModelsProxyWarn,
               })}
             </div>
           </div>

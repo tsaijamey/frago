@@ -10,10 +10,13 @@
 
 import clientOntologySchema from './client-ontology.json';
 import {
+  isSessionPlaceholderHandle,
   isSessionRunningProjection,
+  isSessionSuspectStalled,
   normalizeSessionDispatchesProjection,
   type DispatchRunProjection,
   type SessionDispatchesProjection,
+  type SessionLivenessTier,
 } from './readonlyProjection';
 
 export const CLIENT_ONTOLOGY_SCHEMA = clientOntologySchema;
@@ -1853,6 +1856,8 @@ export interface SessionListSnapshotLike {
   waiting_reason?: string | null;
   last_active_at?: number | null;
   last_reply_at?: number | null;
+  liveness_tier?: SessionLivenessTier | string | null;
+  is_placeholder_handle?: boolean | null;
 }
 
 export interface SessionLedgerRuntimeOverlay {
@@ -1921,6 +1926,8 @@ function isSnapshotRunningOrSubActive(
     | 'status'
     | 'lifecycle_state'
     | 'tool_aborted'
+    | 'liveness_tier'
+    | 'is_placeholder_handle'
     | 'has_running_worker'
     | 'running_worker_count'
     | 'running_collab_count'
@@ -2086,7 +2093,9 @@ export function projectSessionWithOptimistic<T extends SessionListSnapshotLike>(
   if (
     session.status === 'running' &&
     session.lifecycle_state === 'running' &&
-    session.need_decision === false
+    session.need_decision === false &&
+    !isSessionSuspectStalled(session) &&
+    !isSessionPlaceholderHandle(session)
   ) {
     return session;
   }
@@ -2095,6 +2104,7 @@ export function projectSessionWithOptimistic<T extends SessionListSnapshotLike>(
     status: 'running',
     lifecycle_state: 'running',
     need_decision: false,
+    ...(isSessionSuspectStalled(session) ? { liveness_tier: 'active_running' as const } : {}),
   };
 }
 
@@ -2122,6 +2132,7 @@ export function projectSessionWithRealtimeOverlay<T extends SessionListSnapshotL
   let nextRunning = session.running;
   let nextLifecycle = session.lifecycle_state;
   let nextNeedDecision = session.need_decision;
+  let nextLivenessTier = session.liveness_tier;
 
   // 1. 账本实时切片（POST /reconcile 与 WS session_updated）
   const rt = overlay.runtime;
@@ -2178,7 +2189,7 @@ export function projectSessionWithRealtimeOverlay<T extends SessionListSnapshotL
     }
   }
 
-  // 3. 乐观意图投影（支持卡片锚定防 30s 回弹与防 USER_INPUT 误撤回）
+  // 3. 乐观意图投影（支持卡片锚定防 30s 回弹与防 USER_INPUT 误撤回；并允许显式在途意图临时覆盖 suspect_stalled）
   if (
     hasOptimisticRunningProjection(overlay.optimistic, snapTs, nowMs, settleGuardMs, {
       needDecision: nextNeedDecision,
@@ -2188,13 +2199,17 @@ export function projectSessionWithRealtimeOverlay<T extends SessionListSnapshotL
     nextRunning = true;
     nextLifecycle = 'running';
     nextNeedDecision = false;
+    if (isSessionSuspectStalled(session)) {
+      nextLivenessTier = 'active_running';
+    }
   }
 
   if (
     nextStatus === session.status &&
     nextRunning === session.running &&
     nextLifecycle === session.lifecycle_state &&
-    nextNeedDecision === session.need_decision
+    nextNeedDecision === session.need_decision &&
+    nextLivenessTier === session.liveness_tier
   ) {
     return session;
   }
@@ -2205,6 +2220,7 @@ export function projectSessionWithRealtimeOverlay<T extends SessionListSnapshotL
     ...(nextRunning !== undefined ? { running: nextRunning } : {}),
     lifecycle_state: nextLifecycle,
     need_decision: nextNeedDecision,
+    ...(nextLivenessTier !== session.liveness_tier ? { liveness_tier: nextLivenessTier } : {}),
   };
 }
 
@@ -2335,14 +2351,36 @@ export function projectEmployeeWorkSummaryWithOptimistic(
 
   const handledSessionIds = new Set<string>();
   let clearedDecisionCount = 0;
+  let droppedStalledCount = 0;
   let tasksChanged = false;
-  const nextTasks: EmployeeActiveTaskProjection[] = summary.active_tasks.map((task) => {
+  const nextTasks: EmployeeActiveTaskProjection[] = [];
+
+  for (const task of summary.active_tasks) {
     handledSessionIds.add(task.session_id);
     const intents = intentsBySessionId[task.session_id];
     const overlay = overlays?.[task.session_id];
     const effectiveOverlay: SessionLedgerOverlaySlice | null =
       overlay ?? (intents && intents.length > 0 ? { optimistic: intents } : null);
-    if (!effectiveOverlay) return task;
+    const hasOptimistic = hasOptimisticRunningProjection(
+      effectiveOverlay?.optimistic ?? intents,
+      task.last_active_at,
+      nowMs,
+      settleGuardMs,
+      { needDecision: task.need_decision }
+    );
+    const stalledOrPlaceholder =
+      isSessionSuspectStalled(task) || isSessionPlaceholderHandle(task);
+
+    if (stalledOrPlaceholder && !hasOptimistic) {
+      droppedStalledCount += 1;
+      tasksChanged = true;
+      continue;
+    }
+
+    if (!effectiveOverlay) {
+      nextTasks.push(task);
+      continue;
+    }
 
     const projected = projectSessionWithRealtimeOverlay(
       {
@@ -2351,6 +2389,8 @@ export function projectEmployeeWorkSummaryWithOptimistic(
         lifecycle_state: task.lifecycle_state ?? null,
         need_decision: task.need_decision,
         last_active_at: task.last_active_at,
+        liveness_tier: task.liveness_tier,
+        is_placeholder_handle: task.is_placeholder_handle,
       },
       effectiveOverlay,
       nowMs,
@@ -2364,6 +2404,7 @@ export function projectEmployeeWorkSummaryWithOptimistic(
         ...task,
         status: projected.status,
         lifecycle_state: projected.lifecycle_state,
+        liveness_tier: projected.liveness_tier,
       });
     if (wasWaiting && !nowWaiting) {
       clearedDecisionCount += 1;
@@ -2372,18 +2413,22 @@ export function projectEmployeeWorkSummaryWithOptimistic(
     if (
       projected.status === task.status &&
       projected.lifecycle_state === (task.lifecycle_state ?? null) &&
-      projected.need_decision === task.need_decision
+      projected.need_decision === task.need_decision &&
+      projected.liveness_tier === task.liveness_tier &&
+      !stalledOrPlaceholder
     ) {
-      return task;
+      nextTasks.push(task);
+      continue;
     }
     tasksChanged = true;
-    return {
+    nextTasks.push({
       ...task,
       status: projected.status,
       lifecycle_state: projected.lifecycle_state ?? task.lifecycle_state,
       need_decision: Boolean(projected.need_decision),
-    };
-  });
+      ...(projected.liveness_tier !== undefined ? { liveness_tier: projected.liveness_tier } : {}),
+    });
+  }
 
   let addedRunningCount = 0;
   if (options?.extraSessions && options.extraSessions.length > 0) {
@@ -2411,13 +2456,19 @@ export function projectEmployeeWorkSummaryWithOptimistic(
     }
   }
 
-  if (!tasksChanged && clearedDecisionCount === 0 && addedRunningCount === 0) {
+  if (
+    !tasksChanged &&
+    clearedDecisionCount === 0 &&
+    addedRunningCount === 0 &&
+    droppedStalledCount === 0
+  ) {
     return summary;
   }
 
   const nextPendingDecisionCount = Math.max(0, summary.pending_decision_count - clearedDecisionCount);
+  const adjustedBaseActive = Math.max(0, summary.active_task_count - droppedStalledCount);
   const nextActiveTaskCount = Math.max(
-    summary.active_task_count + addedRunningCount,
+    adjustedBaseActive + addedRunningCount,
     nextTasks.length
   );
   const nextTotalSessionCount = Math.max(summary.total_session_count, nextActiveTaskCount);

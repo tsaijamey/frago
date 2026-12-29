@@ -30,6 +30,7 @@ import {
 } from '@/utils/employeeModalQueue';
 import { humanizeModalSubmitError } from '@/components/employees/EmployeeInteractiveModal';
 import { mapIntentErrorCodeToCopy } from '@/utils/workbenchNoticeCopy';
+import { sanitizeDiagnosticText } from '@/ontology/runtime';
 import { shortAge } from '@/components/sessionWorkbench/SessionItem';
 import { activityTs } from '@/hooks/useWorkbenchSessions';
 import { cleanV2SessionTitle } from './osV2Logic';
@@ -47,14 +48,14 @@ export interface OsV2InlineDecisionCardProps {
   onSubmitted?: (sessionId: string) => void;
 }
 
-/** 从记录尾部提炼 1–2 行可读语境摘要（去除 answer-needed-by-human 代码块本身）。 */
+/** 从记录尾部提炼 1–2 行可读语境摘要（去除 answer-needed-by-human 代码块本身，叠加二次脱敏防凭据回显）。 */
 function extractContextSummary(
   records: readonly WorkbenchRecord[],
   block: DecisionBlock | null,
   session: WorkbenchSession
 ): string {
   const fromBlock = (block?.why ?? block?.changes ?? '').trim();
-  if (fromBlock) return fromBlock;
+  if (fromBlock) return sanitizeDiagnosticText(fromBlock, 160);
   for (let i = records.length - 1; i >= 0; i -= 1) {
     const rec = records[i];
     if (rec.kind === 'agent.say' && typeof rec.payload?.text === 'string') {
@@ -66,12 +67,12 @@ function extractContextSummary(
         .filter((line) => line.length >= 6);
       if (stripped.length > 0) {
         const joined = stripped.slice(0, 2).join(' ');
-        return joined.length > 160 ? `${joined.slice(0, 159)}…` : joined;
+        return sanitizeDiagnosticText(joined, 160);
       }
     }
   }
   const fallback = (session.digest_stuck || session.digest_done || '').trim();
-  return fallback;
+  return sanitizeDiagnosticText(fallback, 160);
 }
 
 export default function OsV2InlineDecisionCard({

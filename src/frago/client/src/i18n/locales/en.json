@@ -1192,6 +1192,58 @@
       "footbar": {
         "cacheAndCli": "Read-only cache: ~/.frago/model-ranking/latest.json · CLI: frago model-ranking list --json",
         "readOnlyNote": "Read-only evaluation view — edit credentials or bindings under General"
+      },
+      "proxyAdvisory": {
+        "navBadgeHint": "Local proxy path update deadline approaching",
+        "titleUrgent": "Local proxy path deadline · Last week",
+        "titleExpired": "Local proxy path overdue · Action required",
+        "titleAdvisory": "Local proxy path update upcoming",
+        "titleDegraded": "Local proxy path check degraded",
+        "badgeDaysLeft": "{{days}}d left",
+        "badgeLastWeek": "Last week · {{days}}d left",
+        "badgeOverdue": "Overdue",
+        "badgeDegraded": "Check degraded",
+        "cutoffLabel": "Cutoff date",
+        "affectedCount": "{{count}} connection(s) affected",
+        "directUnaffected": "Direct official and external channels continue working normally.",
+        "orderFactLabel": "Safe sequence",
+        "orderFactValue": "Confirm secret-leak guard active before rotating keys manually",
+        "reason": {
+          "pathChangeUrgent": "Your local proxy still routes through an older path scheduled to stop on {{date}} ({{days}}d left). Confirm the secret-leak guard first, then switch path and rotate keys manually.",
+          "pathChangeUpcoming": "Your local proxy depends on an older path scheduled to change on {{date}} ({{days}}d left). Plan your update ahead of time.",
+          "pathChangeOverdue": "The older local proxy path passed its cutoff date ({{date}}). Upgrade your local proxy path and run a recheck now.",
+          "probeDegraded": "Could not verify the local proxy path right now. Check local proxy availability and recheck.",
+          "ok": "All local proxy paths are up to date."
+        },
+        "stepsToggleShow": "Show 3-step checklist",
+        "stepsToggleHide": "Hide checklist",
+        "stepsTitle": "3-step safe migration checklist",
+        "steps": {
+          "verify_guard_active": {
+            "title": "Confirm secret-leak guard is active",
+            "desc": "Verify credential protection is active so raw secrets are never echoed into conversations."
+          },
+          "switch_proxy_path_and_rotate": {
+            "title": "Switch proxy path & rotate keys manually",
+            "desc": "Update your local proxy to the new path, restart it, and manually rotate any exposed credentials."
+          },
+          "recheck_probe_clear": {
+            "title": "Click Recheck now to clear this warning",
+            "desc": "Once the updated path responds cleanly, this warning and navigation indicator disappear automatically."
+          }
+        },
+        "recheckBtn": "Recheck now",
+        "recheckingBtn": "Rechecking…",
+        "goConnectionsBtn": "Go to connections",
+        "recheckFailed": "Could not complete proxy recheck. Previous status has been preserved.",
+        "rowBadgeUrgent": "Path ends {{date}} ({{days}}d)",
+        "rowBadgeExpired": "Path overdue",
+        "rowBadgeAdvisory": "Update needed",
+        "checkStatus": {
+          "legacy_path": "Legacy path",
+          "migrated_ok": "Migrated",
+          "unreachable": "Unreachable"
+        }
       }
     },
     "desktop": {
@@ -2353,7 +2405,50 @@
       "idle": "Idle",
       "waitingDecision": "Waiting decision",
       "completed": "Completed",
-      "callbackQueued": "Callback queued"
+      "callbackQueued": "Callback queued",
+      "stalledSuspect": "Pending review"
+    },
+    "indexHealth": {
+      "lagTitleHoursDays": "Session list sync paused for {{hours}}h ({{days}}d)",
+      "lagTitleHours": "Session list sync paused for {{hours}}h",
+      "lagTitleMinutes": "Session list sync paused for {{minutes}}m",
+      "lagTitleGeneric": "Session list sync is behind",
+      "syncingTitle": "Syncing session list…",
+      "subLedgerLagging": "~{{pct}}% of employee recent memories pending sync",
+      "subLedgerLaggingPlain": "Employee recent memories pending sync",
+      "subMissingSessions": "{{n}} recent sessions awaiting sync",
+      "subDisabled": "Background session list sync is currently paused",
+      "subPollError": "Temporary sync interruption; click to retry",
+      "subIsolated": "{{n}} stalled sessions isolated from active counts",
+      "syncNow": "Sync now",
+      "syncing": "Syncing…",
+      "syncTriggered": "Session list sync started",
+      "syncFailed": "Failed to trigger sync",
+      "recoveredTitle": "Session list sync is back up to date",
+      "dismissRecovered": "Dismiss"
+    },
+    "stalled": {
+      "sectionTitle": "Pending review (stalled)",
+      "sectionHint": "Sessions silent without an active heartbeat; excluded from active counts",
+      "archiveAll": "Archive all",
+      "archiving": "Checking…",
+      "markEnded": "Mark ended",
+      "silentHours": "Silent {{hours}}h",
+      "silentDays": "Silent {{days}}d",
+      "silentMinutes": "Silent {{minutes}}m",
+      "reason": {
+        "no_live_process": "No active process",
+        "heartbeat_stale": "Heartbeat silent",
+        "orphan_handle": "Detached session",
+        "handle_unclosed": "Ended without closing",
+        "fallback": "Needs verification"
+      },
+      "moreIsolatedFoot": "{{n}} earlier stalled sessions automatically isolated",
+      "reconcileDone": "Archived {{count}} stalled sessions",
+      "reconcileDoneOne": "Marked as ended",
+      "reconcileStillAlive": "{{count}} session(s) are still running and restored to active",
+      "reconcileMixed": "Archived {{archived}}, restored {{alive}} still-running",
+      "reconcileFailed": "Verification failed; please try again"
     },
     "abort": {
       "bannerTitle": "Aborted (incomplete) · Exited mid-tool, never marked Completed",
@@ -2910,6 +3005,50 @@
         "interrupted": "Interrupted",
         "completed": "Completed",
         "pending": "No reply"
+      },
+      "guardBlock": {
+        "title": {
+          "secret_leak_guard": "Blocked potential secret leak · Credentials not exposed",
+          "high_risk_fail_closed": "High-risk action paused by safety gate",
+          "engine_unavailable_fail_closed": "Safety check timed out · Action paused for protection",
+          "policy_deny": "Action blocked by safety rule"
+        },
+        "badge": {
+          "secret_leak_guard": "Zero raw echo",
+          "high_risk_fail_closed": "Protected pause",
+          "engine_unavailable_fail_closed": "Protected pause · Read-only unaffected",
+          "policy_deny": "Blocked"
+        },
+        "actionLabel": "Blocked action",
+        "guidanceLabel": "Safe alternative",
+        "action": {
+          "read_secret_file": "Attempted to read a protected secret or credential file.",
+          "print_env_secret": "Attempted to print environment variables containing sensitive credentials.",
+          "dump_credentials": "Attempted to export or dump local authentication tokens.",
+          "destructive_shell": "Attempted to run a high-risk command without safety clearance.",
+          "external_send": "Attempted an outbound send or external write paused by the safety gate.",
+          "other": "This action was intercepted by the safety guard before execution."
+        },
+        "guidance": {
+          "avoid_secret_dump": "Check whether configuration is present without printing raw secrets; rotate keys manually only after guards are active.",
+          "retry_after_guard_ready": "Read-only queries remain unaffected. Wait a moment and retry once the safety checker responds.",
+          "confirm_high_risk_action": "Review the intended impact carefully and narrow the scope before retrying.",
+          "use_safe_alternative": "Use a masked status check or safer read-only alternative instead.",
+          "none": "No sensitive content was written into this conversation."
+        },
+        "shieldsTitle": "Four-layer anti-echo",
+        "shield1": "Blocked before reading",
+        "shield2": "Zero history write",
+        "shield3": "No raw preview",
+        "shield4": "Zero screen exposure",
+        "lockedFoot": "Original command and output are hidden to prevent credential echo; raw preview is disabled.",
+        "pausedFoot": "This action was not executed and local files were not modified.",
+        "redactedCallPreview": "Sensitive command hidden by safety guard",
+        "redactedCallBody": "Command arguments are hidden to prevent credential echo.",
+        "runPill": "{{count}} blocked",
+        "runHeaderSummary": "Safety guard intercepted an action",
+        "activityRedacted": "Checking action against safety guard…",
+        "activityBlocked": "Blocked an action via safety guard"
       },
       "hookEvent": {
         "SessionStart": "Injected at session start",

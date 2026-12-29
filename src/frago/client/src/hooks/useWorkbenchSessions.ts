@@ -17,13 +17,18 @@ import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import type { CallbackInboxSummary } from '@/types/api';
-import type {
-  ChannelRolloverKind,
-  EmployeeWorkSource,
-  SessionOrigin,
+import {
+  isSessionPlaceholderHandle,
+  isSessionRunningProjection,
+  type ChannelRolloverKind,
+  type EmployeeWorkSource,
+  type SessionLivenessTier,
+  type SessionOrigin,
+  type StalledReasonCode,
 } from '@/ontology/runtime';
 export { SESSION_ORIGINS, type SessionOrigin, type ChannelRolloverKind } from '@/ontology/runtime';
 import type { EmployeeAvatarResolved } from '@/utils/employeeAvatar';
+import { notifySessionIndexHealthHeaderHint } from './useSessionIndexHealth';
 import { pageCache } from './pageCache';
 import { useAutoRefresh } from './useAutoRefresh';
 import { useProjectedSessionList } from './useOptimisticSessionProjection';
@@ -226,6 +231,18 @@ export interface WorkbenchSession {
   channel_rollover_kind?: ChannelRolloverKind | null;
   /** 切入本代的换代原因受控枚举码（仅用于前端本地化悬停说明映射，严禁裸露在界面）。 */
   channel_rollover_reason?: string | null;
+  /** 后端权威活性分层（PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）。 */
+  liveness_tier?: SessionLivenessTier | null;
+  /** 疑似停滞原因受控枚举码（仅展示边界映射双语人话）。 */
+  stalled_reason_code?: StalledReasonCode | null;
+  /** 停滞起始毫秒时间戳。 */
+  stalled_since_ms?: number | null;
+  /** 后端权威静默秒数。 */
+  silent_seconds?: number | null;
+  /** 是否为非派发占位句柄（严格排除出运行中与今日列表）。 */
+  is_placeholder_handle?: boolean | null;
+  /** 是否允许发起服务端二次活体核实归档。 */
+  can_reconcile_close?: boolean | null;
 }
 
 /**
@@ -448,6 +465,7 @@ export function withinToday(
 
   const baseKeepIds = new Set<string>();
   for (const s of sessions) {
+    if (isSessionPlaceholderHandle(s)) continue;
     if (pickedGroupIds.has(s.session_id)) {
       baseKeepIds.add(s.session_id);
       continue;
@@ -457,9 +475,9 @@ export function withinToday(
     const repliedToday = s.last_reply_at !== null && s.last_reply_at >= floor;
     const bornToday = s.last_reply_at === null && s.created_at >= floor;
     // 终端正停在输入提示符等人（isForYou 为真）时，这场会话不可能同时"正在跑新一轮"。
-    // 挡掉被后台保活或外部触碰短暂标成 running 的隔日旧会话，避免幽灵闪现 90 秒又消失。
+    // 统一走 isSessionRunningProjection，严禁把 suspect_stalled 或占位句柄误算作今日运行中。
     const runningToday =
-      s.status === 'running' && s.last_active_at >= floor && !isForYou(s.session_id);
+      isSessionRunningProjection(s) && s.last_active_at >= floor && !isForYou(s.session_id);
     if (repliedToday || bornToday || runningToday) {
       baseKeepIds.add(s.session_id);
     }
@@ -616,6 +634,8 @@ async function fetchWorkbenchSessionsWithMeta(
     }
     const totalHeader = res.headers?.get?.('X-Frago-Total-Sessions');
     const parsedTotal = totalHeader ? Number.parseInt(totalHeader, 10) : Number.NaN;
+    const indexHealthStatusHeader = res.headers?.get?.('X-Frago-Index-Health-Status');
+    notifySessionIndexHealthHeaderHint(indexHealthStatusHeader);
     const data = (await res.json()) as WorkbenchSession[];
     return {
       sessions: data,

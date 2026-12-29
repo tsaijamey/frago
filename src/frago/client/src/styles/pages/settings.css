@@ -109,6 +109,21 @@
   color: var(--accent-warning);
 }
 
+/* Top-2: 设置页左导 models 旁温和赤陶轻橙徽点（仅 severity === urgent | expired） */
+.settings-nav-dot-warn {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #c24c1e;
+  box-shadow: 0 0 0 2px rgba(194, 76, 30, 0.16);
+  flex-shrink: 0;
+}
+
+[data-theme='dark'] .settings-nav-dot-warn {
+  background: #e87d4f;
+  box-shadow: 0 0 0 2px rgba(232, 125, 79, 0.2);
+}
+
 .about-stack {
   display: flex;
   flex-direction: column;
@@ -4338,6 +4353,288 @@
 
   .mrank-meta-sep {
     display: none;
+  }
+}
+
+/* ==========================================================================
+ * Top-2: 设置页本地代理路径临期预警（双主题对称温和赤陶橙红 · 零刺眼红屏）
+ * (PM-RELEASE-20261229-TOP2-SECURITY-GATE-1)
+ * ========================================================================== */
+.mrank-proxy-adv {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.3);
+  background: rgba(217, 119, 6, 0.06);
+  margin-bottom: 10px;
+}
+
+.mrank-proxy-adv.is-urgent {
+  border-color: rgba(194, 76, 30, 0.38);
+  background: rgba(194, 76, 30, 0.06);
+}
+
+[data-theme='dark'] .mrank-proxy-adv.is-urgent {
+  border-color: rgba(232, 125, 79, 0.42);
+  background: rgba(232, 125, 79, 0.09);
+}
+
+.mrank-lamp.is-proxy-only .mrank-proxy-adv {
+  margin-bottom: 0;
+}
+
+.mrank-proxy-adv-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mrank-proxy-adv-hd-l {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.mrank-proxy-adv-ic {
+  color: #c24c1e;
+  flex-shrink: 0;
+}
+
+[data-theme='dark'] .mrank-proxy-adv-ic {
+  color: #e87d4f;
+}
+
+.mrank-proxy-adv-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mrank-proxy-adv-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(194, 76, 30, 0.12);
+  color: #c24c1e;
+  border: 1px solid rgba(194, 76, 30, 0.26);
+}
+
+[data-theme='dark'] .mrank-proxy-adv-pill {
+  background: rgba(232, 125, 79, 0.16);
+  color: #f0956d;
+  border-color: rgba(232, 125, 79, 0.34);
+}
+
+.mrank-proxy-adv-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.mrank-proxy-adv-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mrank-proxy-adv-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+}
+
+.mrank-proxy-adv-fk {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mrank-proxy-adv-fv {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mrank-proxy-adv-fv.is-accent {
+  color: #c24c1e;
+}
+
+[data-theme='dark'] .mrank-proxy-adv-fv.is-accent {
+  color: #e87d4f;
+}
+
+.mrank-proxy-adv-conns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mrank-proxy-conn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+  font-size: 11.5px;
+}
+
+.mrank-proxy-conn-name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mrank-proxy-conn-host {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mrank-proxy-conn-st {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.mrank-proxy-conn-st.is-legacy_path,
+.mrank-proxy-conn-st.is-unreachable {
+  background: rgba(194, 76, 30, 0.12);
+  color: #c24c1e;
+}
+
+[data-theme='dark'] .mrank-proxy-conn-st.is-legacy_path,
+[data-theme='dark'] .mrank-proxy-conn-st.is-unreachable {
+  background: rgba(232, 125, 79, 0.16);
+  color: #f0956d;
+}
+
+.mrank-proxy-conn-st.is-migrated_ok {
+  background: rgba(22, 163, 74, 0.12);
+  color: var(--accent-primary);
+}
+
+.mrank-proxy-steps {
+  margin: 0;
+  padding: 10px 12px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+}
+
+.mrank-proxy-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.mrank-proxy-step-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.mrank-proxy-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.mrank-proxy-step-body b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.mrank-proxy-step-body span {
+  color: var(--text-secondary);
+}
+
+.mrank-proxy-adv-ft {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mrank-proxy-adv-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.mrank-proxy-adv-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mrank-pname-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.mrank-proxy-row-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  background: rgba(217, 119, 6, 0.1);
+  color: #b45309;
+}
+
+.mrank-proxy-row-badge.is-urgent {
+  border-color: rgba(194, 76, 30, 0.32);
+  background: rgba(194, 76, 30, 0.11);
+  color: #c24c1e;
+}
+
+[data-theme='dark'] .mrank-proxy-row-badge.is-urgent {
+  border-color: rgba(232, 125, 79, 0.36);
+  background: rgba(232, 125, 79, 0.16);
+  color: #f0956d;
+}
+
+@media (max-width: 640px) {
+  .mrank-proxy-adv-facts {
+    grid-template-columns: 1fr;
   }
 }
 

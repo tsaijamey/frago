@@ -2,7 +2,7 @@
   "ontology_id": "frago-client-session-ledger",
   "ontology_version": "2.9.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
-  "projection_release_ref": "PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2",
+  "projection_release_ref": "PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2 / PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1 / PM-RELEASE-20261229-TOP2-SECURITY-GATE-1",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -28,7 +28,9 @@
       "record_max_seq",
       "queue_rev",
       "inbox_rev",
-      "dispatch_rev"
+      "dispatch_rev",
+      "sync_rev",
+      "advisory_rev"
     ]
   },
   "domain_classes": {
@@ -598,6 +600,139 @@
         "Right-aside public queue is strictly a redirect-only read-only projection over backend GET /api/workbench/decisions?scope=navigable_sessions&sort=oldest_first; client NEVER answers cards inline inside the right aside and NEVER invents business decision entities.",
         "Client deterministically excludes currentSessionId and locally answered/cleared sessions, deduplicates by session_id anchoring the earliest card_created_at, sorts strictly ascending by (card_created_at, proposal_id), slices the oldest 3 items, and hides the entire card (zero placeholder) when totalOthers === 0.",
         "L3 top-bar badge, right-aside public queue, top-bar/dock counters, L1/L2 employee cards, and left crew rail MUST consume the single unified realtime session status projection in runtime.ts (merging ledger runtime slices from reconcile/session_updated, full_tail in-stream answered guard, and anchored optimistic decision_answer intents)."
+      ]
+    },
+    {
+      "projection_id": "SessionLivenessProjection",
+      "authority_source": "src/frago/ontology/frago.json#AgentSessionProcess",
+      "release_ref": "PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1",
+      "mode": "read_only_snapshot",
+      "allowed_liveness_tiers": [
+        "active_running",
+        "awaiting_decision",
+        "suspect_stalled",
+        "terminal"
+      ],
+      "allowed_stalled_reason_codes": [
+        "no_live_process",
+        "heartbeat_stale",
+        "orphan_handle",
+        "handle_unclosed"
+      ],
+      "invariants": [
+        "Client MUST trust backend authoritative liveness_tier and is_placeholder_handle 100%; client NEVER computes stalled thresholds from Date.now() - last_active_at.",
+        "suspect_stalled and is_placeholder_handle sessions MUST be excluded from isSessionRunningProjection, isSessionDeliveredToday, L1 active/today counts, crew sightline signals, and WhisperSessionBindSelector; only explicit local in-flight send/answer intents may temporarily override suspect_stalled until backend confirmation.",
+        "Single and batch stalled reconciliation MUST use server-confirmed POST /api/workbench/sessions/reconcile with single-flight locking, NEVER optimistic fake archival."
+      ]
+    },
+    {
+      "projection_id": "SessionIndexHealthProjection",
+      "authority_source": "src/frago/ontology/frago.json#SyncProcess",
+      "release_ref": "PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1",
+      "mode": "read_only_snapshot",
+      "watermark_fields": [
+        "server_boot_id",
+        "sync_rev"
+      ],
+      "allowed_statuses": [
+        "healthy",
+        "lagging",
+        "stalled",
+        "syncing"
+      ],
+      "allowed_reason_codes": [
+        "index.healthy",
+        "index.lagging",
+        "index.syncDisabled",
+        "index.pollError"
+      ],
+      "invariants": [
+        "Monotonic (server_boot_id, sync_rev) watermark MUST reject stale HTTP snapshots and reset cleanly on server_boot_id change.",
+        "Healthy or omitted snapshots MUST degrade silently to null with zero DOM footprint in both Classic 1.0 and OS 2.0 shells.",
+        "Manual sync trigger MUST use single-flight POST /api/workbench/index/sync and rely on WS DATA_SESSION_INDEX_HEALTH_UPDATED with zero added setInterval timers."
+      ]
+    },
+    {
+      "projection_id": "ProxyPathAdvisoryProjection",
+      "authority_source": "src/frago/ontology/frago.json#ApiProfile",
+      "release_ref": "PM-RELEASE-20261229-TOP2-SECURITY-GATE-1",
+      "mode": "read_only_snapshot",
+      "watermark_fields": [
+        "server_boot_id",
+        "advisory_rev"
+      ],
+      "allowed_statuses": [
+        "ok",
+        "expiring_soon",
+        "expired",
+        "check_degraded"
+      ],
+      "allowed_severities": [
+        "none",
+        "advisory",
+        "urgent",
+        "expired"
+      ],
+      "allowed_reason_codes": [
+        "proxy.pathChangeUpcoming",
+        "proxy.pathChangeUrgent",
+        "proxy.pathChangeOverdue",
+        "proxy.probeDegraded",
+        "proxy.ok"
+      ],
+      "allowed_check_statuses": [
+        "legacy_path",
+        "migrated_ok",
+        "unreachable"
+      ],
+      "allowed_migration_step_codes": [
+        "verify_guard_active",
+        "switch_proxy_path_and_rotate",
+        "recheck_probe_clear"
+      ],
+      "invariants": [
+        "Client MUST trust backend cutoff_date, days_remaining, status, severity, and migration_step_codes 100%; client NEVER hardcodes cutoff dates or remaining-day urgency thresholds.",
+        "Monotonic (server_boot_id, advisory_rev) watermark MUST reject out-of-order snapshots; affected_connections[].host_masked MUST pass secondary sanitizeEndpointHost masking.",
+        "Settings navigation badge appears strictly when severity is urgent or expired; legacy backends omitting proxy_advisory degrade silently with zero polling timers."
+      ]
+    },
+    {
+      "projection_id": "RecordGuardBlockProjection",
+      "authority_source": "src/frago/ontology/frago.json#HookEvaluationProcess",
+      "release_ref": "PM-RELEASE-20261229-TOP2-SECURITY-GATE-1",
+      "mode": "read_only_snapshot",
+      "allowed_categories": [
+        "secret_leak_guard",
+        "high_risk_fail_closed",
+        "engine_unavailable_fail_closed",
+        "policy_deny"
+      ],
+      "allowed_action_summary_codes": [
+        "read_secret_file",
+        "print_env_secret",
+        "dump_credentials",
+        "destructive_shell",
+        "external_send",
+        "other"
+      ],
+      "allowed_guidance_codes": [
+        "avoid_secret_dump",
+        "retry_after_guard_ready",
+        "confirm_high_risk_action",
+        "use_safe_alternative",
+        "none"
+      ],
+      "allowed_target_kinds": [
+        "shell",
+        "file",
+        "network",
+        "env",
+        "other"
+      ],
+      "invariants": [
+        "Client MUST read structured UnifiedRecord.payload.guard_block strictly from backend authority and NEVER regex-guess English error strings.",
+        "For secret_leak_guard, client MUST unconditionally enforce can_expand_raw=false and hide_call_args=true across all six anti-echo surfaces (ToolResult raw button removal, guard card replacement, paired ToolCall/ToolRunLine args redaction, ToolRun header preview stripping, default Talk lens explicit card pass-through, and describeActivity live caption redaction).",
+        "All user-facing copy MUST map controlled enum codes through localized dictionaries without leaking raw rule internals or secret environment variable names."
       ]
     }
   ]

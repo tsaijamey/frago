@@ -518,6 +518,12 @@ export interface EmployeeActiveTaskProjection {
   running_worker_count: number;
   running_collab_count: number;
   last_active_at: number;
+  liveness_tier?: SessionLivenessTier | null;
+  stalled_reason_code?: StalledReasonCode | null;
+  stalled_since_ms?: number | null;
+  silent_seconds?: number | null;
+  is_placeholder_handle?: boolean | null;
+  can_reconcile_close?: boolean | null;
 }
 
 export interface EmployeeTodayCompletedTaskProjection {
@@ -1684,6 +1690,10 @@ export interface SessionRunningProjectionInput {
   status?: string | null;
   lifecycle_state?: string | null;
   tool_aborted?: boolean | null;
+  /** 后端权威活性分层（PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）。 */
+  liveness_tier?: SessionLivenessTier | string | null;
+  /** 后端权威非派发占位句柄标记（占位句柄绝不算运行中）。 */
+  is_placeholder_handle?: boolean | null;
   has_running_worker?: boolean | null;
   running_worker_count?: number | null;
   running_collab_count?: number | null;
@@ -1701,9 +1711,10 @@ export interface SessionRunningProjectionInput {
 /**
  * 全站唯一 `running` 只读投影纯函数：
  * 1. 前端本地即时在途态（sending / agentOnIt / awaitingAgent / inFlight / isWarming）直接为 true；
- * 2. 活跃后台子任务 / 跨岗协同 / 执行中派遣（has_running_worker / running_worker_count / running_collab_count / running_dispatch_count，仅指执行中 pending/running、不含已完工待回传回执 delivering）为 true；
- * 3. 若后端显式下发权威布尔 `running`，直接采信；
- * 4. 否则基于 `status`、`lifecycle_state` 与 `tool_aborted` / `done` / `idle` / `error` / `cancelled` 冲突保护得出唯一结果。
+ * 2. 后端权威活性分层判定为 suspect_stalled 或占位句柄（is_placeholder_handle === true）直接为 false，严禁虚报运行中；
+ * 3. 活跃后台子任务 / 跨岗协同 / 执行中派遣（has_running_worker / running_worker_count / running_collab_count / running_dispatch_count，仅指执行中 pending/running、不含已完工待回传回执 delivering）为 true；
+ * 4. 若后端显式下发权威布尔 `running`，直接采信；
+ * 5. 否则基于 `status`、`lifecycle_state` 与 `tool_aborted` / `done` / `idle` / `error` / `cancelled` 冲突保护得出唯一结果。
  */
 export function isSessionRunningProjection(
   input: SessionRunningProjectionInput | null | undefined
@@ -1717,6 +1728,10 @@ export function isSessionRunningProjection(
     input.isWarming
   ) {
     return true;
+  }
+
+  if (isSessionSuspectStalled(input) || isSessionPlaceholderHandle(input)) {
+    return false;
   }
 
   const hasActiveSub =
@@ -2706,4 +2721,544 @@ export function projectRightAsidePendingDecisions<T extends RightAsideDecisionIt
     overflowCount: Math.max(0, others.length - visibleItems.length),
     allOthers: others,
   };
+}
+
+/* ============================================================================
+ * SessionLivenessProjection (v2.9.0 · PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1)
+ *
+ * 只读投影后端权威本体 `AgentSessionProcess` 活性分层：
+ * - 严禁前端以 Date.now() - last_active_at 自算停滞/僵尸阈值；
+ * - 旧版后端缺省 liveness_tier / is_placeholder_handle 时恒定安全降级为 false。
+ * ============================================================================ */
+
+export const SESSION_LIVENESS_TIERS = [
+  'active_running',
+  'awaiting_decision',
+  'suspect_stalled',
+  'terminal',
+] as const;
+export type SessionLivenessTier = (typeof SESSION_LIVENESS_TIERS)[number];
+
+export const STALLED_REASON_CODES = [
+  'no_live_process',
+  'heartbeat_stale',
+  'orphan_handle',
+  'handle_unclosed',
+] as const;
+export type StalledReasonCode = (typeof STALLED_REASON_CODES)[number];
+
+const SESSION_LIVENESS_TIER_SET: ReadonlySet<string> = new Set(SESSION_LIVENESS_TIERS);
+const STALLED_REASON_CODE_SET: ReadonlySet<string> = new Set(STALLED_REASON_CODES);
+
+export interface SessionLivenessFields {
+  liveness_tier?: SessionLivenessTier | string | null;
+  stalled_reason_code?: StalledReasonCode | string | null;
+  stalled_since_ms?: number | null;
+  silent_seconds?: number | null;
+  is_placeholder_handle?: boolean | null;
+  can_reconcile_close?: boolean | null;
+}
+
+export function isSessionLivenessTier(value: unknown): value is SessionLivenessTier {
+  return typeof value === 'string' && SESSION_LIVENESS_TIER_SET.has(value);
+}
+
+export function isStalledReasonCode(value: unknown): value is StalledReasonCode {
+  return typeof value === 'string' && STALLED_REASON_CODE_SET.has(value);
+}
+
+export function normalizeStalledReasonCode(value: unknown): StalledReasonCode | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim();
+  return STALLED_REASON_CODE_SET.has(cleaned) ? (cleaned as StalledReasonCode) : null;
+}
+
+/** 唯一权威疑似停滞判定：仅采信后端权威 liveness_tier === 'suspect_stalled'。 */
+export function isSessionSuspectStalled(
+  input: Pick<SessionLivenessFields, 'liveness_tier'> | null | undefined
+): boolean {
+  return input?.liveness_tier === 'suspect_stalled';
+}
+
+/** 唯一权威非派发占位句柄判定：仅采信后端权威 is_placeholder_handle === true。 */
+export function isSessionPlaceholderHandle(
+  input: Pick<SessionLivenessFields, 'is_placeholder_handle'> | null | undefined
+): boolean {
+  return input?.is_placeholder_handle === true;
+}
+
+/** 该停滞会话是否可经服务端核实归档（缺省 true 当且仅当为 suspect_stalled 且未显式禁归档）。 */
+export function canReconcileStalledSession(
+  input: Pick<SessionLivenessFields, 'liveness_tier' | 'can_reconcile_close'> | null | undefined
+): boolean {
+  if (!isSessionSuspectStalled(input)) return false;
+  return input?.can_reconcile_close !== false;
+}
+
+/* ============================================================================
+ * SessionIndexHealthProjection (v2.9.0 · PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1)
+ *
+ * 只读投影后端权威本体 `SyncProcess` 索引同步健康状态：
+ * - 单调水标 (server_boot_id, sync_rev) 防乱序倒退；
+ * - status === 'healthy' 或缺省时 projectSessionIndexHealth 返回 null，确保双壳零噪音零占位。
+ * ============================================================================ */
+
+export const SESSION_INDEX_HEALTH_STATUSES = [
+  'healthy',
+  'lagging',
+  'stalled',
+  'syncing',
+] as const;
+export type SessionIndexHealthStatus = (typeof SESSION_INDEX_HEALTH_STATUSES)[number];
+
+export const SESSION_INDEX_HEALTH_REASON_CODES = [
+  'index.healthy',
+  'index.lagging',
+  'index.syncDisabled',
+  'index.pollError',
+] as const;
+export type SessionIndexHealthReasonCode = (typeof SESSION_INDEX_HEALTH_REASON_CODES)[number];
+
+const SESSION_INDEX_HEALTH_STATUS_SET: ReadonlySet<string> = new Set(
+  SESSION_INDEX_HEALTH_STATUSES
+);
+const SESSION_INDEX_HEALTH_REASON_CODE_SET: ReadonlySet<string> = new Set(
+  SESSION_INDEX_HEALTH_REASON_CODES
+);
+
+export interface SessionIndexHealthSnapshot {
+  server_boot_id: string | null;
+  sync_rev: number;
+  status: SessionIndexHealthStatus;
+  reason_code: SessionIndexHealthReasonCode;
+  lag_seconds: number | null;
+  last_indexed_at: string | null;
+  missing_session_estimate: number | null;
+  ledger_cursor_lagging: boolean;
+  ledger_unclaimed_ratio_pct: number | null;
+  stalled_total_count: number | null;
+  can_trigger_sync: boolean;
+}
+
+export function isSessionIndexHealthStatus(value: unknown): value is SessionIndexHealthStatus {
+  return typeof value === 'string' && SESSION_INDEX_HEALTH_STATUS_SET.has(value);
+}
+
+export function isSessionIndexHealthReasonCode(
+  value: unknown
+): value is SessionIndexHealthReasonCode {
+  return typeof value === 'string' && SESSION_INDEX_HEALTH_REASON_CODE_SET.has(value);
+}
+
+function asNonNegFiniteFloatOrNull(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  return value;
+}
+
+/** 规范化任意索引健康快照（包含 healthy 态，供单调水标状态存储收敛清空横幅）。 */
+export function normalizeSessionIndexHealthSnapshot(
+  raw: unknown
+): SessionIndexHealthSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (!isSessionIndexHealthStatus(r.status)) return null;
+
+  const reasonCode: SessionIndexHealthReasonCode = isSessionIndexHealthReasonCode(r.reason_code)
+    ? r.reason_code
+    : r.status === 'healthy'
+      ? 'index.healthy'
+      : 'index.lagging';
+
+  const rawRatio = asNonNegFiniteFloatOrNull(r.ledger_unclaimed_ratio_pct);
+  const ratioPct = rawRatio === null ? null : Math.min(100, Math.round(rawRatio * 10) / 10);
+
+  return {
+    server_boot_id: asTrimmedStringOrNull(r.server_boot_id),
+    sync_rev: isNonNegativeInteger(r.sync_rev) ? r.sync_rev : 0,
+    status: r.status,
+    reason_code: reasonCode,
+    lag_seconds:
+      typeof r.lag_seconds === 'number' && Number.isFinite(r.lag_seconds) && r.lag_seconds >= 0
+        ? Math.floor(r.lag_seconds)
+        : null,
+    last_indexed_at: asTrimmedStringOrNull(r.last_indexed_at),
+    missing_session_estimate:
+      typeof r.missing_session_estimate === 'number' &&
+      Number.isFinite(r.missing_session_estimate) &&
+      r.missing_session_estimate >= 0
+        ? Math.floor(r.missing_session_estimate)
+        : null,
+    ledger_cursor_lagging: r.ledger_cursor_lagging === true,
+    ledger_unclaimed_ratio_pct: ratioPct,
+    stalled_total_count:
+      typeof r.stalled_total_count === 'number' &&
+      Number.isFinite(r.stalled_total_count) &&
+      r.stalled_total_count >= 0
+        ? Math.floor(r.stalled_total_count)
+        : null,
+    can_trigger_sync: r.can_trigger_sync !== false,
+  };
+}
+
+/** 可见提示条只读投影：健康态或旧后端缺省严格返回 null（双壳静默零渲染）。 */
+export function projectSessionIndexHealth(raw: unknown): SessionIndexHealthSnapshot | null {
+  const normalized = normalizeSessionIndexHealthSnapshot(raw);
+  if (!normalized || normalized.status === 'healthy') return null;
+  return normalized;
+}
+
+/* ============================================================================
+ * ProxyPathAdvisoryProjection (v2.9.0 · PM-RELEASE-20261229-TOP2-SECURITY-GATE-1)
+ *
+ * 只读投影后端权威本体 `ApiProfile` 本地代理路径临期预警：
+ * - 严禁前端硬编码截止日期（如 2027-01-05）或剩 <= 10 天阈值；
+ * - 单调水标 (server_boot_id, advisory_rev) 防乱序倒退；
+ * - host_masked 强制经 sanitizeEndpointHost 二次脱敏。
+ * ============================================================================ */
+
+export const PROXY_ADVISORY_STATUSES = [
+  'ok',
+  'expiring_soon',
+  'expired',
+  'check_degraded',
+] as const;
+export type ProxyAdvisoryStatus = (typeof PROXY_ADVISORY_STATUSES)[number];
+
+export const PROXY_ADVISORY_SEVERITIES = [
+  'none',
+  'advisory',
+  'urgent',
+  'expired',
+] as const;
+export type ProxyAdvisorySeverity = (typeof PROXY_ADVISORY_SEVERITIES)[number];
+
+export const PROXY_ADVISORY_REASON_CODES = [
+  'proxy.pathChangeUpcoming',
+  'proxy.pathChangeUrgent',
+  'proxy.pathChangeOverdue',
+  'proxy.probeDegraded',
+  'proxy.ok',
+] as const;
+export type ProxyAdvisoryReasonCode = (typeof PROXY_ADVISORY_REASON_CODES)[number];
+
+export const PROXY_ADVISORY_CHECK_STATUSES = [
+  'legacy_path',
+  'migrated_ok',
+  'unreachable',
+] as const;
+export type ProxyAdvisoryCheckStatus = (typeof PROXY_ADVISORY_CHECK_STATUSES)[number];
+
+export const PROXY_ADVISORY_MIGRATION_STEP_CODES = [
+  'verify_guard_active',
+  'switch_proxy_path_and_rotate',
+  'recheck_probe_clear',
+] as const;
+export type ProxyAdvisoryMigrationStepCode =
+  (typeof PROXY_ADVISORY_MIGRATION_STEP_CODES)[number];
+
+const PROXY_ADVISORY_STATUS_SET: ReadonlySet<string> = new Set(PROXY_ADVISORY_STATUSES);
+const PROXY_ADVISORY_SEVERITY_SET: ReadonlySet<string> = new Set(PROXY_ADVISORY_SEVERITIES);
+const PROXY_ADVISORY_REASON_CODE_SET: ReadonlySet<string> = new Set(PROXY_ADVISORY_REASON_CODES);
+const PROXY_ADVISORY_CHECK_STATUS_SET: ReadonlySet<string> = new Set(PROXY_ADVISORY_CHECK_STATUSES);
+const PROXY_ADVISORY_STEP_CODE_SET: ReadonlySet<string> = new Set(
+  PROXY_ADVISORY_MIGRATION_STEP_CODES
+);
+
+export interface ProxyAdvisoryAffectedConnection {
+  profile_id: string;
+  profile_name: string;
+  host_masked: string;
+  bound_roles: string[];
+  check_status: ProxyAdvisoryCheckStatus;
+}
+
+export interface ProxyPathAdvisorySnapshot {
+  server_boot_id: string | null;
+  advisory_rev: number;
+  status: ProxyAdvisoryStatus;
+  severity: ProxyAdvisorySeverity;
+  reason_code: ProxyAdvisoryReasonCode;
+  cutoff_date: string | null;
+  days_remaining: number | null;
+  checked_at: string | null;
+  affected_connections: ProxyAdvisoryAffectedConnection[];
+  migration_step_codes: ProxyAdvisoryMigrationStepCode[];
+}
+
+export function isProxyAdvisoryStatus(value: unknown): value is ProxyAdvisoryStatus {
+  return typeof value === 'string' && PROXY_ADVISORY_STATUS_SET.has(value);
+}
+
+export function isProxyAdvisorySeverity(value: unknown): value is ProxyAdvisorySeverity {
+  return typeof value === 'string' && PROXY_ADVISORY_SEVERITY_SET.has(value);
+}
+
+export function isProxyAdvisoryReasonCode(value: unknown): value is ProxyAdvisoryReasonCode {
+  return typeof value === 'string' && PROXY_ADVISORY_REASON_CODE_SET.has(value);
+}
+
+export function isProxyAdvisoryCheckStatus(value: unknown): value is ProxyAdvisoryCheckStatus {
+  return typeof value === 'string' && PROXY_ADVISORY_CHECK_STATUS_SET.has(value);
+}
+
+export function isProxyAdvisoryMigrationStepCode(
+  value: unknown
+): value is ProxyAdvisoryMigrationStepCode {
+  return typeof value === 'string' && PROXY_ADVISORY_STEP_CODE_SET.has(value);
+}
+
+/** 规范化任意代理临期快照（包含 ok 态，供单调水标状态存储清零预警）。 */
+export function normalizeProxyPathAdvisorySnapshot(
+  raw: unknown
+): ProxyPathAdvisorySnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (!isProxyAdvisoryStatus(r.status)) return null;
+
+  const severity: ProxyAdvisorySeverity = isProxyAdvisorySeverity(r.severity)
+    ? r.severity
+    : r.status === 'expired'
+      ? 'expired'
+      : r.status === 'ok'
+        ? 'none'
+        : 'advisory';
+
+  const reasonCode: ProxyAdvisoryReasonCode = isProxyAdvisoryReasonCode(r.reason_code)
+    ? r.reason_code
+    : r.status === 'ok'
+      ? 'proxy.ok'
+      : r.status === 'expired'
+        ? 'proxy.pathChangeOverdue'
+        : r.status === 'check_degraded'
+          ? 'proxy.probeDegraded'
+          : severity === 'urgent'
+            ? 'proxy.pathChangeUrgent'
+            : 'proxy.pathChangeUpcoming';
+
+  const affected: ProxyAdvisoryAffectedConnection[] = [];
+  const seenProfileIds = new Set<string>();
+  if (Array.isArray(r.affected_connections)) {
+    for (const item of r.affected_connections) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const c = item as Record<string, unknown>;
+      const profileId = asTrimmedStringOrNull(c.profile_id);
+      if (!profileId || seenProfileIds.has(profileId)) continue;
+      seenProfileIds.add(profileId);
+      const hostRaw = asTrimmedStringOrNull(c.host_masked) ?? '';
+      const hostSafe = sanitizeDiagnosticText(sanitizeEndpointHost(hostRaw), 120);
+      const roles = Array.isArray(c.bound_roles)
+        ? c.bound_roles
+            .filter((role): role is string => typeof role === 'string' && role.trim().length > 0)
+            .map((role) => role.trim())
+        : [];
+      const checkStatus: ProxyAdvisoryCheckStatus = isProxyAdvisoryCheckStatus(c.check_status)
+        ? c.check_status
+        : 'legacy_path';
+      affected.push({
+        profile_id: profileId,
+        profile_name: sanitizeDiagnosticText(
+          asTrimmedStringOrNull(c.profile_name) ?? profileId,
+          120
+        ),
+        host_masked: hostSafe,
+        bound_roles: roles,
+        check_status: checkStatus,
+      });
+    }
+  }
+
+  const steps: ProxyAdvisoryMigrationStepCode[] = [];
+  if (Array.isArray(r.migration_step_codes)) {
+    for (const code of r.migration_step_codes) {
+      if (isProxyAdvisoryMigrationStepCode(code) && !steps.includes(code)) {
+        steps.push(code);
+      }
+    }
+  }
+
+  const daysRemaining =
+    typeof r.days_remaining === 'number' && Number.isFinite(r.days_remaining)
+      ? Math.trunc(r.days_remaining)
+      : null;
+
+  return {
+    server_boot_id: asTrimmedStringOrNull(r.server_boot_id),
+    advisory_rev: isNonNegativeInteger(r.advisory_rev) ? r.advisory_rev : 0,
+    status: r.status,
+    severity,
+    reason_code: reasonCode,
+    cutoff_date: asTrimmedStringOrNull(r.cutoff_date),
+    days_remaining: daysRemaining,
+    checked_at: asTrimmedStringOrNull(r.checked_at),
+    affected_connections: affected,
+    migration_step_codes:
+      steps.length > 0 ? steps : [...PROXY_ADVISORY_MIGRATION_STEP_CODES],
+  };
+}
+
+/** 可见临期预警只读投影：旧后端缺省或 status === 'ok' 且 severity === 'none' 返回 null。 */
+export function projectProxyPathAdvisory(raw: unknown): ProxyPathAdvisorySnapshot | null {
+  const normalized = normalizeProxyPathAdvisorySnapshot(raw);
+  if (!normalized) return null;
+  if (normalized.status === 'ok' && normalized.severity === 'none') return null;
+  return normalized;
+}
+
+/** 设置页左侧导航 `models` 旁是否挂载轻橙徽点（仅 severity === 'urgent' | 'expired'）。 */
+export function shouldShowSettingsProxyBadge(
+  advisory: Pick<ProxyPathAdvisorySnapshot, 'status' | 'severity'> | null | undefined
+): boolean {
+  if (!advisory || advisory.status === 'ok') return false;
+  return advisory.severity === 'urgent' || advisory.severity === 'expired';
+}
+
+/* ============================================================================
+ * RecordGuardBlockProjection (v2.9.0 · PM-RELEASE-20261229-TOP2-SECURITY-GATE-1)
+ *
+ * 只读投影后端权威本体 `HookEvaluationProcess` 写入的 `UnifiedRecord.payload.guard_block`：
+ * - 严禁前端对英文报错文本跑正则猜测安全拦截；
+ * - secret_leak_guard 强制锁死 can_expand_raw = false 且 hide_call_args = true。
+ * ============================================================================ */
+
+export const GUARD_BLOCK_CATEGORIES = [
+  'secret_leak_guard',
+  'high_risk_fail_closed',
+  'engine_unavailable_fail_closed',
+  'policy_deny',
+] as const;
+export type GuardBlockCategory = (typeof GUARD_BLOCK_CATEGORIES)[number];
+
+export const GUARD_ACTION_SUMMARY_CODES = [
+  'read_secret_file',
+  'print_env_secret',
+  'dump_credentials',
+  'destructive_shell',
+  'external_send',
+  'other',
+] as const;
+export type GuardActionSummaryCode = (typeof GUARD_ACTION_SUMMARY_CODES)[number];
+
+export const GUARD_GUIDANCE_CODES = [
+  'avoid_secret_dump',
+  'retry_after_guard_ready',
+  'confirm_high_risk_action',
+  'use_safe_alternative',
+  'none',
+] as const;
+export type GuardGuidanceCode = (typeof GUARD_GUIDANCE_CODES)[number];
+
+export const GUARD_TARGET_KINDS = [
+  'shell',
+  'file',
+  'network',
+  'env',
+  'other',
+] as const;
+export type GuardTargetKind = (typeof GUARD_TARGET_KINDS)[number];
+
+const GUARD_BLOCK_CATEGORY_SET: ReadonlySet<string> = new Set(GUARD_BLOCK_CATEGORIES);
+const GUARD_ACTION_SUMMARY_CODE_SET: ReadonlySet<string> = new Set(GUARD_ACTION_SUMMARY_CODES);
+const GUARD_GUIDANCE_CODE_SET: ReadonlySet<string> = new Set(GUARD_GUIDANCE_CODES);
+const GUARD_TARGET_KIND_SET: ReadonlySet<string> = new Set(GUARD_TARGET_KINDS);
+const VALID_GUARD_RULE_CODE_RE = /^[a-z0-9][a-z0-9._:-]{0,79}$/i;
+
+export interface RecordGuardBlockProjection {
+  category: GuardBlockCategory;
+  action_summary_code: GuardActionSummaryCode;
+  guidance_code: GuardGuidanceCode;
+  target_kind: GuardTargetKind;
+  rule_code: string | null;
+  can_expand_raw: boolean;
+  hide_call_args: boolean;
+}
+
+export function isGuardBlockCategory(value: unknown): value is GuardBlockCategory {
+  return typeof value === 'string' && GUARD_BLOCK_CATEGORY_SET.has(value);
+}
+
+/**
+ * 从记录 payload（或直接传入 guard_block 对象）提取权威安全拦截只读投影。
+ * 绝不从自由报错文本中正则猜测；命中 secret_leak_guard 时物理锁死 can_expand_raw=false 与 hide_call_args=true。
+ */
+export function projectGuardBlock(
+  payloadOrBlock: Record<string, unknown> | null | undefined
+): RecordGuardBlockProjection | null {
+  if (!payloadOrBlock || typeof payloadOrBlock !== 'object' || Array.isArray(payloadOrBlock)) {
+    return null;
+  }
+  const rawCandidate =
+    payloadOrBlock.guard_block &&
+    typeof payloadOrBlock.guard_block === 'object' &&
+    !Array.isArray(payloadOrBlock.guard_block)
+      ? (payloadOrBlock.guard_block as Record<string, unknown>)
+      : isGuardBlockCategory(payloadOrBlock.category)
+        ? payloadOrBlock
+        : null;
+
+  if (!rawCandidate || !isGuardBlockCategory(rawCandidate.category)) {
+    return null;
+  }
+
+  const category = rawCandidate.category;
+  const actionSummaryCode: GuardActionSummaryCode =
+    typeof rawCandidate.action_summary_code === 'string' &&
+    GUARD_ACTION_SUMMARY_CODE_SET.has(rawCandidate.action_summary_code)
+      ? (rawCandidate.action_summary_code as GuardActionSummaryCode)
+      : 'other';
+
+  const guidanceCode: GuardGuidanceCode =
+    typeof rawCandidate.guidance_code === 'string' &&
+    GUARD_GUIDANCE_CODE_SET.has(rawCandidate.guidance_code)
+      ? (rawCandidate.guidance_code as GuardGuidanceCode)
+      : category === 'secret_leak_guard'
+        ? 'avoid_secret_dump'
+        : category === 'engine_unavailable_fail_closed'
+          ? 'retry_after_guard_ready'
+          : category === 'high_risk_fail_closed'
+            ? 'confirm_high_risk_action'
+            : 'none';
+
+  const targetKind: GuardTargetKind =
+    typeof rawCandidate.target_kind === 'string' &&
+    GUARD_TARGET_KIND_SET.has(rawCandidate.target_kind)
+      ? (rawCandidate.target_kind as GuardTargetKind)
+      : 'other';
+
+  const rawRuleCode = asTrimmedStringOrNull(rawCandidate.rule_code);
+  const safeRuleCode =
+    rawRuleCode && VALID_GUARD_RULE_CODE_RE.test(rawRuleCode) ? rawRuleCode : null;
+
+  const isSecretGuard = category === 'secret_leak_guard';
+  const canExpandRaw = isSecretGuard ? false : rawCandidate.can_expand_raw === true;
+  const hideCallArgs = isSecretGuard ? true : rawCandidate.hide_call_args === true;
+
+  return {
+    category,
+    action_summary_code: actionSummaryCode,
+    guidance_code: guidanceCode,
+    target_kind: targetKind,
+    rule_code: safeRuleCode,
+    can_expand_raw: canExpandRaw,
+    hide_call_args: hideCallArgs,
+  };
+}
+
+export function hasGuardBlockProjection(
+  payload: Record<string, unknown> | null | undefined
+): boolean {
+  return projectGuardBlock(payload) !== null;
+}
+
+/** 物理禁止渲染「查看原文」按钮与原文输出。 */
+export function shouldHideGuardRaw(guard: RecordGuardBlockProjection | null | undefined): boolean {
+  if (!guard) return false;
+  return guard.category === 'secret_leak_guard' || guard.can_expand_raw === false;
+}
+
+/** 物理禁止渲染配对 ToolCall / ToolRunLine / ToolRun 折箱头 / describeActivity 的命令入参预览。 */
+export function shouldHideGuardCallArgs(
+  guard: RecordGuardBlockProjection | null | undefined
+): boolean {
+  if (!guard) return false;
+  return guard.category === 'secret_leak_guard' || guard.hide_call_args === true;
 }
