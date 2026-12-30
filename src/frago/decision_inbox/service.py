@@ -18,6 +18,7 @@ from frago.ontology import (
     ActionContractError,
     build_propose_decision_contract,
     build_transition_decision_inbox_item_contract,
+    channel_auto_supersedes_decision_cards,
     is_legal_decision_inbox_transition,
     ontological_action,
     project_decision_inbox_item_dict,
@@ -1273,9 +1274,15 @@ class DecisionInboxService:
         reason: str = "同会话已有新回复，原待决卡片自动失效",
         actor: str = "system",
         exclude_proposal_id: str | None = None,
+        respect_channel_policy: bool = True,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
-        """将同一会话（``conv_key`` 或 ``session_id``）下其余活跃提案批量置为 ``superseded``。"""
+        """将同一会话（``conv_key`` 或 ``session_id``）下符合渠道策略的其余活跃提案批量置为 ``superseded``。
+
+        默认遵守本体 ``ChannelRenderingCapability.decision_card_auto_supersede_on_new_message``：
+        飞书等外部异步消息渠道的持久化交互卡片（含私聊、群聊指定人、全员会签、定时推卡）不会被自动作废，
+        仅单人线性工作台面（``webui``）的待决条目或影子记录随新轮自动替代。
+        """
         clean_conv = (conv_key or "").strip() or None
         clean_sid = (session_id or "").strip() or None
         if not clean_conv and not clean_sid:
@@ -1293,8 +1300,14 @@ class DecisionInboxService:
                 candidates[item["proposal_id"]] = item
 
         superseded: list[dict[str, Any]] = []
-        for pid in candidates:
+        for pid, item in candidates.items():
             if exclude_proposal_id and pid == exclude_proposal_id:
+                continue
+            if respect_channel_policy and not channel_auto_supersedes_decision_cards(
+                item.get("channel"),
+                conv_key=item.get("conv_key"),
+                source=item.get("source"),
+            ):
                 continue
             try:
                 updated = self.supersede(pid, reason=reason, actor=actor, now=ts)

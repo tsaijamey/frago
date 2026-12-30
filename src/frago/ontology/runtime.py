@@ -3944,3 +3944,65 @@ def build_close_serverless_channel_contract(
         input_types={"channel_id": str, "prior_state": str},
         return_type=dict,
     )
+
+
+def channel_auto_supersedes_decision_cards(
+    channel: str | None,
+    *,
+    conv_key: str | None = None,
+    source: str | None = None,
+    introspector: OntologyIntrospector | None = None,
+) -> bool:
+    """依据本体唯一真源 ``ChannelRenderingCapability`` 判断该渠道是否随新消息自动作废旧决策卡。
+
+    - 外部异步消息渠道（如 ``feishu`` / ``feishu:<profile>`` 与 ``default``）：返回 ``False``，
+      确保群聊与私聊中的待决交互卡（含指定人卡、全员会签卡、定时推卡）不会因新发言或同会话其他卡片回执被误洗失效；
+    - 单人线性工作台会话（``webui`` / 无外部渠道的 ``source == 'session'`` 影子）：返回 ``True``。
+    """
+    insp = introspector if introspector is not None else get_default_introspector()
+    cap_cls = insp.get_domain_class("ChannelRenderingCapability") or {}
+    profiles = cap_cls.get("channel_profiles") or {}
+
+    raw_ch = (channel or "").strip().lower()
+    raw_ck = (conv_key or "").strip().lower()
+    raw_src = (source or "").strip().lower()
+
+    def _infer_from_conv_key(ck: str) -> str | None:
+        if not ck:
+            return None
+        base = ck.split(":", 1)[0].strip()
+        if base in {"feishu", "lark"} or base.startswith("feishu"):
+            return "feishu"
+        if base in {"webui", "web", "workbench"}:
+            return "webui"
+        if base in profiles:
+            return base
+        return None
+
+    if raw_ch:
+        base = raw_ch.split(":", 1)[0].strip()
+        if base in {"feishu", "lark"} or base.startswith("feishu"):
+            family = "feishu"
+        elif base in {"webui", "web", "workbench"}:
+            family = "webui"
+        elif base == "cli":
+            inferred = _infer_from_conv_key(raw_ck)
+            if inferred is not None:
+                family = inferred
+            elif raw_src == "channel_card":
+                family = "default"
+            else:
+                family = "webui"
+        else:
+            family = base if base in profiles else "default"
+    else:
+        inferred = _infer_from_conv_key(raw_ck)
+        if inferred is not None:
+            family = inferred
+        elif raw_src == "channel_card":
+            family = "default"
+        else:
+            family = "webui"
+
+    profile = profiles.get(family) or profiles.get("default") or {}
+    return bool(profile.get("decision_card_auto_supersede_on_new_message", family == "webui"))

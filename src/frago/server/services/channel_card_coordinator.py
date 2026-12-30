@@ -312,19 +312,25 @@ async def _dispatch_wakeup(
             from frago.server.services.primary_agent_service import PrimaryAgentService
 
             pa = PrimaryAgentService.get_instance()
-            await pa.enqueue_message(
-                {
-                    "type": "user_message",
-                    "msg_id": f"card_act_{uuid.uuid4().hex[:12]}",
-                    "channel": channel,
-                    "channel_message_id": ext_msg_id or item["proposal_id"],
-                    "prompt": canonical_answer,
-                    "reply_context": item.get("reply_context") or {},
-                    "conv_key": conv_key,
-                    "decision_proposal_id": item["proposal_id"],
-                    "received_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                }
-            )
+            res_dict = item.get("resolution") if isinstance(item.get("resolution"), dict) else {}
+            wakeup_msg: dict[str, Any] = {
+                "type": "user_message",
+                "msg_id": f"card_act_{uuid.uuid4().hex[:12]}",
+                "channel": channel,
+                "channel_message_id": ext_msg_id or item["proposal_id"],
+                "prompt": canonical_answer,
+                "reply_context": item.get("reply_context") or {},
+                "conv_key": conv_key,
+                "decision_proposal_id": item["proposal_id"],
+                "received_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            decision_q = str(item.get("title") or "").strip()
+            if decision_q:
+                wakeup_msg["decision_question"] = decision_q
+            decision_op = str(res_dict.get("actor") or "").strip()
+            if decision_op:
+                wakeup_msg["decision_operator"] = decision_op
+            await pa.enqueue_message(wakeup_msg)
             return True
         except Exception:
             logger.exception(
@@ -647,7 +653,8 @@ async def handle_card_action(
                 "dispatched": False,
             }
 
-        # 最后一位成员完成会签：跨端冻结卡片 + 替代同会话其余挂起卡 + 唯一一次汇总唤醒
+        # 最后一位成员完成会签：仅冻结本卡并触发唯一一次汇总唤醒；同会话其余挂起卡遵循渠道持久化策略
+        # （飞书等外部渠道的多卡并行保持待决不被误洗，仅清理受 webui 线性策略约束的旧影子）
         summary = _resolved_summary_from_item(updated)
         canonical_answer = summary["answer_text"]
         trigger_patch_card_for_items(
@@ -768,7 +775,7 @@ async def handle_card_action(
         note=note_arg,
     )
 
-    # 6. 同会话其余挂起卡片置 superseded 并异步冻结
+    # 6. 依渠道策略清理非持久化同会话旧条目（飞书等外部渠道多卡并行互不误伤）
     superseded_others = inbox_svc.supersede_pending_for_conv(
         conv_key=updated.get("conv_key") or ctx.get("conv_key") or None,
         session_id=updated.get("session_id"),

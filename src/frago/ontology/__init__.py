@@ -321,6 +321,7 @@ _RUNTIME_EXPORTS = (
     "build_terminate_agent_session_contract",
     "build_transition_decision_inbox_item_contract",
     "build_yield_awaiting_input_contract",
+    "channel_auto_supersedes_decision_cards",
     "classify_employee_work_source",
     "classify_launch_failure_reason",
     "compute_callback_wait_disposition",

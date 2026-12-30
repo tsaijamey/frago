@@ -121,6 +121,7 @@ class ChannelRenderingCapabilitySpec:
     cloud_doc_capability: str
     default_card_theme: str
     allowed_card_themes: tuple[str, ...]
+    decision_card_auto_supersede_on_new_message: bool = False
 
     @property
     def supports_card_v2(self) -> bool:
@@ -243,6 +244,9 @@ def _parse_capability(family: str, raw: dict[str, Any]) -> ChannelRenderingCapab
         default_card_theme=str(raw.get("default_card_theme", "wathet")),
         allowed_card_themes=tuple(
             str(x) for x in (raw.get("allowed_card_themes") or ("wathet",))
+        ),
+        decision_card_auto_supersede_on_new_message=bool(
+            raw.get("decision_card_auto_supersede_on_new_message", family == "webui")
         ),
     )
 

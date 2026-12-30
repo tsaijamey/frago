@@ -650,7 +650,8 @@ class TestFeishuMultiBotGateAndSchedulerDedup:
         assert first is True
         assert second is False
         assert pa_enqueue.await_count == 1
-        assert mock_inbox.return_value.supersede_pending_for_conv.call_count == 1
+        # 飞书渠道本体声明 decision_card_auto_supersede_on_new_message=False，新发言绝不自动作废旧卡
+        assert mock_inbox.return_value.supersede_pending_for_conv.call_count == 0
 
     @pytest.mark.asyncio
     async def test_t12_scheduler_per_channel_cap_isolation_and_reload_bucket_prune(self):

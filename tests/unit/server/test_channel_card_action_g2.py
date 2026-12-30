@@ -300,7 +300,7 @@ class TestChannelCardActionG2:
 
         monkeypatch.setattr(coord, "patch_card_for_item", _fake_patch)
 
-        # 1) 同 conv_key 收到普通文本消息 -> 挂起卡片置 superseded 并异步冻结飞书旧卡
+        # 1) 飞书同 conv_key 收到普通文本消息 -> 挂起卡片保持 pending，绝不被新发言洗成失效或冻结
         card1 = _seed_channel_card(conv_key="feishu:oc_1", external_message_id="om_old_1")
         scheduler = IngestionScheduler([])
         enqueued: list[dict[str, Any]] = []
@@ -320,7 +320,7 @@ class TestChannelCardActionG2:
                 ch,
                 {
                     "id": "om_text_new_1",
-                    "prompt": "算了，直接按 B 执行",
+                    "prompt": "我先确认一个细节，回头再点上面那张卡",
                     "reply_context": {
                         "chat_type": "p2p",
                         "chat_id": "oc_1",
@@ -332,23 +332,44 @@ class TestChannelCardActionG2:
             await asyncio.sleep(0.02)
 
         asyncio.run(_run_ingest())
-        assert get_decision_inbox_service().get(card1["proposal_id"])["status"] == "superseded"
-        assert len(patched_calls) == 1
-        assert patched_calls[0]["message_id"] == "om_old_1"
-        assert patched_calls[0]["status"] == "superseded"
+        assert get_decision_inbox_service().get(card1["proposal_id"])["status"] == "pending"
+        assert patched_calls == []
 
-        # 2) WebUI resolve 批复带 external_message_id 的卡片 -> 触发 patch_card(status='answered') + 唤醒
-        patched_calls.clear()
-        card2 = _seed_channel_card(conv_key="feishu:p2p:ou_owner_1", external_message_id="om_card_2")
-
-        class _FakePA:
+        # 收到文本消息后仍可正常点击原飞书卡提交决策
+        class _FakePAForClick:
             async def enqueue_message(self, msg: dict[str, Any]) -> None:
                 enqueued.append(msg)
 
-        from frago.server.routes import decisions as decisions_route
         from frago.server.services import primary_agent_service as pas_mod
 
-        monkeypatch.setattr(pas_mod.PrimaryAgentService, "get_instance", classmethod(lambda cls: _FakePA()))
+        monkeypatch.setattr(
+            pas_mod.PrimaryAgentService,
+            "get_instance",
+            classmethod(lambda cls: _FakePAForClick()),
+        )
+        status_after_text, body_after_text = asyncio.run(
+            coord.handle_card_action(
+                {
+                    "channel": "feishu",
+                    "correlation_id": card1["proposal_id"],
+                    "idempotency_key": "feishu:evt:after_text",
+                    "operator": {"external_user_id": "ou_owner_1", "display_name": "张三"},
+                    "submission": {"action_kind": "select", "selected_keys": ["A"]},
+                }
+            )
+        )
+        assert status_after_text == 200
+        assert body_after_text["status"] == "answered"
+        assert get_decision_inbox_service().get(card1["proposal_id"])["status"] == "resolved"
+
+        # 2) WebUI resolve 批复带 external_message_id 的卡片 -> 仅冻结本卡(status='answered') + 唤醒，不误伤同会话另一张飞书卡
+        patched_calls.clear()
+        card2 = _seed_channel_card(conv_key="feishu:p2p:ou_owner_1", external_message_id="om_card_2")
+        card2_sibling = _seed_channel_card(
+            conv_key="feishu:p2p:ou_owner_1", external_message_id="om_card_2_sibling"
+        )
+
+        from frago.server.routes import decisions as decisions_route
 
         async def _empty_rows() -> list[dict[str, Any]]:
             return []
@@ -363,6 +384,8 @@ class TestChannelCardActionG2:
         assert r_web.json()["item"]["status"] == "resolved"
         assert any("【answer】B · 暂缓 —— 保持灰度观察" in m["prompt"] for m in enqueued)
         assert any(c["message_id"] == "om_card_2" and c["status"] == "answered" for c in patched_calls)
+        assert get_decision_inbox_service().get(card2_sibling["proposal_id"])["status"] == "pending"
+        assert not any(c["message_id"] == "om_card_2_sibling" for c in patched_calls)
 
     def test_stream_sink_accepts_card_action_and_cli_works(
         self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
@@ -1027,3 +1050,208 @@ class TestChannelCardActionG2:
         assert r2.status_code == 409
         assert r2.json()["error_code"] == "ALREADY_RESOLVED"
         assert len(enqueued) == 1
+
+    def test_feishu_group_new_messages_and_sibling_resolutions_preserve_cards(
+        self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """大群多卡并发 + 他人新发言 + 单卡/会签结案：均不洗掉同群其余飞书交互卡，且唤醒携带卡题与提交人。"""
+        from frago.server.services import primary_agent_service as pas_mod
+        from frago.server.services.primary.rendering import format_queue_messages
+
+        svc = get_decision_inbox_service()
+        enqueued: list[dict[str, Any]] = []
+        patched: list[dict[str, Any]] = []
+
+        class _FakePA:
+            async def enqueue_message(self, msg: dict[str, Any]) -> None:
+                enqueued.append(msg)
+
+        async def _fake_patch(item: dict[str, Any], *, status: str, summary_text: str) -> dict[str, Any]:
+            patched.append(
+                {
+                    "proposal_id": item["proposal_id"],
+                    "message_id": item.get("external_message_id"),
+                    "status": status,
+                }
+            )
+            return {"success": True}
+
+        monkeypatch.setattr(pas_mod.PrimaryAgentService, "get_instance", classmethod(lambda cls: _FakePA()))
+        monkeypatch.setattr(coord, "patch_card_for_item", _fake_patch)
+
+        conv_key = "feishu:cli_bot1:oc_weichi_grp"
+        channel = "feishu:cli_bot1"
+        session_id = "sess_weichi_shared"
+
+        # 卡 1：指定给汪婷的审批卡
+        card_wt = svc.register_channel_card(
+            card={
+                "action_type": "single-choice",
+                "question": "《春季新品小红书文案》是否通过终审？",
+                "options": [
+                    {"key": "A", "label": "通过", "effect": "进入发布排期"},
+                    {"key": "B", "label": "修改", "effect": "退回重写"},
+                ],
+                "allowed_operators": ["ou_wt"],
+                "allowed_operator_labels": ["汪婷"],
+            },
+            conv_key=conv_key,
+            channel=channel,
+            session_id=session_id,
+            turn_marker="turn-wt-1",
+            reply_context={"chat_type": "group", "chat_id": "oc_weichi_grp", "secret_profile": "cli_bot1"},
+        )
+        svc.bind_delivery_result(card_wt["proposal_id"], external_message_id="om_wt_1")
+
+        # 卡 2：2 人全员会签卡（汪婷 + 纪宏伟）
+        card_cs = svc.register_channel_card(
+            card={
+                "action_type": "single-choice",
+                "question": "全员会签：明日上线清单确认",
+                "options": [
+                    {"key": "A", "label": "确认无误", "effect": "准时上线"},
+                    {"key": "B", "label": "有意见", "effect": "暂缓调整"},
+                ],
+                "allowed_operators": ["ou_wt", "ou_jhw"],
+                "allowed_operator_labels": ["汪婷", "纪宏伟"],
+                "require_all": True,
+            },
+            conv_key=conv_key,
+            channel=channel,
+            session_id=session_id,
+            turn_marker="turn-cs-1",
+            reply_context={"chat_type": "group", "chat_id": "oc_weichi_grp", "secret_profile": "cli_bot1"},
+        )
+        svc.bind_delivery_result(card_cs["proposal_id"], external_message_id="om_cs_1")
+
+        # 卡 3：定时任务推送到同群的提案卡（source='schedule'）
+        card_sched = svc.propose(
+            question="本周投放预算是否追加 5000 元？",
+            action_type="single-choice",
+            options=[
+                {"key": "A", "label": "同意追加", "effect": "调高日预算"},
+                {"key": "B", "label": "保持原预算", "effect": "不改动"},
+            ],
+            source="schedule",
+            schedule_id="sch_budget_1",
+            conv_key=conv_key,
+            channel=channel,
+            session_id=session_id,
+            reply_context={"chat_type": "group", "chat_id": "oc_weichi_grp", "secret_profile": "cli_bot1"},
+            external_message_id="om_sched_1",
+            deliver_to_channel=False,
+        )
+
+        # 卡 4：同 session 的 WebUI 搁置影子（source='session', channel=None）—— 应被线性策略清理
+        webui_shadow = svc.propose(
+            question="WebUI 影子",
+            source="session",
+            dedup_key=f"session:{session_id}",
+            session_id=session_id,
+            deliver_to_channel=False,
+        )
+
+        headers = {"Authorization": "Bearer test-channel-token-xyz"}
+        client = TestClient(create_app())
+
+        # 1) 汪婷先在会签卡上签第 1 票（1/2）
+        r_cs1 = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": channel,
+                "correlation_id": card_cs["proposal_id"],
+                "idempotency_key": "grp:cs:1",
+                "operator": {"open_id": "ou_wt", "display_name": "汪婷"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_cs1.status_code == 200
+        assert r_cs1.json()["status"] == "pending"
+        assert r_cs1.json()["countersign_progress"]["confirmed_count"] == 1
+
+        # 2) 李四在大群里发新文本消息问别的事 -> 全部 3 张飞书卡保持 pending，会签 1/2 进度完好，0 次 superseded 冻卡
+        scheduler = IngestionScheduler([])
+        scheduler.set_pa_enqueue(_FakePA().enqueue_message)
+        ch = ChannelConfig(
+            name=channel,
+            poll_recipe="feishu_stream_messages",
+            notify_recipe="feishu_send_message",
+            secret_profile="cli_bot1",
+        )
+
+        async def _ingest_lisi() -> None:
+            await scheduler.ingest_message(
+                ch,
+                {
+                    "id": "om_lisi_msg_1",
+                    "prompt": "@机器人 帮我查下昨天的投放日报",
+                    "reply_context": {
+                        "chat_type": "group",
+                        "chat_id": "oc_weichi_grp",
+                        "sender_id": "ou_lisi",
+                        "secret_profile": "cli_bot1",
+                    },
+                },
+            )
+            await asyncio.sleep(0.02)
+
+        asyncio.run(_ingest_lisi())
+        assert svc.get(card_wt["proposal_id"])["status"] == "pending"
+        assert svc.get(card_cs["proposal_id"])["status"] == "pending"
+        assert svc.get(card_sched["proposal_id"])["status"] == "pending"
+        assert not any(p["status"] == "superseded" for p in patched)
+
+        # 3) 汪婷点击卡 1 结案 -> 卡 1 变 resolved，卡 2（会签 1/2）与卡 3（定时卡）均保持 pending，不被洗掉！
+        enqueued.clear()
+        r_wt = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": channel,
+                "correlation_id": card_wt["proposal_id"],
+                "idempotency_key": "grp:wt:1",
+                "operator": {"open_id": "ou_wt", "display_name": "汪婷"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_wt.status_code == 200
+        assert r_wt.json()["status"] == "answered"
+        assert svc.get(card_wt["proposal_id"])["status"] == "resolved"
+        assert svc.get(card_cs["proposal_id"])["status"] == "pending"
+        assert svc.get(card_sched["proposal_id"])["status"] == "pending"
+        # WebUI 影子（source='session', channel=None）遵循 webui 线性策略正常被 superseded
+        assert svc.get(webui_shadow["proposal_id"])["status"] == "superseded"
+        assert not any(p["status"] == "superseded" for p in patched)
+
+        # 验证唤醒消息携带卡题与提交人，rendering.py 渲染出清晰防混标识
+        assert len(enqueued) == 1
+        assert enqueued[0]["decision_proposal_id"] == card_wt["proposal_id"]
+        assert enqueued[0]["decision_question"] == "《春季新品小红书文案》是否通过终审？"
+        assert enqueued[0]["decision_operator"] == "汪婷"
+        rendered = format_queue_messages(None, [enqueued[0]])
+        assert f"[对应决策卡] 编号: {card_wt['proposal_id']} | 问题: 《春季新品小红书文案》是否通过终审？ | 提交人: 汪婷" in rendered
+        assert "【answer】A · 通过 —— 进入发布排期" in rendered
+
+        # 4) 纪宏伟随后补签会签卡第 2 票（2/2）-> 会签卡正常汇总结案，且不误伤卡 3（定时卡）
+        enqueued.clear()
+        r_cs2 = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": channel,
+                "correlation_id": card_cs["proposal_id"],
+                "idempotency_key": "grp:cs:2",
+                "operator": {"open_id": "ou_jhw", "display_name": "纪宏伟"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_cs2.status_code == 200
+        assert r_cs2.json()["status"] == "answered"
+        assert svc.get(card_cs["proposal_id"])["status"] == "resolved"
+        assert svc.get(card_sched["proposal_id"])["status"] == "pending"
+        assert not any(p["status"] == "superseded" for p in patched)
+
+        # 5) 显式按 proposal_id 替代仍可用（不破坏显式作废能力）
+        svc.supersede(card_sched["proposal_id"], reason="人工主动撤销该提案")
+        assert svc.get(card_sched["proposal_id"])["status"] == "superseded"

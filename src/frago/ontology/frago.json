@@ -838,6 +838,7 @@
             "supports_webui_app_cards": false,
             "supports_wide_markdown_table": false,
             "supports_card_patch": true,
+            "decision_card_auto_supersede_on_new_message": false,
             "min_native_table_cols": 2,
             "max_native_table_cols": 3,
             "max_native_table_rows": 12,
@@ -876,6 +877,7 @@
             "supports_webui_app_cards": false,
             "supports_wide_markdown_table": false,
             "supports_card_patch": false,
+            "decision_card_auto_supersede_on_new_message": false,
             "min_native_table_cols": 0,
             "max_native_table_cols": 0,
             "max_native_table_rows": 0,
@@ -910,6 +912,7 @@
             "supports_webui_app_cards": true,
             "supports_wide_markdown_table": true,
             "supports_card_patch": false,
+            "decision_card_auto_supersede_on_new_message": true,
             "min_native_table_cols": 0,
             "max_native_table_cols": 99,
             "max_native_table_rows": 999,
@@ -936,7 +939,7 @@
           "src/frago/server/services/primary/outbound_formatter.py",
           "src/frago/server/services/task_lifecycle.py"
         ],
-        "description": "外部通信管道的渲染与承载能力切面（~R，通过 has_capability 依附于刚性资源 CommunicationChannel +R）：声明各渠道客观支持的消息形态、file:// 链接与 GFM 脚注/WebUI 组件支持边界、原生表格行列安全界、受控白名单折叠阈值（PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX 已关闭按字数/位置盲折普通次要章节，collapsible_min_chars 收敛为 0）、单卡体积上限与可选群云文档权限能力。"
+        "description": "外部通信管道的渲染与承载能力切面（~R，通过 has_capability 依附于刚性资源 CommunicationChannel +R）：声明各渠道客观支持的消息形态、file:// 链接与 GFM 脚注/WebUI 组件支持边界、原生表格行列安全界、受控白名单折叠阈值（PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX 已关闭按字数/位置盲折普通次要章节，collapsible_min_chars 收敛为 0）、单卡体积上限、可选群云文档权限能力，以及交互决策卡跨新消息持久化策略 decision_card_auto_supersede_on_new_message（飞书等外部异步消息渠道恒为 false，不被新发言或同群其他决策回执洗成失效；仅单人线性工作台 webui 为 true）。"
       }
     ],
     "Continuant.DependentContinuant.QualityState": [

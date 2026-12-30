@@ -99,6 +99,23 @@ class TestOntologyV150SchemaAndContracts:
         assert cap["channel_profiles"]["feishu"]["supports_card_patch"] is True
         assert cap["channel_profiles"]["default"]["supports_card_patch"] is False
         assert cap["channel_profiles"]["webui"]["supports_card_patch"] is False
+        assert cap["channel_profiles"]["feishu"]["decision_card_auto_supersede_on_new_message"] is False
+        assert cap["channel_profiles"]["default"]["decision_card_auto_supersede_on_new_message"] is False
+        assert cap["channel_profiles"]["webui"]["decision_card_auto_supersede_on_new_message"] is True
+
+        from frago.ontology import channel_auto_supersedes_decision_cards
+        from frago.server.services.channel_policy import get_channel_policy
+
+        assert channel_auto_supersedes_decision_cards("feishu") is False
+        assert channel_auto_supersedes_decision_cards("feishu:cli_aba5fc84cff8dbcd") is False
+        assert channel_auto_supersedes_decision_cards("slack") is False
+        assert channel_auto_supersedes_decision_cards(None, conv_key="feishu:oc_grp1") is False
+        assert channel_auto_supersedes_decision_cards(None, source="channel_card") is False
+        assert channel_auto_supersedes_decision_cards("webui") is True
+        assert channel_auto_supersedes_decision_cards(None, source="session") is True
+        assert get_channel_policy("feishu").capability.decision_card_auto_supersede_on_new_message is False
+        assert get_channel_policy("feishu:cli_xxx").capability.decision_card_auto_supersede_on_new_message is False
+        assert get_channel_policy("webui").capability.decision_card_auto_supersede_on_new_message is True
 
         evt = insp.get_domain_class("ChannelMessageEvent")
         assert evt is not None

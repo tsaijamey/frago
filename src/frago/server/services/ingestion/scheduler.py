@@ -325,32 +325,50 @@ class IngestionScheduler:
             except Exception:
                 logger.exception("Failed to enqueue message %s to PA", msg_id)
 
-        # 同会话收到普通文本消息时，将挂起旧卡置为 superseded 并异步冻结渠道旧卡
+        # 依据本体 ChannelRenderingCapability.decision_card_auto_supersede_on_new_message 决定
+        # 新文本消息是否自动作废旧决策卡：飞书等外部异步消息渠道恒为 False（群聊与私聊交互卡
+        # 跨新发言保持待决可点，不被打断洗成失效）；仅线性单人面（如 webui）自动替代旧卡。
         if classify_result.conv_key:
             try:
-                from frago.decision_inbox import get_decision_inbox_service
-                from frago.server.services.channel_card_coordinator import (
-                    trigger_patch_card_for_items,
-                )
+                from frago.server.services.channel_policy import get_channel_policy
 
-                svc = get_decision_inbox_service()
-                superseded_cards = svc.supersede_pending_for_conv(
-                    conv_key=classify_result.conv_key,
-                    reason="同会话收到新文本消息，旧决策卡自动失效",
-                    actor="system",
+                auto_supersede = (
+                    get_channel_policy(ch.name)
+                    .capability.decision_card_auto_supersede_on_new_message
                 )
-                if superseded_cards:
-                    trigger_patch_card_for_items(
-                        superseded_cards,
-                        status="superseded",
-                        summary_text="同会话收到新文本消息，旧卡已失效",
-                    )
             except Exception:
-                logger.warning(
-                    "Failed to supersede pending cards for conv_key=%s",
-                    classify_result.conv_key,
+                logger.debug(
+                    "Failed to resolve channel policy for %s; default to keeping cards pending",
+                    ch.name,
                     exc_info=True,
                 )
+                auto_supersede = False
+
+            if auto_supersede:
+                try:
+                    from frago.decision_inbox import get_decision_inbox_service
+                    from frago.server.services.channel_card_coordinator import (
+                        trigger_patch_card_for_items,
+                    )
+
+                    svc = get_decision_inbox_service()
+                    superseded_cards = svc.supersede_pending_for_conv(
+                        conv_key=classify_result.conv_key,
+                        reason="同会话收到新文本消息，旧决策卡自动失效",
+                        actor="system",
+                    )
+                    if superseded_cards:
+                        trigger_patch_card_for_items(
+                            superseded_cards,
+                            status="superseded",
+                            summary_text="同会话收到新文本消息，旧卡已失效",
+                        )
+                except Exception:
+                    logger.warning(
+                        "Failed to supersede pending cards for conv_key=%s",
+                        classify_result.conv_key,
+                        exc_info=True,
+                    )
 
         return True
 
