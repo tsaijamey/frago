@@ -1,8 +1,8 @@
 {
   "ontology_id": "frago-client-session-ledger",
-  "ontology_version": "2.8.0",
+  "ontology_version": "2.9.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
-  "projection_release_ref": "PM-RELEASE-20261228-SOCIAL-ASSIST-1",
+  "projection_release_ref": "PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -556,6 +556,48 @@
         "Client MUST strictly consume structured relay_health, assist_role, peer_rules, and trouble fields from backend authority and NEVER regex-guess localized error prose.",
         "Client NEVER polls relay endpoints while the Remote Assist page is inactive, document visibilityState is hidden, or relay_health is expired_or_invalid.",
         "Client projection strips any local secret key fields from assist bindings and masks full 10-character assist codes in rendered views."
+      ]
+    },
+    {
+      "projection_id": "RightAsidePendingDecisionsProjection",
+      "authority_source": "src/frago/ontology/frago.json#DecisionInboxItem",
+      "release_ref": "PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2",
+      "mode": "read_only_snapshot",
+      "allowed_scopes": [
+        "all",
+        "navigable_sessions"
+      ],
+      "allowed_sort_modes": [
+        "updated_desc",
+        "oldest_first"
+      ],
+      "max_visible_items": 3,
+      "default_session_window_days": 7,
+      "projection_fields": [
+        "proposal_id",
+        "session_id",
+        "session_title",
+        "title",
+        "card_created_at",
+        "card_record_id",
+        "card_record_ids",
+        "pending_card_count",
+        "is_navigable_session",
+        "employee_id",
+        "employee_name",
+        "employee_color",
+        "employee_avatar",
+        "work_source",
+        "channel_label"
+      ],
+      "realtime_events": [
+        "decision_inbox_update",
+        "session_updated"
+      ],
+      "invariants": [
+        "Right-aside public queue is strictly a redirect-only read-only projection over backend GET /api/workbench/decisions?scope=navigable_sessions&sort=oldest_first; client NEVER answers cards inline inside the right aside and NEVER invents business decision entities.",
+        "Client deterministically excludes currentSessionId and locally answered/cleared sessions, deduplicates by session_id anchoring the earliest card_created_at, sorts strictly ascending by (card_created_at, proposal_id), slices the oldest 3 items, and hides the entire card (zero placeholder) when totalOthers === 0.",
+        "L3 top-bar badge, right-aside public queue, top-bar/dock counters, L1/L2 employee cards, and left crew rail MUST consume the single unified realtime session status projection in runtime.ts (merging ledger runtime slices from reconcile/session_updated, full_tail in-stream answered guard, and anchored optimistic decision_answer intents)."
       ]
     }
   ]

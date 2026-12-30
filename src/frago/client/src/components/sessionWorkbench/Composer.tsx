@@ -951,11 +951,19 @@ export default function Composer({
       'borrowed_terminal_protected',
     ];
     if (knownKeys.includes(effectiveBlockCode)) {
+      // 空队列且并非来自直发失败的 inject_locked，不再裸显「正在切换中」误导横幅
+      if (
+        effectiveBlockCode === 'inject_locked' &&
+        serverBlockReason !== 'inject_locked' &&
+        queueItems.length === 0
+      ) {
+        return null;
+      }
       return t(`workbench.composer.blockReasons.${effectiveBlockCode}`);
     }
     // 未登记的后端内部 block_reason 一律静默兜底，绝不向界面裸显英文码（R3-C5）。
     return null;
-  }, [effectiveBlockCode, error, notice, queueBlockReason, t]);
+  }, [effectiveBlockCode, error, notice, queueBlockReason, queueItems.length, serverBlockReason, t]);
   /**
    * 引用刚落进来时光标该停在哪。
    *

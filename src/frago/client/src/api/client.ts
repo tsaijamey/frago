@@ -2379,6 +2379,7 @@ export type {
   DecisionInboxListResponse,
   DecisionInboxMutationResponse,
   DecisionInboxOption,
+  DecisionInboxQueryParams,
   DecisionInboxRisk,
   DecisionInboxSource,
   DecisionInboxStatus,
@@ -2392,6 +2393,7 @@ import type {
   CallbackInboxSummary,
   DecisionInboxListResponse,
   DecisionInboxMutationResponse,
+  DecisionInboxQueryParams,
   DrainCallbackInboxResponse,
   RejectDecisionRequest,
   ResolveDecisionRequest,
@@ -2410,13 +2412,21 @@ export type {
 };
 
 /** 拉取统一待拍板收件箱列表与同源聚合计数。 */
-export async function getDecisionInbox(params?: {
-  status?: 'all' | 'pending' | 'snoozed';
-  source?: 'all' | 'schedule' | 'session';
-}): Promise<DecisionInboxListResponse> {
+export async function getDecisionInbox(
+  params?: DecisionInboxQueryParams
+): Promise<DecisionInboxListResponse> {
   const sp = new URLSearchParams();
   if (params?.status) sp.set('status', params.status);
   if (params?.source) sp.set('source', params.source);
+  if (params?.scope) sp.set('scope', params.scope);
+  if (params?.sort) sp.set('sort', params.sort);
+  if (params?.exclude_session_id) sp.set('exclude_session_id', params.exclude_session_id);
+  if (typeof params?.limit === 'number' && Number.isFinite(params.limit)) {
+    sp.set('limit', String(params.limit));
+  }
+  if (typeof params?.window_days === 'number' && Number.isFinite(params.window_days)) {
+    sp.set('window_days', String(params.window_days));
+  }
   const qs = sp.toString();
   return fetchApi<DecisionInboxListResponse>(`/workbench/decisions${qs ? `?${qs}` : ''}`);
 }

@@ -29,6 +29,7 @@ import {
   classifyLedgerEntryRetention,
   getEffectiveLedgerQueueCount,
   localDayKey,
+  subscribeDecisionAnswerLanded,
   useSessionLedgerStore,
   type LedgerQueuedItem,
   type SessionLedgerEntry,
@@ -171,6 +172,7 @@ export class SessionSyncEngine {
   private pendingConnectReconcile = false;
   private reconcileChain: Promise<void> = Promise.resolve();
   private queueReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private decisionLandedReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private broadcastChannel: BroadcastChannel | null = null;
   private recipeAppOpenListeners = new Set<RecipeAppOpenHandler>();
   private recipeStateChangedListeners = new Set<RecipeStateChangedHandler>();
@@ -305,6 +307,10 @@ export class SessionSyncEngine {
               job_id?: string;
               inbox_rev?: number;
               dispatch_rev?: number;
+              need_decision?: boolean;
+              running?: boolean;
+              status?: string;
+              updated_at?: number;
               server_boot_id?: string;
             }
           | undefined;
@@ -320,6 +326,50 @@ export class SessionSyncEngine {
         if (typeof data?.server_boot_id === 'string' && data.server_boot_id.trim()) {
           store.setServerBootId(data.server_boot_id);
         }
+
+        // 阶段二契约：消费 session_updated 轻量权威状态字段（含近 7 天历史会话与跨员工会话），毫秒级同步运行/待决态
+        const hasRealtimeStatusFields =
+          typeof data?.need_decision === 'boolean' ||
+          typeof data?.running === 'boolean' ||
+          (typeof data?.status === 'string' && data.status.trim().length > 0);
+        if (hasRealtimeStatusFields) {
+          const rawUpdated =
+            typeof data?.updated_at === 'number' && Number.isFinite(data.updated_at) && data.updated_at > 0
+              ? data.updated_at < 1e12
+                ? Math.round(data.updated_at * 1000)
+                : Math.round(data.updated_at)
+              : Date.now();
+          const runtimePatch: {
+            running?: boolean;
+            needDecision?: boolean;
+            blockedByCard?: boolean;
+            status?: string;
+            realtimeUpdatedAtMs: number;
+          } = {
+            realtimeUpdatedAtMs: rawUpdated,
+          };
+          if (typeof data?.running === 'boolean') runtimePatch.running = data.running;
+          if (typeof data?.need_decision === 'boolean') {
+            runtimePatch.needDecision = data.need_decision;
+            runtimePatch.blockedByCard = data.need_decision;
+          }
+          if (typeof data?.status === 'string' && data.status.trim()) {
+            runtimePatch.status = data.status.trim();
+          }
+          store.applyRuntimeSnapshot(sid, runtimePatch, {
+            serverBootId: data?.server_boot_id ?? null,
+          });
+          if (
+            typeof data?.need_decision === 'boolean' ||
+            data?.reason === 'session_reply' ||
+            data?.reason === 'session_reply_recorded' ||
+            data?.reason === 'session_card_created' ||
+            data?.reason === 'session_interrupt_reply'
+          ) {
+            store.bumpDecisionInboxVersion();
+          }
+        }
+
         const isTracked = sid === store.activeSessionId || Boolean(store.sessionsById[sid]);
         if (!isTracked) return;
         if (
@@ -332,6 +382,20 @@ export class SessionSyncEngine {
         if (data?.reason !== 'dispatch_updated') {
           store.bumpSessionCallbackSignal(sid);
         }
+      })
+    );
+
+    // 当记录流（无论经 WS 还是 HTTP 轮询）首次将 decision_answer 意图核销落盘时，
+    // 立刻广播跨标签页消退并去重触发单场对账，不再干等 180s 发送响应返回。
+    this.unsubscribers.push(
+      subscribeDecisionAnswerLanded(({ sessionId, intentIds }) => {
+        if (!this.started || !sessionId) return;
+        this.broadcastEvent({
+          type: 'decision_answered',
+          sessionId,
+          excludeClientIntentId: intentIds[0],
+        });
+        this.scheduleDecisionLandedReconcile(sessionId);
       })
     );
 
@@ -617,6 +681,10 @@ export class SessionSyncEngine {
       clearTimeout(timer);
     }
     this.queueReconcileTimers.clear();
+    for (const timer of this.decisionLandedReconcileTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.decisionLandedReconcileTimers.clear();
     if (this.connectReconcileTimer !== null) {
       clearTimeout(this.connectReconcileTimer);
       this.connectReconcileTimer = null;
@@ -662,6 +730,19 @@ export class SessionSyncEngine {
       if (entry.queue.items.length > 0 || entry.optimistic.some(isIntentActive)) {
         urgentSids.add(entry.sessionId);
         continue;
+      }
+      if (
+        entry.queue.blockReason === 'inject_locked' ||
+        entry.runtime.blockReason === 'inject_locked' ||
+        entry.runtime.running === true
+      ) {
+        if (
+          entry.sessionId === store.activeSessionId ||
+          classifyLedgerEntryRetention(entry, store.activeSessionId, today) !== 'evictable'
+        ) {
+          urgentSids.add(entry.sessionId);
+          continue;
+        }
       }
       if (entry.syncState === 'stale') {
         if (classifyLedgerEntryRetention(entry, store.activeSessionId, today) === 'evictable') {
@@ -710,6 +791,17 @@ export class SessionSyncEngine {
       void this.reconcileSessionIds([sid]);
     }, QUEUE_RECONCILE_COALESCE_MS);
     this.queueReconcileTimers.set(sid, timer);
+  }
+
+  private scheduleDecisionLandedReconcile(sessionId: string): void {
+    const sid = sessionId.trim();
+    if (!sid || this.decisionLandedReconcileTimers.has(sid)) return;
+    const timer = setTimeout(() => {
+      this.decisionLandedReconcileTimers.delete(sid);
+      if (!this.started) return;
+      void this.reconcileSessionIds([sid]);
+    }, QUEUE_RECONCILE_COALESCE_MS);
+    this.decisionLandedReconcileTimers.set(sid, timer);
   }
 
   async reconcileHotSessions(): Promise<'ok' | 'offline'> {
@@ -955,6 +1047,7 @@ export class SessionSyncEngine {
               blockReason: delta.runtime.block_reason,
               turnSeq: delta.runtime.turn_seq,
               abortEpoch: delta.runtime.abort_epoch,
+              realtimeUpdatedAtMs: Date.now(),
             },
             {
               turnSeq: delta.watermark?.turn_seq,

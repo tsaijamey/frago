@@ -1702,6 +1702,7 @@ export type {
   DecisionInboxListResponse,
   DecisionInboxMutationResponse,
   DecisionInboxOption,
+  DecisionInboxQueryParams,
   DecisionInboxRisk,
   DecisionInboxSource,
   DecisionInboxStatus,
@@ -1712,14 +1713,11 @@ export type {
 const DECISION_INBOX_UNAVAILABLE = 'Decision inbox API not available in pywebview mode';
 
 export const getDecisionInbox = withMode(
-  (params?: { status?: 'all' | 'pending' | 'snoozed'; source?: 'all' | 'schedule' | 'session' }) =>
-    httpApi.getDecisionInbox(params),
-  async (_params?: {
-    status?: 'all' | 'pending' | 'snoozed';
-    source?: 'all' | 'schedule' | 'session';
-  }): Promise<httpApi.DecisionInboxListResponse> => ({
+  (params?: httpApi.DecisionInboxQueryParams) => httpApi.getDecisionInbox(params),
+  async (_params?: httpApi.DecisionInboxQueryParams): Promise<httpApi.DecisionInboxListResponse> => ({
     items: [],
     counts: { pending: 0, schedule: 0, session: 0, snoozed: 0 },
+    total: 0,
   }),
 );
 

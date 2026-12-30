@@ -9,7 +9,10 @@
 
 import {
   arbitrateWorkbenchNotice,
+  evaluateTrailingDecisionCardState,
+  extractHumanReplyText,
   getIntentLifecycleState,
+  hasDecisionCardBlock,
   isIntentActive,
   reconcileCausalInvariant,
   type CausalReconcileResult,
@@ -17,9 +20,10 @@ import {
   type NoticeArbitrationDecision,
   type OptimisticIntent,
   type OptimisticIntentKind,
+  type SessionLedgerOverlaySlice,
 } from '@/ontology/runtime';
 import type { SessionLedgerEntry } from '@/stores/sessionLedgerStore';
-import type { SendTrail } from '@/hooks/useWorkbenchRecords';
+import { AWAIT_REPLY_CEILING_MS, type SendTrail } from '@/hooks/useWorkbenchRecords';
 
 export interface OutboundEnvelopeProjection {
   id: string;
@@ -31,8 +35,29 @@ export interface OutboundEnvelopeProjection {
   stalled: boolean;
 }
 
-export function selectSendTrails(entry: SessionLedgerEntry | undefined): SendTrail[] {
+function isMainlineAgentActivityKind(kind: string): boolean {
+  return (
+    kind === 'agent.say' ||
+    kind === 'agent.think' ||
+    kind === 'tool.call' ||
+    kind === 'tool.result' ||
+    kind === 'subagent.dispatch' ||
+    kind === 'error'
+  );
+}
+
+/**
+ * 拆解 `settled`（用户发言已落盘）与 `steps.answered`（Agent 已完成回复）的语义混用：
+ * - `settled` 仅代表 `steps.in_the_session`；
+ * - 根据落盘记录之后的后续主线记录派生 `steps.picked_up` 与 `steps.answered`；
+ * - 避免 `user.say` 落盘瞬间提前亮 `✓ Answered` 并导致 `inFlight` 早死。
+ */
+export function selectSendTrails(
+  entry: SessionLedgerEntry | undefined,
+  nowMs = Date.now()
+): SendTrail[] {
   if (!entry || entry.optimistic.length === 0) return [];
+  const records = entry.records.items;
   const trails: SendTrail[] = [];
   for (const it of entry.optimistic) {
     if (it.kind !== 'outbound' && it.kind !== 'decision_answer') continue;
@@ -41,12 +66,90 @@ export function selectSendTrails(entry: SessionLedgerEntry | undefined): SendTra
     const updated = it.updatedAt ?? it.createdAt;
     const steps: SendTrail['steps'] = { on_its_way: it.createdAt };
     let midTurn = false;
+    let expired: boolean | undefined;
     if (state === 'accepted_queued') {
       midTurn = true;
       steps.queued = updated;
     } else if (state === 'settled') {
-      steps.in_the_session = updated;
-      steps.answered = updated;
+      let landedSeq = it.baselineRecordMaxSeq ?? 0;
+      let landedTs = updated;
+      if (it.recordId && records.length > 0) {
+        const landedRec = records.find((r) => r.id === it.recordId);
+        if (landedRec) {
+          landedSeq = landedRec.seq;
+          if (typeof landedRec.ts === 'number' && landedRec.ts > 0) {
+            landedTs = Math.max(it.createdAt, landedRec.ts);
+          }
+        }
+      }
+      steps.in_the_session = landedTs;
+
+      let firstActivityTs: number | null = null;
+      let lastTerminalTs: number | null = null;
+      let hasActivityAfterTerminal = false;
+      let hasNextHumanTurn = false;
+
+      for (const r of records) {
+        if (r.agent_path.length > 0 || r.seq <= landedSeq) continue;
+        if (extractHumanReplyText(r) !== null) {
+          hasNextHumanTurn = true;
+          break;
+        }
+        if (isMainlineAgentActivityKind(r.kind) && firstActivityTs === null) {
+          firstActivityTs = r.ts;
+        }
+        if (r.kind === 'agent.say') {
+          const text = typeof r.payload.text === 'string' ? r.payload.text.trim() : '';
+          if (text.length > 0 || hasDecisionCardBlock(r)) {
+            lastTerminalTs = r.ts;
+            hasActivityAfterTerminal = false;
+          }
+        } else if (
+          r.kind === 'tool.result' &&
+          r.payload.status !== 'error' &&
+          hasDecisionCardBlock(r)
+        ) {
+          lastTerminalTs = r.ts;
+          hasActivityAfterTerminal = false;
+        } else if (r.kind === 'error' || r.kind === 'interrupt') {
+          lastTerminalTs = r.ts;
+          hasActivityAfterTerminal = false;
+        } else if (
+          r.kind === 'tool.call' ||
+          r.kind === 'agent.think' ||
+          r.kind === 'subagent.dispatch'
+        ) {
+          hasActivityAfterTerminal = true;
+        }
+      }
+
+      if (firstActivityTs !== null) {
+        steps.picked_up = Math.max(landedTs, firstActivityTs);
+      }
+
+      if (hasNextHumanTurn) {
+        steps.answered = Math.max(
+          steps.picked_up ?? landedTs,
+          lastTerminalTs ?? landedTs
+        );
+      } else if (
+        lastTerminalTs !== null &&
+        (!hasActivityAfterTerminal || entry.runtime.running === false)
+      ) {
+        steps.answered = Math.max(steps.picked_up ?? landedTs, lastTerminalTs);
+      } else if (
+        entry.runtime.running === false &&
+        (entry.runtime.sessionStopped === true ||
+          (nowMs - updated > AWAIT_REPLY_CEILING_MS && firstActivityTs === null))
+      ) {
+        expired = true;
+      } else if (
+        entry.runtime.running !== true &&
+        nowMs - updated > AWAIT_REPLY_CEILING_MS &&
+        firstActivityTs === null
+      ) {
+        expired = true;
+      }
     } else if (state === 'failed') {
       steps.failed = updated;
     }
@@ -57,6 +160,7 @@ export function selectSendTrails(entry: SessionLedgerEntry | undefined): SendTra
       recordId: it.recordId ?? null,
       midTurn,
       steps,
+      ...(expired ? { expired: true } : {}),
     });
   }
   return trails;
@@ -281,6 +385,169 @@ export function createStableOptimisticIntentsMapSelector(): (
     if (matchedCount === 0) {
       if (prevKeyCount === 0) return prevMap;
       prevMap = EMPTY_OPTIMISTIC_INTENTS_MAP;
+      prevKeyCount = 0;
+      return prevMap;
+    }
+
+    if (same && matchedCount === prevKeyCount) {
+      return prevMap;
+    }
+
+    prevMap = draft!;
+    prevKeyCount = matchedCount;
+    return prevMap;
+  };
+}
+
+const EMPTY_REALTIME_OVERLAYS_MAP: Readonly<Record<string, SessionLedgerOverlaySlice>> =
+  Object.freeze({});
+
+interface CachedRealtimeOverlayEntry {
+  optRef: readonly OptimisticIntent[] | null;
+  rtRunning: boolean | undefined;
+  rtNeedDecision: boolean | undefined;
+  rtStatus: string | undefined;
+  rtTs: number | undefined;
+  hasFullTailAnswered: boolean;
+  hasFullTailUnanswered: boolean;
+  answeredIdsKey: string;
+  lastReplyTs: number;
+  slice: SessionLedgerOverlaySlice;
+}
+
+/**
+ * 静默吸收门控（Stability Gate）for 全站统一实时状态投影：
+ * 合并 `optimistic`、`runtime`（来自 reconcile / session_updated）与 `full_tail` 流内已答硬护栏；
+ * 仅当相关实时信号实际变更时返回新映射，高频记录流心跳下引用严格恒等（===）。
+ */
+export function createStableRealtimeOverlaysMapSelector(): (
+  sessionsById: Record<string, SessionLedgerEntry>
+) => Readonly<Record<string, SessionLedgerOverlaySlice>> {
+  let prevMap: Readonly<Record<string, SessionLedgerOverlaySlice>> = EMPTY_REALTIME_OVERLAYS_MAP;
+  let prevKeyCount = 0;
+  let cacheBySid: Record<string, CachedRealtimeOverlayEntry> = {};
+
+  return (
+    sessionsById: Record<string, SessionLedgerEntry>
+  ): Readonly<Record<string, SessionLedgerOverlaySlice>> => {
+    let matchedCount = 0;
+    let same = true;
+    let draft: Record<string, SessionLedgerOverlaySlice> | null = null;
+    const nextCache: Record<string, CachedRealtimeOverlayEntry> = {};
+
+    for (const [sid, entry] of Object.entries(sessionsById)) {
+      if (!entry) continue;
+
+      let hasRelevantOpt = false;
+      const opt = entry.optimistic;
+      if (opt && opt.length > 0) {
+        for (let i = 0; i < opt.length; i += 1) {
+          const k = opt[i].kind;
+          if (k === 'decision_answer' || k === 'outbound') {
+            hasRelevantOpt = true;
+            break;
+          }
+        }
+      }
+
+      const rt = entry.runtime;
+      const rtTs =
+        typeof rt?.realtimeUpdatedAtMs === 'number' && rt.realtimeUpdatedAtMs > 0
+          ? rt.realtimeUpdatedAtMs
+          : undefined;
+      const hasRealtimeRt = rtTs !== undefined;
+
+      const isFullTail =
+        Boolean(entry.records.loaded) &&
+        entry.records.windowKind === 'full_tail' &&
+        entry.records.items.length > 0;
+      let hasFullTailAnswered = false;
+      let hasFullTailUnanswered = false;
+      let answeredIdsKey = '';
+      let lastReplyTs = 0;
+      if (isFullTail) {
+        const evalRes = evaluateTrailingDecisionCardState(entry.records.items, 'full_tail');
+        hasFullTailAnswered = evalRes.answeredAfterCard;
+        hasFullTailUnanswered = evalRes.hasTrailingUnansweredCard;
+        answeredIdsKey = evalRes.answeredCardRecordIds.join(',');
+        lastReplyTs = evalRes.lastHumanReplyTsMs;
+      }
+      const hasRelevantRecords = isFullTail && hasFullTailAnswered && !hasFullTailUnanswered;
+
+      if (!hasRelevantOpt && !hasRealtimeRt && !hasRelevantRecords) {
+        continue;
+      }
+
+      matchedCount += 1;
+      const optRef = hasRelevantOpt ? opt : null;
+      const prevCached = cacheBySid[sid];
+
+      let slice: SessionLedgerOverlaySlice;
+      if (
+        prevCached &&
+        prevCached.optRef === optRef &&
+        prevCached.rtRunning === rt?.running &&
+        prevCached.rtNeedDecision === rt?.needDecision &&
+        prevCached.rtStatus === rt?.status &&
+        prevCached.rtTs === rtTs &&
+        prevCached.hasFullTailAnswered === hasFullTailAnswered &&
+        prevCached.hasFullTailUnanswered === hasFullTailUnanswered &&
+        prevCached.answeredIdsKey === answeredIdsKey &&
+        prevCached.lastReplyTs === lastReplyTs
+      ) {
+        slice = prevCached.slice;
+        nextCache[sid] = prevCached;
+      } else {
+        slice = {
+          ...(optRef ? { optimistic: optRef } : {}),
+          ...(hasRealtimeRt
+            ? {
+                runtime: {
+                  running: rt.running,
+                  needDecision: rt.needDecision,
+                  blockedByCard: rt.blockedByCard,
+                  status: rt.status,
+                  hasRunningWorker: rt.hasRunningWorker,
+                  realtimeUpdatedAtMs: rtTs,
+                },
+              }
+            : {}),
+          ...(hasRelevantRecords
+            ? {
+                records: {
+                  items: entry.records.items,
+                  loaded: true,
+                  windowKind: 'full_tail',
+                },
+              }
+            : {}),
+        };
+        nextCache[sid] = {
+          optRef,
+          rtRunning: rt?.running,
+          rtNeedDecision: rt?.needDecision,
+          rtStatus: rt?.status,
+          rtTs,
+          hasFullTailAnswered,
+          hasFullTailUnanswered,
+          answeredIdsKey,
+          lastReplyTs,
+          slice,
+        };
+      }
+
+      if (same && prevMap[sid] !== slice) {
+        same = false;
+      }
+      if (!draft) draft = {};
+      draft[sid] = slice;
+    }
+
+    cacheBySid = nextCache;
+
+    if (matchedCount === 0) {
+      if (prevKeyCount === 0) return prevMap;
+      prevMap = EMPTY_REALTIME_OVERLAYS_MAP;
       prevKeyCount = 0;
       return prevMap;
     }

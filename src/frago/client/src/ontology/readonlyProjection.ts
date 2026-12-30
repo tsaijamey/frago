@@ -2529,3 +2529,181 @@ export function isRecoverableRecipeDetailLoadError(
 ): boolean {
   return kind === 'timeout' || kind === 'server_unreachable' || kind === 'load_failed';
 }
+
+/* ============================================================================
+ * RightAsidePendingDecisionsProjection (PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2)
+ *
+ * WebUI 2.0 L3 右侧顶部「待确认决策卡」公共区只读投影（纯函数、零副作用）：
+ * - 锚定后端真源 src/frago/ontology/frago.json#DecisionInboxItem，绝不扩张 +R 实体；
+ * - 严格过滤可进入对应对话会话的未答交互卡（排除 snoozed 与无会话 schedule 提案）；
+ * - 客户端零抖动执行：按 session_id 去重（保最早卡）→ 过滤本地实时已答/运行态消退 →
+ *   排除 currentSessionId → 按 (card_created_at, proposal_id) 严格最老升序 → 截取前 3 条；
+ * - 其余为 0 时返回 totalOthers = 0 与空 visibleItems，由展示层整块隐藏零占位。
+ * ============================================================================ */
+
+export const DECISION_INBOX_SCOPES = ['all', 'navigable_sessions'] as const;
+export type DecisionInboxScope = (typeof DECISION_INBOX_SCOPES)[number];
+
+export const DECISION_INBOX_SORT_MODES = ['updated_desc', 'oldest_first'] as const;
+export type DecisionInboxSortMode = (typeof DECISION_INBOX_SORT_MODES)[number];
+
+export const RIGHT_ASIDE_DECISIONS_MAX_VISIBLE = 3;
+export const RIGHT_ASIDE_DECISIONS_WINDOW_DAYS = 7;
+
+export const RIGHT_ASIDE_DECISIONS_PROJECTION_FIELDS = [
+  'proposal_id',
+  'session_id',
+  'session_title',
+  'title',
+  'card_created_at',
+  'card_record_id',
+  'card_record_ids',
+  'pending_card_count',
+  'is_navigable_session',
+  'employee_id',
+  'employee_name',
+  'employee_color',
+  'employee_avatar',
+  'work_source',
+  'channel_label',
+] as const;
+
+export const RIGHT_ASIDE_DECISIONS_REALTIME_EVENTS = [
+  'decision_inbox_update',
+  'session_updated',
+] as const;
+
+export interface RightAsideDecisionItemLike {
+  proposal_id: string;
+  source?: string | null;
+  status?: string | null;
+  session_id?: string | null;
+  session_title?: string | null;
+  title?: string | null;
+  summary?: string | null;
+  why?: string | null;
+  card_created_at?: number | null;
+  created_at?: number | null;
+  updated_at?: number | null;
+  card_record_id?: string | null;
+  card_record_ids?: readonly string[] | null;
+  pending_card_count?: number | null;
+  is_navigable_session?: boolean | null;
+  employee_id?: string | null;
+  employee_name?: string | null;
+  employee_color?: string | null;
+  employee_avatar?: unknown;
+  work_source?: string | null;
+  channel_label?: string | null;
+}
+
+export interface RightAsidePendingDecisionsProjectionResult<
+  T extends RightAsideDecisionItemLike = RightAsideDecisionItemLike,
+> {
+  /** 全站未消退的可进会话待确认总数（含 currentSessionId）。 */
+  totalGlobalPending: number;
+  /** 排除 currentSessionId 后的其余待确认总数（区头胶囊口径）。 */
+  totalOthers: number;
+  /** 按最老升序截取的可见条目（最多 maxVisible 条，默认 3 条）。 */
+  visibleItems: T[];
+  /** 其余待确认超出可见上限的溢出条数（totalOthers > maxVisible 时 > 0）。 */
+  overflowCount: number;
+  /** 排除 currentSessionId 后的完整有序队列（便于自动递补核验）。 */
+  allOthers: T[];
+}
+
+export function normalizeEpochSeconds(ts: number | null | undefined): number {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return 0;
+  return ts > 1e12 ? ts / 1000 : ts;
+}
+
+export function resolveDecisionCardCreatedAtSec(
+  item: Pick<RightAsideDecisionItemLike, 'card_created_at' | 'created_at' | 'updated_at'>
+): number {
+  const cardTs = normalizeEpochSeconds(item.card_created_at);
+  if (cardTs > 0) return cardTs;
+  const createdTs = normalizeEpochSeconds(item.created_at);
+  if (createdTs > 0) return createdTs;
+  return normalizeEpochSeconds(item.updated_at);
+}
+
+export function resolveDecisionCardCreatedAtMs(
+  item: Pick<RightAsideDecisionItemLike, 'card_created_at' | 'created_at' | 'updated_at'>
+): number {
+  const sec = resolveDecisionCardCreatedAtSec(item);
+  return sec > 0 ? Math.round(sec * 1000) : 0;
+}
+
+export function isNavigablePendingDecisionItem(item: RightAsideDecisionItemLike): boolean {
+  if (!item || typeof item !== 'object') return false;
+  if (item.status !== 'pending') return false;
+  const sid = typeof item.session_id === 'string' ? item.session_id.trim() : '';
+  if (!sid) return false;
+  if (item.source === 'schedule') return false;
+  if (item.is_navigable_session === false) return false;
+  return true;
+}
+
+function compareDecisionItemsOldestFirst(
+  a: RightAsideDecisionItemLike,
+  b: RightAsideDecisionItemLike
+): number {
+  const tsDiff = resolveDecisionCardCreatedAtSec(a) - resolveDecisionCardCreatedAtSec(b);
+  if (tsDiff !== 0) return tsDiff;
+  return (a.proposal_id || '').localeCompare(b.proposal_id || '');
+}
+
+/**
+ * WebUI 2.0 L3 右侧顶部「待确认决策卡」公共区纯函数只读投影。
+ */
+export function projectRightAsidePendingDecisions<T extends RightAsideDecisionItemLike>(
+  items: readonly T[],
+  options?: {
+    currentSessionId?: string | null;
+    isItemCleared?: (item: T) => boolean;
+    maxVisible?: number;
+  }
+): RightAsidePendingDecisionsProjectionResult<T> {
+  const currentSid = (options?.currentSessionId ?? '').trim();
+  const maxVisible = Math.max(
+    1,
+    Math.floor(options?.maxVisible ?? RIGHT_ASIDE_DECISIONS_MAX_VISIBLE)
+  );
+  const isItemCleared = options?.isItemCleared;
+
+  // 1. 收录可进会话待决卡，并按 session_id 去重（同会话多条锚定最早 card_created_at）
+  const dedupBySession = new Map<string, T>();
+  for (const item of items) {
+    if (!isNavigablePendingDecisionItem(item)) continue;
+    const sid = (item.session_id ?? '').trim();
+    if (!sid) continue;
+    const prev = dedupBySession.get(sid);
+    if (!prev || compareDecisionItemsOldestFirst(item, prev) < 0) {
+      dedupBySession.set(sid, item);
+    }
+  }
+
+  // 2. 过滤本地已答 / 实时态已消退的会话
+  const activeGlobal: T[] = [];
+  for (const item of dedupBySession.values()) {
+    if (isItemCleared?.(item)) continue;
+    activeGlobal.push(item);
+  }
+
+  // 3. 排除当前正在查看的会话，按 (card_created_at, proposal_id) 严格升序排列并截取前 3 条
+  const others = activeGlobal
+    .filter((item) => {
+      const sid = (item.session_id ?? '').trim();
+      return !currentSid || sid !== currentSid;
+    })
+    .sort(compareDecisionItemsOldestFirst);
+
+  const visibleItems = others.slice(0, maxVisible);
+  return {
+    totalGlobalPending: activeGlobal.length,
+    totalOthers: others.length,
+    visibleItems,
+    overflowCount: Math.max(0, others.length - visibleItems.length),
+    allOthers: others,
+  };
+}

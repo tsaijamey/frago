@@ -431,8 +431,16 @@ export function useEmployeeModalQueue({
       // 与 L1 统一状态层同源校验：若该会话在轻本体中存在活跃或收敛保护窗内的作答/发信意图，或队列中已有【answer】，跳过重复弹窗
       const ledgerEntry = useSessionLedgerStore.getState().sessionsById[s.session_id];
       const snapTs = Math.max(s.last_active_at || 0, s.last_reply_at || 0);
+      const rtTs = ledgerEntry?.runtime.realtimeUpdatedAtMs ?? 0;
+      const clearedByRealtime =
+        rtTs > 0 &&
+        rtTs >= snapTs &&
+        (ledgerEntry?.runtime.running === true || ledgerEntry?.runtime.needDecision === false);
       const alreadyAnsweredInLedger = Boolean(
-        hasOptimisticRunningProjection(ledgerEntry?.optimistic, snapTs) ||
+        clearedByRealtime ||
+          hasOptimisticRunningProjection(ledgerEntry?.optimistic, snapTs, Date.now(), undefined, {
+            needDecision: s.need_decision,
+          }) ||
           ledgerEntry?.queue.items.some(
             (q) => typeof q.text === 'string' && isCardAnswer(q.text.trimStart())
           )

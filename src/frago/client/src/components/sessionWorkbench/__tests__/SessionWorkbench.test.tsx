@@ -2021,6 +2021,7 @@ describe('SessionRail 左栏', () => {
     const inboxStub: DecisionInboxHookState = {
       items: [],
       counts: { pending: 0, schedule: 0, session: 0, snoozed: 0 },
+      total: 0,
       loading: false,
       mutatingId: null,
       error: null,
@@ -2360,6 +2361,7 @@ describe('SessionRail 左栏', () => {
     const inboxStub: DecisionInboxHookState = {
       items: [],
       counts: { pending: 1, schedule: 0, session: 1, snoozed: 0 },
+      total: 0,
       loading: false,
       mutatingId: null,
       error: null,

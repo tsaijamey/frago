@@ -63,8 +63,9 @@ const mockObserverBySid = vi.hoisted(
       string,
       {
         status: string;
+        anchor?: string;
         phase_goal?: string;
-        tail?: { text: string };
+        tail?: { text: string; kind?: string };
         happened?: string[];
       }
     >
@@ -322,13 +323,15 @@ afterEach(() => {
 });
 
 describe('WebUI 2.0 L3 划选浮动按钮四件套与 Portal 隔离', () => {
-  it('在对话正文划选松手后，浮标通过 Portal 挂载到 document.body（脱离 .v2-l3-main），右侧观察者摘要卡不触发浮标', async () => {
+  it('在对话正文划选松手后，浮标通过 Portal 挂载到 document.body（脱离 .v2-l3-main），右侧伴随栏移除摘要卡且划选不触发浮标，主区进展页签补通同源观察者', async () => {
     mockRecordsBySid[MAIN_SID] = [
       makeSay(MAIN_SID, 'r1', '第一条核心结论需要进一步核验，详见正文说明。'),
     ];
     mockObserverBySid[MAIN_SID] = {
       status: 'active',
-      phase_goal: '右侧观察者摘要卡片上的文字不应弹出划选按钮',
+      anchor: '主对话区进展页签应消费同源旁路观察者阶段目标',
+      phase_goal: '主对话区进展页签应消费同源旁路观察者阶段目标',
+      tail: { kind: 'now', text: '正在校验单路观察者透传' },
     };
 
     render(
@@ -346,16 +349,19 @@ describe('WebUI 2.0 L3 划选浮动按钮四件套与 Portal 隔离', () => {
     stubStreamRects();
     const l3Main = screen.getByTestId('v2-l3-main');
 
-    // 1. 在右侧观察者摘要卡划选：严禁弹出划选浮标
-    const observerCard = screen.getByTestId('v2-l3-observer-card');
-    const obsText = findTextNodeContaining(observerCard, '右侧观察者摘要卡片');
+    // 1. 右侧不再显示冲突的「Summary / 摘要」观察者卡片
+    expect(screen.queryByTestId('v2-l3-observer-card')).toBeNull();
+
+    // 2. 在右侧伴随栏（文件卡）划选：严禁弹出划选浮标
+    const filesCard = screen.getByTestId('v2-l3-files-card');
+    const asideText = findTextNodeContaining(filesCard, '本场尚未改动文件');
     await act(async () => {
-      selectTextNode(obsText, 0, 8);
+      selectTextNode(asideText, 0, 6);
       await new Promise((r) => setTimeout(r, 15));
     });
     expect(screen.queryByTestId('selection-quote')).toBeNull();
 
-    // 2. 在对话正文划选：浮标出现且直接挂在 document.body，不在 .v2-l3-main 玻璃容器内
+    // 3. 在对话正文划选：浮标出现且直接挂在 document.body，不在 .v2-l3-main 玻璃容器内
     const bodyText = findTextNodeContaining(l3Main, '第一条核心结论需要进一步核验');
     await act(async () => {
       selectTextNode(bodyText, 0, 12);
@@ -370,6 +376,13 @@ describe('WebUI 2.0 L3 划选浮动按钮四件套与 Portal 隔离', () => {
     expect(screen.getByTestId('selection-stack-btn')).toBeTruthy();
     expect(screen.getByTestId('selection-branch-btn')).toBeTruthy();
     expect(screen.queryByTestId('selection-preview-btn')).toBeNull();
+
+    // 4. 切换主对话区顶部「进展」页签：完整呈现单路同源旁路观察者阶段目标
+    const progressBtn = screen.getByTestId('lens-watcher');
+    await act(async () => {
+      fireEvent.click(progressBtn);
+    });
+    expect(l3Main.textContent).toContain('主对话区进展页签应消费同源旁路观察者阶段目标');
   });
 
   it('划选真实文件路径时浮现第 4 颗预览按钮，点击就地打开 Portal 版 FileViewer（脱离 .v2-l3-main）', async () => {

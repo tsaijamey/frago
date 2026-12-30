@@ -1610,7 +1610,12 @@ export interface RecordStreamProps {
   /** 本页本次发出的每一句话的进度。按 `recordId` 挂到对应气泡下面。 */
   trails?: SendTrail[];
   /** 滚到这条记录（输入区「Show」或异常中断「定位中断点」）。`at` 让同一条连点两次也各算一次。 */
-  scrollTarget?: { recordId: string; at: number } | null;
+  scrollTarget?: {
+    recordId: string;
+    at: number;
+    /** 来自右侧待确认决策公共区跳转：自动切回对话页签并定位高亮未答决策卡。 */
+    highlightDecisionCard?: boolean;
+  } | null;
   /** 当前会话工具异常中断点的 `tool.call` 记录 ID（存在时自动展开对应工具框并标红）。 */
   abortedToolCallId?: string | null;
   /** 点击「定位中断点」的递增序号，用于强制展开对应工具框并触发短暂红框高亮。 */
@@ -3481,12 +3486,15 @@ export default function RecordStream({
     }
   }, [awaitingAgent, scrollToBottom]);
 
-  // 输入区「Show」或异常中断「定位中断点」：滚到目标记录。若当前镜头看不到该记录，自动切至能看见它的镜头。
+  // 输入区「Show」、异常中断「定位中断点」或右侧待确认决策卡点击跳转：滚到目标记录并高亮未答决策卡。
   const scrollAt = scrollTarget?.at ?? 0;
   const scrollId = scrollTarget?.recordId ?? '';
+  const highlightDecisionCard = Boolean(scrollTarget?.highlightDecisionCard);
+  const handledScrollAtRef = useRef(0);
   useEffect(() => {
-    if (!scrollAt || !scrollId) return;
-    // 人正开着文件那一档：先把记录流露出来，下一拍再滚（这条效应盯着 filesOpen）。
+    if (!scrollAt || handledScrollAtRef.current === scrollAt) return;
+    if (!scrollId && !highlightDecisionCard) return;
+    // 人正开着文件、终端或进展页签：先切回对话记录流，下一拍再滚。
     if (filesOpen) {
       onFilesOpenChange?.(false);
       return;
@@ -3499,6 +3507,82 @@ export default function RecordStream({
       setWatcherOpen(false);
       return;
     }
+    if (highlightDecisionCard) {
+      if (lens !== 'talk') {
+        setLens('talk');
+        return;
+      }
+      const root = scrollRef.current;
+      if (!root) return;
+      let targetEl: HTMLElement | null = null;
+      let cardEl: HTMLElement | null = null;
+      if (scrollId) {
+        const recEl = root.querySelector<HTMLElement>(
+          `[data-record-id="${CSS.escape(scrollId)}"]`
+        );
+        if (recEl) {
+          targetEl = recEl;
+          cardEl = recEl.querySelector<HTMLElement>('.dcard, [data-testid="decision-card"]');
+        }
+      }
+      if (!cardEl) {
+        const pendingCards = root.querySelectorAll<HTMLElement>('.dcard.is-pending');
+        if (pendingCards.length > 0) {
+          cardEl = pendingCards[0];
+        } else {
+          const allCards = root.querySelectorAll<HTMLElement>('[data-testid="decision-card"]');
+          if (allCards.length > 0) {
+            cardEl = allCards[allCards.length - 1];
+          }
+        }
+      }
+      const scrollNode = cardEl ?? targetEl;
+      if (!scrollNode) return;
+      handledScrollAtRef.current = scrollAt;
+      stopPinnedRecordId.current = null;
+      pendingSessionLanding.current = false;
+      programmaticUntil.current = Date.now() + PROGRAMMATIC_MS.smooth;
+      followArmed.current = false;
+      scrollNode.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
+      const flashedNodes = new Set<HTMLElement>();
+      const applyJumpHighlight = (node: HTMLElement | null) => {
+        if (!node || flashedNodes.has(node)) return;
+        flashedNodes.add(node);
+        node.classList.remove('is-jumped', 'flash-focus');
+        void node.offsetWidth;
+        node.classList.add('is-jumped', 'flash-focus');
+      };
+      applyJumpHighlight(cardEl ?? scrollNode);
+      // Markdown answer-needed-by-human 卡片需要异步 loadYaml() 后才挂出 [data-testid="decision-card"]，
+      // 当首帧仅命中外层记录节点时，监听短窗挂载并在卡片出现后即时贴上高亮并居中。
+      let observer: MutationObserver | null = null;
+      if (!cardEl && targetEl && typeof MutationObserver === 'function') {
+        observer = new MutationObserver(() => {
+          const lateCard = targetEl.querySelector<HTMLElement>(
+            '.dcard, [data-testid="decision-card"]'
+          );
+          if (lateCard) {
+            applyJumpHighlight(lateCard);
+            lateCard.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
+            observer?.disconnect();
+            observer = null;
+          }
+        });
+        observer.observe(targetEl, { childList: true, subtree: true });
+      }
+      const timer = window.setTimeout(() => {
+        observer?.disconnect();
+        observer = null;
+        for (const node of flashedNodes) {
+          node.classList.remove('is-jumped', 'flash-focus');
+        }
+      }, 2400);
+      return () => {
+        observer?.disconnect();
+        window.clearTimeout(timer);
+      };
+    }
+
     if (!visible.some((r) => r.id === scrollId)) {
       const rawTarget = resolved.find((r) => r.id === scrollId);
       const needsAll = rawTarget ? !isTalkBubbleRecord(rawTarget) : false;
@@ -3512,6 +3596,7 @@ export default function RecordStream({
       `[data-record-id="${CSS.escape(scrollId)}"]`
     );
     if (!el) return;
+    handledScrollAtRef.current = scrollAt;
     stopPinnedRecordId.current = null;
     pendingSessionLanding.current = false;
     programmaticUntil.current = Date.now() + PROGRAMMATIC_MS.smooth;
@@ -3524,9 +3609,20 @@ export default function RecordStream({
       }, 2200);
       return () => window.clearTimeout(timer);
     }
-    // 只在点下去那一刻滚一次；镜头换完再来一趟由 lens 变化带起
+    // 只在点下去那一刻滚一次；镜头换完或记录加载完再来一趟
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scrollAt, scrollId, lens, filesOpen, terminalOpen, watcherOpen, abortedToolCallId]);
+  }, [
+    scrollAt,
+    scrollId,
+    highlightDecisionCard,
+    lens,
+    filesOpen,
+    terminalOpen,
+    watcherOpen,
+    abortedToolCallId,
+    visible.length,
+    loading,
+  ]);
 
   /**
    * 标注着色。记录、镜头、标注任何一样变了都重涂一遍：记录流是 React 画的，一换镜头

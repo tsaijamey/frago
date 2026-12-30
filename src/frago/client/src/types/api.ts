@@ -1990,7 +1990,7 @@ export interface SessionChildrenResponse {
 // 统一待拍板收件箱（Decision Inbox / PM-RELEASE-20261124-TODO-TOP2-1）
 // ============================================================
 
-export type DecisionInboxSource = 'schedule' | 'session';
+export type DecisionInboxSource = 'schedule' | 'session' | 'channel_card';
 export type DecisionInboxActionType =
   | 'single-choice'
   | 'multi-choice'
@@ -2044,9 +2044,17 @@ export interface DecisionInboxItem {
   employee_id: string | null;
   employee_name: string | null;
   employee_color: string | null;
+  employee_avatar?: EmployeeAvatarResolved | null;
+  work_source?: string | null;
+  channel_label?: string | null;
   status: DecisionInboxStatus;
   ttl_hours: number | null;
   created_at: number;
+  card_created_at?: number;
+  card_record_id?: string | null;
+  card_record_ids?: string[];
+  pending_card_count?: number;
+  is_navigable_session?: boolean;
   updated_at: number;
   last_seen_at: number;
   expires_at: number | null;
@@ -2054,6 +2062,16 @@ export interface DecisionInboxItem {
   last_reversible_from_state: string | null;
   resolution: Record<string, unknown> | null;
   schedule_notified_at?: number | null;
+}
+
+export interface DecisionInboxQueryParams {
+  status?: 'all' | 'pending' | 'snoozed';
+  source?: 'all' | 'schedule' | 'session';
+  scope?: 'all' | 'navigable_sessions';
+  sort?: 'updated_desc' | 'oldest_first';
+  exclude_session_id?: string;
+  limit?: number;
+  window_days?: number;
 }
 
 export interface DecisionInboxCounts {
@@ -2066,6 +2084,7 @@ export interface DecisionInboxCounts {
 export interface DecisionInboxListResponse {
   items: DecisionInboxItem[];
   counts: DecisionInboxCounts;
+  total?: number;
 }
 
 export interface DecisionInboxMutationResponse {

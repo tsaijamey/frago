@@ -11,7 +11,19 @@ import {
   CLIENT_ONTOLOGY_SCHEMA,
   ACTIVE_DISPATCH_RUN_STATES,
   CHANNEL_ROLLOVER_KINDS,
+  DECISION_INBOX_SCOPES,
+  DECISION_INBOX_SORT_MODES,
   DISPATCH_EXECUTION_OUTCOMES,
+  OPTIMISTIC_ANSWERED_CARD_GUARD_MS,
+  RIGHT_ASIDE_DECISIONS_MAX_VISIBLE,
+  RIGHT_ASIDE_DECISIONS_PROJECTION_FIELDS,
+  RIGHT_ASIDE_DECISIONS_REALTIME_EVENTS,
+  RIGHT_ASIDE_DECISIONS_WINDOW_DAYS,
+  evaluateTrailingDecisionCardState,
+  isDecisionItemClearedByOverlay,
+  projectRightAsidePendingDecisions,
+  projectSessionWithRealtimeOverlay,
+  projectSessionsWithRealtimeOverlay,
   WHISPER_CHANNEL_ROLES,
   WHISPER_CHANNEL_STATES,
   WHISPER_EXTENDED_PUBLIC_FIELDS,
@@ -174,10 +186,10 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.8.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表含 ServerlessGistChannelProjection 与 RemoteAssistSessionProjection 并通过全部自省与零密钥剥离验证', () => {
-    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.8.0');
+  it('v2.9.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表含 RightAsidePendingDecisionsProjection 并通过全部自省与零密钥剥离验证', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.9.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
-      'PM-RELEASE-20261228-SOCIAL-ASSIST-1',
+      'PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2',
     );
     expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('dispatch_rev');
     expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
@@ -192,6 +204,40 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       'ChannelSessionRolloverProjection',
       'ServerlessGistChannelProjection',
       'RemoteAssistSessionProjection',
+      'RightAsidePendingDecisionsProjection',
+    ]);
+
+    const rightAsideProjSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'RightAsidePendingDecisionsProjection',
+    ) as
+      | {
+          authority_source?: string;
+          release_ref?: string;
+          allowed_scopes?: string[];
+          allowed_sort_modes?: string[];
+          max_visible_items?: number;
+          default_session_window_days?: number;
+          projection_fields?: string[];
+          realtime_events?: string[];
+        }
+      | undefined;
+    expect(rightAsideProjSchema?.authority_source).toBe(
+      'src/frago/ontology/frago.json#DecisionInboxItem',
+    );
+    expect(rightAsideProjSchema?.release_ref).toBe(
+      'PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2',
+    );
+    expect(rightAsideProjSchema?.allowed_scopes).toEqual([...DECISION_INBOX_SCOPES]);
+    expect(rightAsideProjSchema?.allowed_sort_modes).toEqual([...DECISION_INBOX_SORT_MODES]);
+    expect(rightAsideProjSchema?.max_visible_items).toBe(RIGHT_ASIDE_DECISIONS_MAX_VISIBLE);
+    expect(rightAsideProjSchema?.default_session_window_days).toBe(
+      RIGHT_ASIDE_DECISIONS_WINDOW_DAYS,
+    );
+    expect(rightAsideProjSchema?.projection_fields).toEqual([
+      ...RIGHT_ASIDE_DECISIONS_PROJECTION_FIELDS,
+    ]);
+    expect(rightAsideProjSchema?.realtime_events).toEqual([
+      ...RIGHT_ASIDE_DECISIONS_REALTIME_EVENTS,
     ]);
 
     const whisperProjSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
@@ -2062,5 +2108,265 @@ describe('Gate 1–3：ChannelSessionRolloverProjection（事项 B 消息通道�
     expect(layout.supersededIds.has('d1')).toBe(true);
     expect(layout.supersededIds.has('cross-desk')).toBe(false);
     expect(layout.supersededBelowOf.get('cross-desk')).toBeUndefined();
+  });
+
+  it('PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2：右侧待确认决策公共区只读投影（排除 current、去重、最老前三排序、递补与空态收起）', () => {
+    const items = [
+      {
+        proposal_id: 'session:s-4',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-4',
+        title: '第四老问题',
+        card_created_at: 1_798_500_400,
+        card_record_id: 'rec-4',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'session:s-1',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-1',
+        title: '最老问题',
+        card_created_at: 1_798_500_100,
+        card_record_id: 'rec-1',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'dec_dup_channel',
+        source: 'channel_card',
+        status: 'pending',
+        session_id: 's-1',
+        title: '同会话更晚的重复渠道卡（应去重丢弃）',
+        card_created_at: 1_798_500_150,
+        card_record_id: 'rec-1b',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'session:s-cur',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-cur',
+        title: '当前会话待拍板',
+        card_created_at: 1_798_500_050,
+        card_record_id: 'rec-cur',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'session:s-3',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-3',
+        title: '第三老问题',
+        card_created_at: 1_798_500_300,
+        card_record_id: 'rec-3',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'session:s-2',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-2',
+        title: '第二老问题',
+        card_created_at: 1_798_500_200,
+        card_record_id: 'rec-2',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'dec_sched',
+        source: 'schedule',
+        status: 'pending',
+        session_id: 's-sched',
+        title: '定时提案不应入公共区',
+        card_created_at: 1_798_500_010,
+        is_navigable_session: false,
+      },
+      {
+        proposal_id: 'session:s-snoozed',
+        source: 'session',
+        status: 'snoozed',
+        session_id: 's-snoozed',
+        title: '已搁置不应入公共区',
+        card_created_at: 1_798_500_020,
+        is_navigable_session: true,
+      },
+    ];
+
+    // 1. 排除 currentSessionId 后其余 4 条 -> 严格最老升序截取前 3，overflowCount = 1
+    const overflow = projectRightAsidePendingDecisions(items, { currentSessionId: 's-cur' });
+    expect(overflow.totalGlobalPending).toBe(5);
+    expect(overflow.totalOthers).toBe(4);
+    expect(overflow.overflowCount).toBe(1);
+    expect(overflow.visibleItems.map((i) => i.session_id)).toEqual(['s-1', 's-2', 's-3']);
+
+    // 2. s-1 本地即时消退后，s-4 自动递补进前 3 且无溢出
+    const afterClear = projectRightAsidePendingDecisions(items, {
+      currentSessionId: 's-cur',
+      isItemCleared: (item) => item.session_id === 's-1',
+    });
+    expect(afterClear.totalOthers).toBe(3);
+    expect(afterClear.overflowCount).toBe(0);
+    expect(afterClear.visibleItems.map((i) => i.session_id)).toEqual(['s-2', 's-3', 's-4']);
+
+    // 3. 总 3 含 current -> 仅列其余 2 条
+    const total3 = projectRightAsidePendingDecisions(
+      items.filter((i) => ['s-cur', 's-1', 's-2'].includes(i.session_id ?? '')),
+      { currentSessionId: 's-cur' },
+    );
+    expect(total3.totalGlobalPending).toBe(3);
+    expect(total3.totalOthers).toBe(2);
+    expect(total3.overflowCount).toBe(0);
+    expect(total3.visibleItems.map((i) => i.session_id)).toEqual(['s-1', 's-2']);
+
+    // 4. 仅 current 有卡 -> totalOthers = 0，整块隐藏
+    const onlyCurrent = projectRightAsidePendingDecisions(
+      items.filter((i) => i.session_id === 's-cur'),
+      { currentSessionId: 's-cur' },
+    );
+    expect(onlyCurrent.totalGlobalPending).toBe(1);
+    expect(onlyCurrent.totalOthers).toBe(0);
+    expect(onlyCurrent.visibleItems).toEqual([]);
+  });
+
+  it('PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2：全站统一实时状态投影（runtime 鲜活切片、full_tail 流内已答硬护栏与卡片锚定防 30s 回弹）', () => {
+    const cardTsMs = 1_798_518_000_000;
+    const replyTsMs = cardTsMs + 10_000;
+    const staleSession: {
+      session_id: string;
+      status: string;
+      running?: boolean;
+      lifecycle_state: string;
+      need_decision: boolean;
+      last_active_at: number;
+      last_reply_at: number;
+    } = {
+      session_id: 'sid-stuck',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      last_active_at: cardTsMs,
+      last_reply_at: cardTsMs,
+    };
+
+    // 1. 消费 session_updated / reconcile 实时 runtime 切片 -> 立即压制陈旧 need_decision 并投影 running
+    const byRuntime = projectSessionWithRealtimeOverlay(
+      staleSession,
+      {
+        runtime: {
+          running: true,
+          needDecision: false,
+          status: 'running',
+          realtimeUpdatedAtMs: replyTsMs,
+        },
+      },
+      replyTsMs + 2_000,
+    );
+    expect(byRuntime.status).toBe('running');
+    expect(byRuntime.running).toBe(true);
+    expect(byRuntime.need_decision).toBe(false);
+
+    // 2. L3 完整尾页（full_tail）流内已答硬护栏：即便列表快照滞留 need_decision: true，流内已答强制压制
+    const fullTailRecords: MinimalRecordLike[] = [
+      {
+        id: 'card-rec-1',
+        session_id: 'sid-stuck',
+        seq: 46,
+        ts: cardTsMs,
+        kind: 'agent.say',
+        agent_path: [],
+        payload: {
+          text: '请拍板：\n```answer-needed-by-human\ntype: single-choice\nquestion: 继续？\n```',
+        },
+      },
+      {
+        id: 'user-rec-2',
+        session_id: 'sid-stuck',
+        seq: 47,
+        ts: replyTsMs,
+        kind: 'user.say',
+        agent_path: [],
+        payload: { text: '【answer】A · 继续 —— 推进阶段二' },
+      },
+    ];
+    const evalFull = evaluateTrailingDecisionCardState(fullTailRecords, 'full_tail');
+    expect(evalFull.trustworthy).toBe(true);
+    expect(evalFull.hasTrailingUnansweredCard).toBe(false);
+    expect(evalFull.answeredAfterCard).toBe(true);
+    expect(evalFull.answeredCardRecordIds).toEqual(['card-rec-1']);
+
+    // 非 full_tail（如 partial_probe）不误触发硬护栏
+    const evalProbe = evaluateTrailingDecisionCardState(fullTailRecords, 'partial_probe');
+    expect(evalProbe.trustworthy).toBe(false);
+
+    const byFullTail = projectSessionWithRealtimeOverlay(
+      staleSession,
+      {
+        records: { items: fullTailRecords, loaded: true, windowKind: 'full_tail' },
+      },
+      replyTsMs + 60_000,
+    );
+    expect(byFullTail.need_decision).toBe(false);
+
+    // 3. 锚定卡片的 settled decision_answer 意图：
+    //    - 即使 USER_INPUT 推高了 last_active_at (>= submittedAt) 且超过 30s（如 45s），同一张旧卡不回弹；
+    //    - 一旦后端发出新一轮更晚的卡片（新 recordId 且更晚 card_created_at），立刻放行绝不误消。
+    const settledCardIntent = mkIntent({
+      clientIntentId: 'dec-anchor-1',
+      sessionId: 'sid-stuck',
+      kind: 'decision_answer',
+      recordId: 'card-rec-1',
+      lifecycleState: 'settled',
+      createdAt: replyTsMs,
+      updatedAt: replyTsMs + 500,
+    });
+    const oldCardItem = {
+      proposal_id: 'session:sid-stuck',
+      session_id: 'sid-stuck',
+      status: 'pending',
+      card_record_id: 'card-rec-1',
+      card_created_at: cardTsMs / 1000,
+    };
+    const bumpedRawSession = {
+      ...staleSession,
+      last_active_at: replyTsMs + 2_000,
+    };
+    expect(
+      isDecisionItemClearedByOverlay(
+        oldCardItem,
+        { optimistic: [settledCardIntent] },
+        bumpedRawSession,
+        replyTsMs + 45_000,
+      ),
+    ).toBe(true);
+    // 超过 180s 安全上限后自动释放
+    expect(
+      isDecisionItemClearedByOverlay(
+        oldCardItem,
+        { optimistic: [settledCardIntent] },
+        bumpedRawSession,
+        replyTsMs + OPTIMISTIC_ANSWERED_CARD_GUARD_MS + 2_000,
+      ),
+    ).toBe(false);
+
+    // 新一轮新卡（card_created_at > replyTsMs）立即展示不被误消
+    const newerCardItem = {
+      proposal_id: 'session:sid-stuck',
+      session_id: 'sid-stuck',
+      status: 'pending',
+      card_record_id: 'card-rec-99',
+      card_created_at: (replyTsMs + 12_000) / 1000,
+    };
+    expect(
+      isDecisionItemClearedByOverlay(
+        newerCardItem,
+        { optimistic: [settledCardIntent] },
+        bumpedRawSession,
+        replyTsMs + 15_000,
+      ),
+    ).toBe(false);
+
+    // 批量投影无命中时保持原引用不变
+    const list = [staleSession];
+    expect(projectSessionsWithRealtimeOverlay(list, {}, replyTsMs)).toBe(list);
   });
 });

@@ -537,6 +537,8 @@ export interface WorkbenchSessionsOptions {
 
 export interface WorkbenchSessionsState {
   sessions: WorkbenchSession[];
+  /** 未经乐观/实时投影叠加的原始后端会话快照列表（供统一实时投影层二次对齐与去抖使用）。 */
+  rawSessions?: WorkbenchSession[];
   /**
    * 今天这一道之后、For you / 全部档位之前的清单。
    *
@@ -931,6 +933,7 @@ export function useWorkbenchSessions(
 
   return {
     sessions: projectedSessions,
+    rawSessions: sessions,
     todaySessions: inToday,
     visible,
     totalCount: totalCount ?? projectedSessions.length,
