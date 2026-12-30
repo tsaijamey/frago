@@ -410,3 +410,386 @@ def channel_bindings_set(
         return
     click.secho(f"[OK] Updated & hot-reloaded bindings for channel '{channel_name}'", fg="green")
 
+
+# =============================================================================
+# Auto-Inheriting Feishu Collaborative Decision Cloud Doc CLI (frago channel doc)
+# =============================================================================
+
+
+def _resolve_doc_cli_ctx(
+    *,
+    conv_key: str | None,
+    channel: str | None,
+    secret_profile: str | None,
+    chat_id: str | None,
+    chat_type: str | None,
+    sender_open_id: str | None,
+):
+    from frago.channels.doc_cli_service import (
+        ChannelDocContextError,
+        CrossTenantAccessError,
+        resolve_channel_doc_context,
+    )
+
+    try:
+        return resolve_channel_doc_context(
+            explicit_conv_key=conv_key,
+            explicit_channel=channel,
+            explicit_secret_profile=secret_profile,
+            explicit_chat_id=chat_id,
+            explicit_chat_type=chat_type,
+            explicit_sender_open_id=sender_open_id,
+        )
+    except (CrossTenantAccessError, ChannelDocContextError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@channel_group.group(name="doc", cls=AgentFriendlyGroup)
+def channel_doc_group() -> None:
+    """Create, read back, and surgically update Feishu multi-item decision cloud docs."""
+
+
+@channel_doc_group.command(name="create", cls=AgentFriendlyCommand)
+@click.option("--title", required=True, help="决策云文档标题")
+@click.option(
+    "--spec-json",
+    required=True,
+    help="看板 JSON 规格（支持内联 JSON、文件路径，或 '-' 从标准输入读取；需含 items 数组）",
+)
+@click.option(
+    "--editors",
+    default=None,
+    help="可选：群聊收窄协作者编辑权限的 open_id 列表（逗号分隔）；留空默认全群可编辑勾选",
+)
+@click.option("--folder-token", default=None, help="可选：指定受管云盘文件夹 folder_token")
+@click.option("--conv-key", default=None, help="可选：会话键（默认自动继承 FRAGO_CONV_KEY）")
+@click.option("--channel", default=None, help="可选：飞书渠道名（默认自动继承）")
+@click.option("--secret-profile", default=None, help="可选：机器人密钥槽位（外部租户禁止越权覆写）")
+@click.option("--chat-id", default=None, help="可选：目标会话 chat_id（默认自动继承）")
+@click.option("--chat-type", type=click.Choice(["p2p", "group"]), default=None, help="可选：会话形态（默认自动继承）")
+@click.option("--sender-open-id", default=None, help="可选：1v1 私聊人类 open_id（默认自动继承）")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def channel_doc_create(
+    title: str,
+    spec_json: str,
+    editors: str | None,
+    folder_token: str | None,
+    conv_key: str | None,
+    channel: str | None,
+    secret_profile: str | None,
+    chat_id: str | None,
+    chat_type: str | None,
+    sender_open_id: str | None,
+    as_json: bool,
+) -> None:
+    """Create a 3-section inverted-pyramid Feishu decision cloud doc."""
+    import json
+    import sys
+    from pathlib import Path
+
+    from frago.channels.doc_cli_service import run_channel_doc_operation
+
+    raw_spec = spec_json.strip()
+    if raw_spec == "-":
+        spec_text = sys.stdin.read()
+    elif Path(raw_spec).is_file():
+        spec_text = Path(raw_spec).read_text(encoding="utf-8")
+    else:
+        spec_text = raw_spec
+
+    try:
+        spec = json.loads(spec_text)
+    except json.JSONDecodeError as exc:
+        raise click.ClickException(f"Invalid --spec-json: {exc}") from exc
+
+    if isinstance(spec, list):
+        spec_obj: dict[str, object] = {"items": spec}
+    elif isinstance(spec, dict):
+        spec_obj = dict(spec)
+    else:
+        raise click.ClickException("--spec-json must decode to a JSON object or items array")
+
+    items = spec_obj.get("items")
+    if not isinstance(items, list) or not items:
+        raise click.ClickException("--spec-json must contain a non-empty 'items' array")
+
+    ctx = _resolve_doc_cli_ctx(
+        conv_key=conv_key,
+        channel=channel,
+        secret_profile=secret_profile,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        sender_open_id=sender_open_id,
+    )
+
+    params: dict[str, object] = {
+        "title": title,
+        "items": items,
+    }
+    if spec_obj.get("summary_window"):
+        params["summary_window"] = str(spec_obj["summary_window"])
+    if isinstance(spec_obj.get("overview_columns"), list):
+        params["overview_columns"] = spec_obj["overview_columns"]
+    if editors:
+        params["editors"] = [e.strip() for e in editors.split(",") if e.strip()]
+    if folder_token:
+        params["folder_token"] = folder_token.strip()
+
+    any_irrev = any(isinstance(it, dict) and bool(it.get("irreversible")) for it in items)
+    try:
+        res = run_channel_doc_operation("create", ctx=ctx, params=params, irreversible=any_irrev)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if not res.get("doc_available"):
+        click.secho(
+            f"[DEGRADED:{res.get('degrade_level')}] {res.get('message') or '云文档不可用'} "
+            f"(missing_scopes={res.get('missing_scopes')})",
+            fg="yellow",
+        )
+        return
+    click.secho(f"[OK] {res.get('title')} ({res.get('degrade_level')})", fg="green")
+    click.echo(f"  doc_token: {res.get('doc_token')}")
+    click.echo(f"  doc_url  : {res.get('doc_url')}")
+    if res.get("entry_message_preview"):
+        click.echo("\n--- 建议飞书入口消息 ---")
+        click.echo(res["entry_message_preview"])
+
+
+@channel_doc_group.command(name="read-decisions", cls=AgentFriendlyCommand)
+@click.option("--doc-token", default=None, help="目标文档 token（默认自动取当前会话最新活跃决策文档）")
+@click.option("--include-comments/--no-comments", default=True, show_default=True, help="是否回读主/子文档评论")
+@click.option("--conv-key", default=None, help="可选：会话键（默认自动继承 FRAGO_CONV_KEY）")
+@click.option("--channel", default=None, help="可选：飞书渠道名（默认自动继承）")
+@click.option("--secret-profile", default=None, help="可选：机器人密钥槽位（外部租户禁止越权覆写）")
+@click.option("--chat-id", default=None, help="可选：目标会话 chat_id（默认自动继承）")
+@click.option("--chat-type", type=click.Choice(["p2p", "group"]), default=None, help="可选：会话形态（默认自动继承）")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def channel_doc_read_decisions(
+    doc_token: str | None,
+    include_comments: bool,
+    conv_key: str | None,
+    channel: str | None,
+    secret_profile: str | None,
+    chat_id: str | None,
+    chat_type: str | None,
+    as_json: bool,
+) -> None:
+    """Read back human checkboxes, highlight annotations, edits, and comments."""
+    import json
+
+    from frago.channels.doc_cli_service import run_channel_doc_operation
+
+    ctx = _resolve_doc_cli_ctx(
+        conv_key=conv_key,
+        channel=channel,
+        secret_profile=secret_profile,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        sender_open_id=None,
+    )
+    params: dict[str, object] = {"include_comments": bool(include_comments)}
+    if doc_token:
+        params["doc_token"] = doc_token.strip()
+
+    try:
+        res = run_channel_doc_operation("read_decisions", ctx=ctx, params=params)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    click.echo(
+        f"Doc {res.get('doc_token')} (blocks={res.get('total_blocks')}): "
+        f"clear={len(res.get('clear_decisions') or [])}, "
+        f"strong_auth_required={len(res.get('strong_auth_required_items') or [])}, "
+        f"ambiguous={len(res.get('ambiguous_items') or [])}, "
+        f"pending={len(res.get('pending_items') or [])}"
+    )
+
+
+@channel_doc_group.command(name="update-item", cls=AgentFriendlyCommand)
+@click.option("--item-key", required=True, help="事务编号（如 D1）")
+@click.option(
+    "--state",
+    required=True,
+    type=click.Choice(["pending_human", "in_progress", "blocked", "completed", "superseded"]),
+    help="新流转状态（自动映射三栏分区）",
+)
+@click.option("--receipt", required=True, help="反写至事务下方的人话执行回执")
+@click.option("--doc-token", default=None, help="目标文档 token（默认自动取当前会话最新活跃决策文档）")
+@click.option("--conv-key", default=None, help="可选：会话键（默认自动继承 FRAGO_CONV_KEY）")
+@click.option("--channel", default=None, help="可选：飞书渠道名（默认自动继承）")
+@click.option("--secret-profile", default=None, help="可选：机器人密钥槽位（外部租户禁止越权覆写）")
+@click.option("--chat-id", default=None, help="可选：目标会话 chat_id（默认自动继承）")
+@click.option("--chat-type", type=click.Choice(["p2p", "group"]), default=None, help="可选：会话形态（默认自动继承）")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def channel_doc_update_item(
+    item_key: str,
+    state: str,
+    receipt: str,
+    doc_token: str | None,
+    conv_key: str | None,
+    channel: str | None,
+    secret_profile: str | None,
+    chat_id: str | None,
+    chat_type: str | None,
+    as_json: bool,
+) -> None:
+    """Non-destructively write an execution receipt and migrate item across the 3 sections."""
+    import json
+
+    from frago.channels.doc_cli_service import run_channel_doc_operation
+
+    ctx = _resolve_doc_cli_ctx(
+        conv_key=conv_key,
+        channel=channel,
+        secret_profile=secret_profile,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        sender_open_id=None,
+    )
+    params: dict[str, object] = {
+        "item_key": item_key.strip(),
+        "state": state,
+        "receipt": receipt,
+    }
+    if doc_token:
+        params["doc_token"] = doc_token.strip()
+
+    try:
+        res = run_channel_doc_operation("update_item", ctx=ctx, params=params)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    click.secho(
+        f"[OK] {res.get('item_key')} -> {res.get('new_state')} "
+        f"(section={res.get('current_section')}, migrated={res.get('migrated')})",
+        fg="green",
+    )
+
+
+@channel_doc_group.command(name="attach-subdoc", cls=AgentFriendlyCommand)
+@click.option("--item-key", required=True, help="挂载目标事务编号（如 D1）")
+@click.option("--title", required=True, help="子文档标题")
+@click.option("--content", default=None, help="子文档 Markdown 正文")
+@click.option("--content-file", default=None, help="从 Markdown 文件读取子文档正文")
+@click.option("--doc-token", default=None, help="主文档 token（默认自动取当前会话最新活跃决策文档）")
+@click.option("--conv-key", default=None, help="可选：会话键（默认自动继承 FRAGO_CONV_KEY）")
+@click.option("--channel", default=None, help="可选：飞书渠道名（默认自动继承）")
+@click.option("--secret-profile", default=None, help="可选：机器人密钥槽位（外部租户禁止越权覆写）")
+@click.option("--chat-id", default=None, help="可选：目标会话 chat_id（默认自动继承）")
+@click.option("--chat-type", type=click.Choice(["p2p", "group"]), default=None, help="可选：会话形态（默认自动继承）")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def channel_doc_attach_subdoc(
+    item_key: str,
+    title: str,
+    content: str | None,
+    content_file: str | None,
+    doc_token: str | None,
+    conv_key: str | None,
+    channel: str | None,
+    secret_profile: str | None,
+    chat_id: str | None,
+    chat_type: str | None,
+    as_json: bool,
+) -> None:
+    """Create a linked child subdoc in the same folder with inherited collaborator permissions."""
+    import json
+    from pathlib import Path
+
+    from frago.channels.doc_cli_service import run_channel_doc_operation
+
+    body_text = ""
+    if content_file:
+        p = Path(content_file)
+        if not p.is_file():
+            raise click.ClickException(f"--content-file not found: {content_file}")
+        body_text = p.read_text(encoding="utf-8")
+    elif content:
+        body_text = content
+    else:
+        raise click.ClickException("Provide either --content or --content-file")
+
+    ctx = _resolve_doc_cli_ctx(
+        conv_key=conv_key,
+        channel=channel,
+        secret_profile=secret_profile,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        sender_open_id=None,
+    )
+    params: dict[str, object] = {
+        "item_key": item_key.strip(),
+        "title": title.strip(),
+        "content": body_text,
+    }
+    if doc_token:
+        params["doc_token"] = doc_token.strip()
+
+    try:
+        res = run_channel_doc_operation("attach_subdoc", ctx=ctx, params=params)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    click.secho(f"[OK] Attached subdoc to {res.get('item_key')}: {res.get('subdoc_url')}", fg="green")
+
+
+@channel_doc_group.command(name="status", cls=AgentFriendlyCommand)
+@click.option("--doc-token", default=None, help="可选：查询指定文档 token")
+@click.option("--conv-key", default=None, help="可选：会话键（默认自动继承 FRAGO_CONV_KEY）")
+@click.option("--channel", default=None, help="可选：飞书渠道名（默认自动继承）")
+@click.option("--secret-profile", default=None, help="可选：机器人密钥槽位（外部租户禁止越权覆写）")
+@click.option("--chat-id", default=None, help="可选：目标会话 chat_id（默认自动继承）")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def channel_doc_status(
+    doc_token: str | None,
+    conv_key: str | None,
+    channel: str | None,
+    secret_profile: str | None,
+    chat_id: str | None,
+    as_json: bool,
+) -> None:
+    """Read-only inspection of active decision cloud docs bound to the current channel/chat."""
+    import json
+
+    from frago.channels.doc_cli_service import run_channel_doc_operation
+
+    ctx = _resolve_doc_cli_ctx(
+        conv_key=conv_key,
+        channel=channel,
+        secret_profile=secret_profile,
+        chat_id=chat_id,
+        chat_type=None,
+        sender_open_id=None,
+    )
+    params: dict[str, object] = {}
+    if doc_token:
+        params["doc_token"] = doc_token.strip()
+
+    try:
+        res = run_channel_doc_operation("status", ctx=ctx, params=params)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    active = res.get("active_doc") or res.get("doc")
+    if not active:
+        click.echo("No active decision cloud doc found for current channel/chat.")
+        return
+    click.echo(f"Active decision doc: {active.get('title')} ({active.get('doc_token')})")
+    click.echo(f"  url   : {active.get('doc_url')}")
+    click.echo(f"  counts: {active.get('counts')}")
+
