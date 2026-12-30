@@ -558,3 +558,125 @@ def test_register_channel_card_merges_allowed_operators_sender_and_outbound_pass
     prop_item = svc.get(prop_data["proposal_id"])
     assert prop_item["reply_context"]["allowed_operators"] == ["ou_wangting", "ou_lead"]
     assert prop_item["reply_context"]["allowed_operator_labels"] == ["汪婷", "王总"]
+
+
+def test_register_channel_card_require_all_initial_progress_and_binding_preservation(
+    tmp_path: Path,
+) -> None:
+    store = DecisionInboxStore(root_dir=tmp_path)
+    svc = DecisionInboxService(store=store)
+
+    card_spec = {
+        "action_type": "choice-and-text",
+        "title": "发布方案全员会签",
+        "question": "确认采用方案 B 吗？",
+        "why": "需要全员一致确认后再升级",
+        "multi": True,
+        "allow_note": True,
+        "from": "teammate",
+        "request": "请确认升级窗口",
+        "changes": "升级飞书群卡片会签逻辑",
+        "options": [
+            {"key": "A", "label": "同意", "effect": "继续升级", "recommended": True},
+            {"key": "B", "label": "暂缓", "effect": "稍后评估"},
+        ],
+        "allowed_operators": ["ou_wt", "ou_jhw", "ou_zs"],
+        "allowed_operator_labels": ["汪婷", "纪宏伟", "张三"],
+        "require_all": True,
+    }
+    item = svc.register_channel_card(
+        card=card_spec,
+        conv_key="feishu:oc_group_cs",
+        channel="feishu",
+        turn_marker="turn-cs-001",
+        reply_context={"chat_id": "oc_group_cs", "chat_type": "group", "sender_id": "ou_sender"},
+    )
+    rc = item["reply_context"]
+    assert rc["require_all"] is True
+    assert rc["countersign_records"] == []
+    assert rc["card_meta"] == {
+        "multi": True,
+        "allow_note": True,
+        "from": "teammate",
+        "request": "请确认升级窗口",
+        "changes": "升级飞书群卡片会签逻辑",
+        "title": "发布方案全员会签",
+    }
+
+    # 1. 不传 source_card 时也能从 card_meta 与 reply_context 装配初始 0/3 进度与原貌元数据
+    outbound_initial = build_outbound_decision_card(item)
+    assert outbound_initial["require_all"] is True
+    assert outbound_initial["multi"] is True
+    assert outbound_initial["allow_note"] is True
+    assert outbound_initial["from"] == "teammate"
+    assert outbound_initial["request"] == "请确认升级窗口"
+    assert outbound_initial["changes"] == "升级飞书群卡片会签逻辑"
+    assert outbound_initial["title"] == "发布方案全员会签"
+    assert outbound_initial["countersign_progress"] == {
+        "total": 3,
+        "confirmed_count": 0,
+        "pending_count": 3,
+        "confirmed": [],
+        "pending": [
+            {"operator_id": "ou_wt", "label": "汪婷"},
+            {"operator_id": "ou_jhw", "label": "纪宏伟"},
+            {"operator_id": "ou_zs", "label": "张三"},
+        ],
+        "all_signed": False,
+    }
+    assert "会签模式：需全员逐人确认（汪婷、纪宏伟、张三）" in outbound_initial["fallback_text"]
+
+    # 2. 记录 1 人已签后，update_delivery_binding / bind_delivery_result 必须完整保留会签字段与已签记录
+    rec1 = store.record_countersign_submission(
+        item["proposal_id"],
+        operator_id="ou_wt",
+        operator_label="汪婷",
+        selected_keys=["A"],
+        text="同意升级",
+        idempotency_key="idem-cs-1",
+    )
+    assert rec1.outcome == "ok"
+    assert rec1.already_signed is False
+    assert rec1.all_signed is False
+    assert rec1.progress is not None
+    assert rec1.progress["confirmed_count"] == 1
+    assert rec1.progress["pending_count"] == 2
+
+    bound = svc.bind_delivery_result(
+        item["proposal_id"],
+        external_message_id="om_cs_bound_001",
+        channel="feishu",
+        conv_key="feishu:oc_group_cs",
+        reply_context={
+            "chat_id": "oc_group_cs",
+            "chat_type": "group",
+            "require_all": False,
+            "countersign_records": [],
+            "card_meta": {},
+        },
+    )
+    assert bound is not None
+    assert bound["external_message_id"] == "om_cs_bound_001"
+    bound_rc = bound["reply_context"]
+    assert bound_rc["require_all"] is True
+    assert len(bound_rc["countersign_records"]) == 1
+    assert bound_rc["countersign_records"][0]["operator_id"] == "ou_wt"
+    assert bound_rc["card_meta"]["title"] == "发布方案全员会签"
+    assert bound_rc["card_meta"]["multi"] is True
+
+    # 3. 有效 allowed_operators 为空时（如无法解析 @sender），不启用 require_all 避免死锁
+    item_unresolved = svc.register_channel_card(
+        card={
+            "action_type": "single-choice",
+            "question": "无有效名单会签保护",
+            "options": [{"key": "A", "label": "好", "effect": "继续"}],
+            "allowed_operators": ["@sender"],
+            "require_all": True,
+        },
+        conv_key="feishu:oc_group_cs_empty",
+        channel="feishu",
+        turn_marker="turn-cs-empty",
+        reply_context={"chat_id": "oc_group_cs_empty", "chat_type": "group"},
+    )
+    assert "require_all" not in (item_unresolved.get("reply_context") or {})
+    assert "require_all" not in build_outbound_decision_card(item_unresolved)

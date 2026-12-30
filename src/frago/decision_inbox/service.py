@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from frago.decision_inbox.card_parser import render_decision_card_fallback_text
-from frago.decision_inbox.store import DecisionInboxStore
+from frago.decision_inbox.store import DecisionInboxStore, compute_countersign_progress
 from frago.ontology import (
     DECISION_INBOX_ALLOWED_ACTION_TYPES,
     DECISION_INBOX_ALLOWED_RISKS,
@@ -175,18 +175,21 @@ def build_outbound_decision_card(
         card["suggestions"] = [
             s.strip() for s in str(item["suggestion"]).split(" / ") if s.strip()
         ]
-    if isinstance(source_card, dict):
-        if source_card.get("multi") is True and outbound_type == "choice-and-text":
+    rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
+    card_meta = rc.get("card_meta") if isinstance(rc.get("card_meta"), dict) else {}
+    for meta_src in (card_meta, source_card):
+        if not isinstance(meta_src, dict):
+            continue
+        if meta_src.get("multi") is True and outbound_type == "choice-and-text":
             card["multi"] = True
-        if source_card.get("allow_note") is True:
+        if meta_src.get("allow_note") is True:
             card["allow_note"] = True
         for extra_key in ("from", "request", "changes", "title"):
-            if source_card.get(extra_key):
-                card[extra_key] = source_card[extra_key]
-        if not card.get("suggestions") and source_card.get("suggestions"):
-            card["suggestions"] = list(source_card["suggestions"])
+            if meta_src.get(extra_key):
+                card[extra_key] = meta_src[extra_key]
+        if not card.get("suggestions") and meta_src.get("suggestions"):
+            card["suggestions"] = list(meta_src["suggestions"])
 
-    rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
     rc_ops = [
         str(x).strip()
         for x in (rc.get("allowed_operators") or rc.get("allowed_senders") or [])
@@ -231,6 +234,32 @@ def build_outbound_decision_card(
                     lbl or op
                     for op, lbl in zip(filtered_ops, filtered_labels, strict=True)
                 ]
+
+    is_require_all = bool(rc.get("require_all")) or (
+        isinstance(source_card, dict) and bool(source_card.get("require_all"))
+    )
+    if is_require_all and card.get("allowed_operators"):
+        card["require_all"] = True
+        progress = compute_countersign_progress(item)
+        if progress["total"] == 0:
+            ops = list(card["allowed_operators"])
+            lbls = list(card.get("allowed_operator_labels") or [])
+            pending = [
+                {
+                    "operator_id": op,
+                    "label": (lbls[i] if i < len(lbls) and lbls[i] else op),
+                }
+                for i, op in enumerate(ops)
+            ]
+            progress = {
+                "total": len(ops),
+                "confirmed_count": 0,
+                "pending_count": len(pending),
+                "confirmed": [],
+                "pending": pending,
+                "all_signed": False,
+            }
+        card["countersign_progress"] = progress
 
     card["fallback_text"] = render_decision_card_fallback_text(card)
     return card
@@ -410,6 +439,7 @@ class DecisionInboxService:
         reply_context: dict[str, Any] | None = None,
         external_message_id: str | None = None,
         deliver_to_channel: bool = True,
+        require_all: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(now if now is not None else time.time())
@@ -448,6 +478,29 @@ class DecisionInboxService:
         clean_reply_context = (
             dict(reply_context) if isinstance(reply_context, dict) and reply_context else None
         )
+        effective_require_all = bool(require_all) or bool(
+            isinstance(clean_reply_context, dict) and clean_reply_context.get("require_all")
+        )
+        if effective_require_all:
+            rc_ops = [
+                str(x).strip()
+                for x in (
+                    (clean_reply_context or {}).get("allowed_operators")
+                    or (clean_reply_context or {}).get("allowed_senders")
+                    or []
+                )
+                if str(x or "").strip()
+            ]
+            if rc_ops:
+                clean_reply_context = dict(clean_reply_context or {})
+                clean_reply_context["require_all"] = True
+                if not isinstance(clean_reply_context.get("countersign_records"), (list, dict)):
+                    clean_reply_context["countersign_records"] = []
+            elif isinstance(clean_reply_context, dict):
+                clean_reply_context.pop("require_all", None)
+                clean_reply_context.pop("countersign_records", None)
+                if not clean_reply_context:
+                    clean_reply_context = None
 
         clean_rec = str(recommended).strip() if recommended else None
         norm_options = _normalize_options(
@@ -479,6 +532,30 @@ class DecisionInboxService:
                 selected_opt = existing.get("selected_opt") or clean_rec or (
                     norm_options[0]["key"] if norm_options else None
                 )
+                if clean_reply_context:
+                    existing_rc = (
+                        existing.get("reply_context")
+                        if isinstance(existing.get("reply_context"), dict)
+                        else {}
+                    )
+                    merged_rc: dict[str, Any] | None = {**existing_rc, **clean_reply_context}
+                    for k in (
+                        "secret_profile",
+                        "allowed_operators",
+                        "allowed_operator_labels",
+                        "allowed_senders",
+                        "require_all",
+                        "countersign_records",
+                        "card_meta",
+                    ):
+                        if (existing_rc.get(k) and not merged_rc.get(k)) or (
+                            k in ("countersign_records", "card_meta")
+                            and k in existing_rc
+                            and merged_rc.get(k) is None
+                        ):
+                            merged_rc[k] = existing_rc[k]
+                else:
+                    merged_rc = existing.get("reply_context")
                 candidate = {
                     **existing,
                     "action_type": clean_type,
@@ -505,27 +582,7 @@ class DecisionInboxService:
                     "conv_key": clean_conv_key or existing.get("conv_key"),
                     "channel": clean_channel or existing.get("channel"),
                     "external_message_id": clean_ext_msg_id or existing.get("external_message_id"),
-                    "reply_context": (
-                        {
-                            **(
-                                {
-                                    k: existing["reply_context"][k]
-                                    for k in (
-                                        "secret_profile",
-                                        "allowed_operators",
-                                        "allowed_operator_labels",
-                                        "allowed_senders",
-                                    )
-                                    if isinstance(existing.get("reply_context"), dict)
-                                    and existing["reply_context"].get(k)
-                                    and not clean_reply_context.get(k)
-                                }
-                            ),
-                            **clean_reply_context,
-                        }
-                        if clean_reply_context
-                        else existing.get("reply_context")
-                    ),
+                    "reply_context": merged_rc,
                     # 关键不变量：去重命中时严禁重置 created_at/expires_at，也不把 snoozed 翻回 pending
                     "status": existing["status"],
                     "created_at": existing["created_at"],
@@ -704,6 +761,22 @@ class DecisionInboxService:
             card.get("allowed_operator_labels"),
             context_tag=f"conv_key={clean_conv}",
         )
+        req_all = bool(card.get("require_all")) and bool(
+            merged_reply_context.get("allowed_operators")
+        )
+        if req_all:
+            merged_reply_context["require_all"] = True
+            if not isinstance(merged_reply_context.get("countersign_records"), (list, dict)):
+                merged_reply_context["countersign_records"] = []
+            card_meta: dict[str, Any] = {}
+            if card.get("multi") is True:
+                card_meta["multi"] = True
+            if card.get("allow_note") is True:
+                card_meta["allow_note"] = True
+            for meta_key in ("from", "request", "changes", "title"):
+                if card.get(meta_key):
+                    card_meta[meta_key] = card[meta_key]
+            merged_reply_context["card_meta"] = card_meta
 
         return self.propose(
             question=question,
@@ -724,6 +797,7 @@ class DecisionInboxService:
             channel=clean_channel,
             reply_context=merged_reply_context or None,
             deliver_to_channel=False,
+            require_all=req_all,
             now=now,
         )
 
@@ -905,28 +979,44 @@ class DecisionInboxService:
         note: str | None = None,
         actor: str = "human",
         idempotency_key: str | None = None,
+        resolution_mode: str = "human_approve",
+        participants: list[dict[str, Any]] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(now if now is not None else time.time())
         item = self.get(proposal_id, now=ts)
-        chosen = choice
-        if chosen is None and choices:
-            chosen = ",".join(str(c) for c in choices if str(c).strip())
-        if chosen is None and answer_text:
-            chosen = answer_text.strip()
-        if chosen is None:
-            chosen = item.get("selected_opt") or item.get("recommended")
         receipt_id = f"receipt_{uuid.uuid4().hex[:12]}"
-        resolution = {
-            "mode": "human_approve",
-            "choice": chosen,
-            "choices": list(choices) if choices else ([chosen] if chosen else []),
-            "answer_text": (answer_text or "").strip() or None,
-            "note": (note or "").strip() or None,
-            "actor": actor,
-            "decided_at": ts,
-            "receipt_id": receipt_id,
-        }
+        if resolution_mode == "countersign_all":
+            chosen = choice
+            resolution: dict[str, Any] = {
+                "mode": "countersign_all",
+                "choice": chosen,
+                "choices": list(choices) if choices else [],
+                "answer_text": (answer_text or "").strip() or None,
+                "note": (note or "").strip() or None,
+                "actor": actor,
+                "decided_at": ts,
+                "receipt_id": receipt_id,
+                "participants": list(participants or []),
+            }
+        else:
+            chosen = choice
+            if chosen is None and choices:
+                chosen = ",".join(str(c) for c in choices if str(c).strip())
+            if chosen is None and answer_text:
+                chosen = answer_text.strip()
+            if chosen is None:
+                chosen = item.get("selected_opt") or item.get("recommended")
+            resolution = {
+                "mode": resolution_mode,
+                "choice": chosen,
+                "choices": list(choices) if choices else ([chosen] if chosen else []),
+                "answer_text": (answer_text or "").strip() or None,
+                "note": (note or "").strip() or None,
+                "actor": actor,
+                "decided_at": ts,
+                "receipt_id": receipt_id,
+            }
         return self._apply_transition(
             proposal_id,
             to_state="resolved",
@@ -949,6 +1039,8 @@ class DecisionInboxService:
         note: str | None = None,
         actor: str = "human",
         idempotency_key: str | None = None,
+        resolution_mode: str = "human_approve",
+        participants: list[dict[str, Any]] | None = None,
         now: float | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """带幂等键的原子批复：同 ``idempotency_key`` 重放返回 ``(item, True)``，并发竞争抛出 ``DecisionConflictError``。"""
@@ -972,6 +1064,8 @@ class DecisionInboxService:
                 note=note,
                 actor=actor,
                 idempotency_key=clean_idem,
+                resolution_mode=resolution_mode,
+                participants=participants,
                 now=ts,
             )
             return saved, False
@@ -985,6 +1079,76 @@ class DecisionInboxService:
                 ):
                     return latest, True
             raise
+
+    def submit_countersign(
+        self,
+        proposal_id: str,
+        *,
+        operator_id: str,
+        operator_label: str,
+        selected_keys: list[str] | tuple[str, ...] = (),
+        text: str = "",
+        idempotency_key: str | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], bool, bool, dict[str, Any]]:
+        """原子记录单人会签确认；凑齐全员时经由本体契约 ``resolve_idempotent`` 原子结案。
+
+        返回 ``(item, already_signed, all_signed, progress)``。
+        """
+        ts = float(now if now is not None else time.time())
+        self.sweep_expired(now=ts)
+        rec = self._store.record_countersign_submission(
+            proposal_id,
+            operator_id=operator_id,
+            operator_label=operator_label,
+            selected_keys=list(selected_keys or []),
+            text=text,
+            idempotency_key=idempotency_key,
+            now=ts,
+        )
+        if rec.outcome == "not_found" or rec.item is None:
+            raise DecisionNotFoundError(f"找不到决策提案：{proposal_id}")
+        if rec.outcome == "conflict":
+            raise DecisionConflictError(
+                f"提案 {proposal_id} 当前状态为 '{rec.item.get('status')}'，无法继续会签。"
+            )
+        if rec.outcome == "forbidden":
+            raise InvalidDecisionTransitionError(
+                f"操作人 {operator_id} 不在提案 {proposal_id} 的允许会签名单内。"
+            )
+        assert rec.progress is not None
+        if rec.already_signed or not rec.all_signed:
+            return rec.item, rec.already_signed, False, rec.progress
+
+        participants = [
+            {
+                "operator_id": entry["operator_id"],
+                "operator_label": entry["label"],
+                "selected_keys": list(entry["selected_keys"]),
+                "text": entry["text"],
+                "choice_summary": entry["choice_summary"],
+                "signed_at": entry["signed_at"],
+            }
+            for entry in rec.progress["confirmed"]
+        ]
+        summary_lines = [
+            f"全员会签完成（{rec.progress['confirmed_count']}/{rec.progress['total']}）："
+        ]
+        for part in participants:
+            summary_lines.append(f"- {part['operator_label']}：{part['choice_summary']}")
+        summary_text = "\n".join(summary_lines)
+        actors_display = "、".join(p["operator_label"] for p in participants) or operator_label
+
+        resolved_item, _replayed = self.resolve_idempotent(
+            proposal_id,
+            answer_text=summary_text,
+            actor=actors_display,
+            idempotency_key=idempotency_key,
+            resolution_mode="countersign_all",
+            participants=participants,
+            now=ts,
+        )
+        return resolved_item, False, True, rec.progress
 
     def reject(
         self,

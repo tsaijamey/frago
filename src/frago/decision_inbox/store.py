@@ -7,13 +7,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ENV_INBOX_DIR = "FRAGO_DECISION_INBOX_DIR"
 
@@ -197,6 +198,164 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+class CountersignRecordResult(NamedTuple):
+    """单次会签原子记账返回结果。"""
+
+    outcome: str  # "ok" | "already_signed" | "conflict" | "not_found" | "forbidden"
+    item: dict[str, Any] | None
+    already_signed: bool
+    all_signed: bool
+    progress: dict[str, Any] | None
+
+
+def _normalize_required_operators(rc: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+    """按顺序去重提取会签必需操作人列表及显示名映射。"""
+    raw_ops = rc.get("allowed_operators") or rc.get("allowed_senders") or []
+    raw_labels = rc.get("allowed_operator_labels") or []
+    ops: list[str] = []
+    label_by_op: dict[str, str] = {}
+    seen: set[str] = set()
+    if isinstance(raw_ops, list):
+        for idx, raw_op in enumerate(raw_ops):
+            op = str(raw_op or "").strip()
+            if not op or op in seen:
+                continue
+            seen.add(op)
+            ops.append(op)
+            lbl = (
+                str(raw_labels[idx]).strip()
+                if isinstance(raw_labels, list) and idx < len(raw_labels) and str(raw_labels[idx] or "").strip()
+                else ""
+            )
+            label_by_op[op] = lbl or op
+    return ops, label_by_op
+
+
+def _normalize_countersign_records(raw_records: Any) -> list[dict[str, Any]]:
+    """兼容列表或 dict 映射形态的 ``countersign_records``，按 ``operator_id`` 去重保序。"""
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_records, list):
+        for entry in raw_records:
+            if isinstance(entry, dict):
+                op_id = str(entry.get("operator_id") or "").strip()
+                if op_id:
+                    candidates.append((op_id, entry))
+    elif isinstance(raw_records, dict):
+        for k, entry in raw_records.items():
+            if isinstance(entry, dict):
+                op_id = str(entry.get("operator_id") or k or "").strip()
+                if op_id:
+                    candidates.append((op_id, entry))
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for op_id, entry in candidates:
+        if op_id in seen:
+            continue
+        seen.add(op_id)
+        raw_keys = entry.get("selected_keys")
+        keys = (
+            [str(k).strip() for k in raw_keys if str(k or "").strip()]
+            if isinstance(raw_keys, list)
+            else []
+        )
+        signed_at_raw = entry.get("signed_at")
+        signed_at = float(signed_at_raw) if signed_at_raw is not None else None
+        normalized.append(
+            {
+                "operator_id": op_id,
+                "operator_label": str(entry.get("operator_label") or entry.get("label") or op_id).strip()
+                or op_id,
+                "selected_keys": keys,
+                "text": str(entry.get("text") or "").strip(),
+                "signed_at": signed_at,
+                "idempotency_key": str(entry.get("idempotency_key") or "").strip() or None,
+            }
+        )
+    return normalized
+
+
+def _format_countersign_choice_summary(
+    options: list[dict[str, Any]],
+    selected_keys: list[str],
+    text: str,
+) -> str:
+    """格式化单个成员的选择与补充说明摘要。"""
+    opt_map = {
+        str(o.get("key") or "").strip(): o
+        for o in (options or [])
+        if isinstance(o, dict) and str(o.get("key") or "").strip()
+    }
+    clean_keys = [str(k).strip() for k in (selected_keys or []) if str(k or "").strip()]
+    clean_text = str(text or "").strip()
+    if clean_keys:
+        parts: list[str] = []
+        for key in clean_keys:
+            opt = opt_map.get(key)
+            lbl = str(opt.get("label") or "").strip() if opt else ""
+            parts.append(f"{key} · {lbl}" if lbl else key)
+        joined = "、".join(parts)
+        if clean_text:
+            return f"{joined}（补充：{clean_text}）"
+        return joined
+    if clean_text:
+        return clean_text
+    return "已确认"
+
+
+def compute_countersign_progress(item: dict[str, Any]) -> dict[str, Any]:
+    """根据条目中的 ``allowed_operators`` 与 ``countersign_records`` 计算会签实时进度。"""
+    rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
+    required_ops, label_by_op = _normalize_required_operators(rc)
+    required_set = set(required_ops)
+    options = [o for o in (item.get("options") or []) if isinstance(o, dict)]
+    records = _normalize_countersign_records(rc.get("countersign_records"))
+
+    confirmed_list: list[dict[str, Any]] = []
+    confirmed_ids: set[str] = set()
+    for rec in records:
+        op_id = rec["operator_id"]
+        if op_id not in required_set or op_id in confirmed_ids:
+            continue
+        confirmed_ids.add(op_id)
+        configured_lbl = label_by_op.get(op_id, "")
+        rec_lbl = str(rec.get("operator_label") or "").strip()
+        if configured_lbl and configured_lbl != op_id:
+            label = configured_lbl
+        elif rec_lbl:
+            label = rec_lbl
+        else:
+            label = op_id
+        choice_summary = _format_countersign_choice_summary(
+            options, rec["selected_keys"], rec["text"]
+        )
+        confirmed_list.append(
+            {
+                "operator_id": op_id,
+                "label": label,
+                "choice_summary": choice_summary,
+                "selected_keys": list(rec["selected_keys"]),
+                "text": rec["text"],
+                "signed_at": rec["signed_at"],
+            }
+        )
+
+    pending_list = [
+        {"operator_id": op_id, "label": label_by_op.get(op_id, op_id)}
+        for op_id in required_ops
+        if op_id not in confirmed_ids
+    ]
+
+    return {
+        "total": len(required_ops),
+        "confirmed_count": len(confirmed_list),
+        "pending_count": len(pending_list),
+        "confirmed": confirmed_list,
+        "pending": pending_list,
+        "all_signed": len(required_ops) > 0 and len(pending_list) == 0,
+    }
+
+
 class DecisionInboxStore:
     """SQLite WAL + JSONL 审计日志受管存储。"""
 
@@ -221,6 +380,7 @@ class DecisionInboxStore:
             return None
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA journal_mode=WAL")
         _ensure_schema(conn)
         return conn
@@ -229,6 +389,7 @@ class DecisionInboxStore:
         self.root_dir.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA_SQL)
         _ensure_schema(conn)
@@ -514,8 +675,17 @@ class DecisionInboxStore:
                         "allowed_operators",
                         "allowed_operator_labels",
                         "allowed_senders",
+                        "require_all",
+                        "countersign_records",
+                        "card_meta",
                     ):
-                        if existing_rc.get(preserve_key) and not new_rc.get(preserve_key):
+                        if (
+                            existing_rc.get(preserve_key) and not new_rc.get(preserve_key)
+                        ) or (
+                            preserve_key in ("countersign_records", "card_meta")
+                            and preserve_key in existing_rc
+                            and new_rc.get(preserve_key) is None
+                        ):
                             new_rc[preserve_key] = existing_rc[preserve_key]
                 else:
                     new_rc = existing_rc or None
@@ -638,6 +808,173 @@ class DecisionInboxStore:
         )
         saved = self.get(proposal_id)
         return "ok", saved
+
+    def record_countersign_submission(
+        self,
+        proposal_id: str,
+        *,
+        operator_id: str,
+        operator_label: str,
+        selected_keys: list[str] | tuple[str, ...] = (),
+        text: str = "",
+        idempotency_key: str | None = None,
+        now: float | None = None,
+    ) -> CountersignRecordResult:
+        """在 SQLite ``BEGIN IMMEDIATE`` 事务内原子记录单人会签确认，防止并发点击丢票。"""
+        ts = float(now if now is not None else time.time())
+        clean_op_id = str(operator_id or "").strip()
+        clean_op_label = str(operator_label or clean_op_id).strip() or clean_op_id
+        clean_keys = [str(k).strip() for k in (selected_keys or []) if str(k or "").strip()]
+        clean_text = str(text or "").strip()
+        clean_idem = (str(idempotency_key or "").strip()) or None
+
+        with self._lock:
+            if not self.db_path.exists():
+                return CountersignRecordResult("not_found", None, False, False, None)
+            conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            in_tx = False
+            try:
+                conn.execute("PRAGMA busy_timeout=10000")
+                conn.execute("PRAGMA journal_mode=WAL")
+                _ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                in_tx = True
+
+                row = conn.execute(
+                    "SELECT * FROM proposals WHERE proposal_id = ?",
+                    (proposal_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    in_tx = False
+                    return CountersignRecordResult("not_found", None, False, False, None)
+
+                cur = _row_to_dict(row)
+                if cur["status"] != "pending":
+                    conn.execute("ROLLBACK")
+                    in_tx = False
+                    return CountersignRecordResult(
+                        "conflict",
+                        cur,
+                        False,
+                        False,
+                        compute_countersign_progress(cur),
+                    )
+
+                rc = dict(cur.get("reply_context") or {})
+                required_ops, label_by_op = _normalize_required_operators(rc)
+                if not required_ops:
+                    conn.execute("ROLLBACK")
+                    in_tx = False
+                    return CountersignRecordResult(
+                        "conflict",
+                        cur,
+                        False,
+                        False,
+                        compute_countersign_progress(cur),
+                    )
+
+                records = _normalize_countersign_records(rc.get("countersign_records"))
+                if any(r["operator_id"] == clean_op_id for r in records):
+                    conn.execute("ROLLBACK")
+                    in_tx = False
+                    return CountersignRecordResult(
+                        "already_signed",
+                        cur,
+                        True,
+                        False,
+                        compute_countersign_progress(cur),
+                    )
+
+                if clean_op_id not in set(required_ops):
+                    conn.execute("ROLLBACK")
+                    in_tx = False
+                    return CountersignRecordResult(
+                        "forbidden",
+                        cur,
+                        False,
+                        False,
+                        compute_countersign_progress(cur),
+                    )
+
+                configured_label = label_by_op.get(clean_op_id, "")
+                effective_label = (
+                    configured_label
+                    if configured_label and configured_label != clean_op_id
+                    else clean_op_label
+                )
+                new_record = {
+                    "operator_id": clean_op_id,
+                    "operator_label": effective_label,
+                    "selected_keys": clean_keys,
+                    "text": clean_text,
+                    "signed_at": ts,
+                    "idempotency_key": clean_idem,
+                }
+                updated_records = [*records, new_record]
+                rc["countersign_records"] = updated_records
+
+                cursor = conn.execute(
+                    """
+                    UPDATE proposals
+                    SET reply_context_json = ?,
+                        updated_at = ?
+                    WHERE proposal_id = ? AND status = 'pending'
+                    """,
+                    (
+                        json.dumps(rc, ensure_ascii=False),
+                        ts,
+                        proposal_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    in_tx = False
+                    latest = conn.execute(
+                        "SELECT * FROM proposals WHERE proposal_id = ?",
+                        (proposal_id,),
+                    ).fetchone()
+                    latest_dict = _row_to_dict(latest) if latest is not None else None
+                    return CountersignRecordResult(
+                        "conflict",
+                        latest_dict,
+                        False,
+                        False,
+                        compute_countersign_progress(latest_dict) if latest_dict else None,
+                    )
+
+                conn.execute("COMMIT")
+                in_tx = False
+            except Exception:
+                if in_tx:
+                    with contextlib.suppress(Exception):
+                        conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        saved_snapshot = {**cur, "reply_context": rc, "updated_at": ts}
+        progress = compute_countersign_progress(saved_snapshot)
+        self.append_event(
+            {
+                "event_type": "proposal_countersign_recorded",
+                "proposal_id": proposal_id,
+                "dedup_key": cur["dedup_key"],
+                "status": "pending",
+                "operator_id": clean_op_id,
+                "operator_label": effective_label,
+                "confirmed_count": progress["confirmed_count"],
+                "total": progress["total"],
+            }
+        )
+        return CountersignRecordResult(
+            "ok",
+            saved_snapshot,
+            False,
+            bool(progress["all_signed"]),
+            progress,
+        )
 
     def mark_schedule_notified(self, proposal_ids: list[str], notified_at: float) -> None:
         if not proposal_ids:

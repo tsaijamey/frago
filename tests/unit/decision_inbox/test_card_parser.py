@@ -124,3 +124,67 @@ options:
         }
     )
     assert "指定决策人：" not in fallback_open
+
+
+def test_card_parser_require_all_and_countersign_fallback_text() -> None:
+    # 1. JSON 组件透传 require_all=True，降级纯文本渲染会签模式说明
+    ui_payload = {
+        "frago_ui_component": "decision-card",
+        "data": {
+            "type": "single-choice",
+            "question": "是否启动三方会签发布？",
+            "options": [{"key": "A", "label": "同意", "effect": "执行发布"}],
+            "allowed_operators": ["ou_wt", "ou_jhw"],
+            "allowed_operator_labels": ["汪婷", "纪宏伟"],
+            "require_all": True,
+        },
+    }
+    clean_text, json_detail = split_text_and_decision_card(
+        "请各位确认：\n" + json.dumps(ui_payload, ensure_ascii=False)
+    )
+    assert clean_text == "请各位确认："
+    assert json_detail is not None
+    assert json_detail["require_all"] is True
+    fallback_cs = render_decision_card_fallback_text(json_detail)
+    assert "会签模式：需全员逐人确认（汪婷、纪宏伟）" in fallback_cs
+    assert "指定决策人：" not in fallback_cs
+
+    # 2. YAML 围栏透传 require_all=True，仅有 ID 时回落显示 ID
+    yaml_text = """```answer-needed-by-human
+type: single-choice
+question: 是否执行迁移？
+require_all: true
+allowed_operators:
+  - ou_a
+  - ou_b
+options:
+  - key: A
+    label: 同意
+    effect: 执行迁移
+```"""
+    yaml_detail = extract_decision_card_detail(yaml_text)
+    assert yaml_detail is not None
+    assert yaml_detail["require_all"] is True
+    fallback_ids = render_decision_card_fallback_text(yaml_detail)
+    assert "会签模式：需全员逐人确认（ou_a、ou_b）" in fallback_ids
+
+    # 3. 未传 require_all 时默认为 False，保持普通指定人降级文本
+    plain_detail = extract_decision_card_detail(
+        json.dumps(
+            {
+                "frago_ui_component": "decision-card",
+                "data": {
+                    "type": "single-choice",
+                    "question": "普通审批",
+                    "options": [{"key": "A", "label": "好", "effect": "执行"}],
+                    "allowed_operators": ["ou_wt"],
+                    "allowed_operator_labels": ["汪婷"],
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+    assert plain_detail is not None
+    assert plain_detail["require_all"] is False
+    assert "指定决策人：汪婷" in render_decision_card_fallback_text(plain_detail)
+    assert "会签模式：" not in render_decision_card_fallback_text(plain_detail)

@@ -839,3 +839,192 @@ def test_build_card_action_event_includes_union_id_and_forbidden_does_not_freeze
         assert resp.toast.type == "error"
         assert resp.toast.content == "仅限指定决策人（汪婷）操作该决策卡"
         assert getattr(resp, "card", None) is None
+
+
+# ── 飞书群卡全员会签：Card 2.0 进度渲染 & 流式回调原地活卡刷新 ─────────────────
+
+
+def test_decision_card_2_0_renders_countersign_progress_0_of_3_and_1_of_3():
+    mod = _load_bundled_recipe("feishu_send_message", "wp4_send_countersign")
+
+    # 1. 初始 0/3 会签进度（替换简单指定决策人提示，保留下方可点击按钮）
+    card_0 = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_cs_0",
+            "question": "确认升级全员会签版本吗？",
+            "options": [
+                {"key": "A", "label": "同意", "effect": "立即执行", "recommended": True},
+                {"key": "B", "label": "暂缓", "effect": "继续观察"},
+            ],
+            "allowed_operators": ["ou_wt", "ou_jhw", "ou_zs"],
+            "allowed_operator_labels": ["汪婷", "纪宏伟", "张三"],
+            "require_all": True,
+            "countersign_progress": {
+                "total": 3,
+                "confirmed_count": 0,
+                "pending_count": 3,
+                "confirmed": [],
+                "pending": [
+                    {"operator_id": "ou_wt", "label": "汪婷"},
+                    {"operator_id": "ou_jhw", "label": "纪宏伟"},
+                    {"operator_id": "ou_zs", "label": "张三"},
+                ],
+                "all_signed": False,
+            },
+        },
+        intro_text="请各位评审",
+    )
+    top_0 = card_0["body"]["elements"][0]["content"]
+    assert "**全员会签（已确认 0/3）**" in top_0
+    assert "⏳ **待确认**：汪婷、纪宏伟、张三" in top_0
+    assert "✅ **已确认**" not in top_0
+    assert "每位指定成员各自提交一次；全员确认后卡片自动锁定。" in top_0
+    assert "**指定决策人**" not in top_0
+    btns_0 = [el for el in card_0["body"]["elements"] if el.get("tag") == "button"]
+    assert len(btns_0) == 2
+
+    # 2. 中间态 1/3 会签进度 + 超大内容体积预算降级
+    card_1 = mod.build_decision_card_2_0(
+        {
+            "type": "choice-and-text",
+            "correlation_id": "dec_cs_1",
+            "question": "确认升级方案？",
+            "why": "背景" * 3000,
+            "options": [
+                {"key": "A", "label": "同意", "effect": "按计划上线", "recommended": True},
+                {"key": "B", "label": "暂缓", "effect": "先观察"},
+            ],
+            "allowed_operators": ["ou_wt", "ou_jhw", "ou_zs"],
+            "allowed_operator_labels": ["汪婷", "纪宏伟", "张三"],
+            "require_all": True,
+            "countersign_progress": {
+                "total": 3,
+                "confirmed_count": 1,
+                "pending_count": 2,
+                "confirmed": [
+                    {
+                        "operator_id": "ou_wt",
+                        "label": "汪婷",
+                        "choice_summary": "A · 同意",
+                        "selected_keys": ["A"],
+                        "text": "",
+                    }
+                ],
+                "pending": [
+                    {"operator_id": "ou_jhw", "label": "纪宏伟"},
+                    {"operator_id": "ou_zs", "label": "张三"},
+                ],
+                "all_signed": False,
+            },
+        },
+        intro_text="前言" * 4000,
+    )
+    assert len(json.dumps(card_1, ensure_ascii=False).encode("utf-8")) <= mod.MAX_CARD_JSON_BYTES
+    top_1 = card_1["body"]["elements"][0]["content"]
+    assert "**全员会签（已确认 1/3）**" in top_1
+    assert "✅ **已确认**：汪婷（A · 同意）" in top_1
+    assert "⏳ **待确认**：纪宏伟、张三" in top_1
+    assert "每位指定成员各自提交一次；全员确认后卡片自动锁定。" in top_1
+    forms_1 = [el for el in card_1["body"]["elements"] if el.get("tag") == "form"]
+    assert len(forms_1) == 1
+
+
+def test_stream_handle_card_action_pending_refreshes_live_card_and_answered_freezes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stream_mod = _load_bundled_recipe("feishu_stream_messages", "wp4_stream_countersign")
+    send_mod = _load_bundled_recipe("feishu_send_message", "wp4_send_countersign_for_stream")
+
+    ev = types.SimpleNamespace(
+        event=types.SimpleNamespace(
+            operator=types.SimpleNamespace(
+                open_id="ou_wt",
+                user_id="u_wt",
+                union_id="on_wt",
+            ),
+            action=types.SimpleNamespace(
+                value={"correlation_id": "dec_cs_live", "key": "A"},
+                form_value={},
+            ),
+            context=types.SimpleNamespace(
+                open_message_id="om_cs_live",
+                open_chat_id="oc_group_cs",
+                chat_type="group",
+            ),
+        )
+    )
+
+    live_card = send_mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_cs_live",
+            "question": "会签测试？",
+            "options": [{"key": "A", "label": "同意", "effect": "执行"}],
+            "allowed_operators": ["ou_wt", "ou_jhw", "ou_zs"],
+            "allowed_operator_labels": ["汪婷", "纪宏伟", "张三"],
+            "require_all": True,
+            "countersign_progress": {
+                "total": 3,
+                "confirmed_count": 1,
+                "pending_count": 2,
+                "confirmed": [{"operator_id": "ou_wt", "label": "汪婷", "choice_summary": "A · 同意"}],
+                "pending": [
+                    {"operator_id": "ou_jhw", "label": "纪宏伟"},
+                    {"operator_id": "ou_zs", "label": "张三"},
+                ],
+                "all_signed": False,
+            },
+        }
+    )
+
+    def _extract_card(resp):
+        if isinstance(resp, dict):
+            return (resp.get("toast") or {}), (resp.get("card") or {}).get("data")
+        card_obj = getattr(resp, "card", None)
+        return (
+            {"type": resp.toast.type, "content": resp.toast.content},
+            (getattr(card_obj, "data", None) if card_obj is not None else None),
+        )
+
+    # 1. status="pending" + updated_card -> 返回活卡原地刷新，绝不冻结
+    bus_pending = types.SimpleNamespace(
+        _call=lambda _path, _body, timeout=2.3: {
+            "ok": True,
+            "status": "pending",
+            "toast": {"type": "success", "content": "已记录你的确认（1/3），等待其余成员确认"},
+            "updated_card": live_card,
+        }
+    )
+    monkeypatch.setattr(stream_mod.FeishuStreamMessages, "bus", property(lambda _self: bus_pending))
+    rec = stream_mod.FeishuStreamMessages(params={})
+    toast_p, card_p = _extract_card(rec._handle_card_action(ev))
+    assert toast_p["type"] == "success"
+    assert "1/3" in toast_p["content"]
+    assert card_p == live_card
+    assert any(el.get("tag") == "button" for el in card_p["body"]["elements"])
+    assert card_p["header"]["template"] != "green"
+
+    # 2. status="answered" -> 返回冻结态卡片并展示全员汇总结果（无交互组件）
+    bus_answered = types.SimpleNamespace(
+        _call=lambda _path, _body, timeout=2.3: {
+            "ok": True,
+            "status": "answered",
+            "toast": {"type": "success", "content": "全员已确认（3/3），决策已落盘"},
+            "resolved_summary": {
+                "answer_text": "【answer】全员会签完成（3/3）：\n- 汪婷：A · 同意\n- 纪宏伟：A · 同意\n- 张三：A · 同意",
+                "answered_by": "汪婷、纪宏伟、张三",
+                "answered_at": "2026-12-30T18:20:00+08:00",
+            },
+        }
+    )
+    monkeypatch.setattr(stream_mod.FeishuStreamMessages, "bus", property(lambda _self: bus_answered))
+    toast_a, card_a = _extract_card(rec._handle_card_action(ev))
+    assert toast_a["type"] == "success"
+    assert "3/3" in toast_a["content"]
+    assert card_a is not None
+    assert card_a["header"]["template"] == "green"
+    assert card_a["header"]["title"]["content"] == "已提交决策"
+    assert all(el.get("tag") == "markdown" for el in card_a["body"]["elements"])
+    assert "全员会签完成（3/3）" in card_a["body"]["elements"][0]["content"]
+    assert "操作人：汪婷、纪宏伟、张三" in card_a["body"]["elements"][0]["content"]

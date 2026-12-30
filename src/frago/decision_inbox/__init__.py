@@ -32,12 +32,15 @@ from frago.decision_inbox.service import (
     register_channel_delivery_hook,
 )
 from frago.decision_inbox.store import (
+    CountersignRecordResult,
     DecisionInboxStore,
+    compute_countersign_progress,
     resolve_decision_inbox_dir,
 )
 
 __all__ = [
     "DEFAULT_TTL_HOURS",
+    "CountersignRecordResult",
     "DecisionConflictError",
     "DecisionInboxError",
     "DecisionInboxService",
@@ -51,6 +54,7 @@ __all__ = [
     "build_dedup_key",
     "build_outbound_decision_card",
     "card_in",
+    "compute_countersign_progress",
     "extract_decision_card_detail",
     "format_decision_answer",
     "get_channel_delivery_hook",

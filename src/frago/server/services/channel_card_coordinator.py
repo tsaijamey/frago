@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import importlib.resources
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -28,6 +31,7 @@ from frago.decision_inbox import (
     DecisionInboxService,
     DecisionNotFoundError,
     InvalidDecisionTransitionError,
+    build_outbound_decision_card,
     format_decision_answer,
     get_decision_inbox_service,
 )
@@ -139,6 +143,75 @@ def _resolved_summary_from_item(item: dict[str, Any]) -> dict[str, Any]:
         "answered_by": str(res.get("actor") or "human"),
         "answered_at": _iso_time(res.get("decided_at") or item.get("updated_at")),
     }
+
+
+@functools.lru_cache(maxsize=1)
+def _load_feishu_decision_card_builder() -> Callable[[dict[str, Any], str], dict[str, Any]]:
+    """无副作用加载随包 ``feishu_send_message`` 的纯 ``build_decision_card_2_0`` 构建器。"""
+    recipe_file = importlib.resources.files(
+        "frago.resources.recipes.atomic.system.feishu_send_message"
+    ).joinpath("recipe.py")
+    source = recipe_file.read_text(encoding="utf-8")
+    ns: dict[str, Any] = {
+        "__name__": "_frago_feishu_send_message_pure_helpers",
+        "__file__": str(recipe_file),
+        "_FRAGO_IMPORT_PURE_HELPERS": True,
+    }
+    exec(compile(source, str(recipe_file), "exec"), ns)  # noqa: S102
+    builder = ns.get("build_decision_card_2_0")
+    if not callable(builder):
+        raise RuntimeError("feishu_send_message 缺少可调用的 build_decision_card_2_0")
+    return builder
+
+
+def _build_live_feishu_card(item: dict[str, Any]) -> dict[str, Any]:
+    """基于决策收件箱最新条目原貌与会签进度，原地重绘可交互飞书 Card 2.0 活卡。"""
+    outbound_card = build_outbound_decision_card(item)
+    builder = _load_feishu_decision_card_builder()
+    return builder(outbound_card, "")
+
+
+def _match_countersign_operator(
+    rc: dict[str, Any],
+    *,
+    ext_uid: str,
+    aliases: list[str],
+    display_name: str,
+) -> tuple[str, str]:
+    """按 ``allowed_operators`` 与操作人别名交集匹配规范 ID 及显示名。"""
+    raw_ops = [
+        str(x).strip()
+        for x in (rc.get("allowed_operators") or rc.get("allowed_senders") or [])
+        if str(x or "").strip()
+    ]
+    raw_labels = (
+        [str(x).strip() for x in rc["allowed_operator_labels"]]
+        if isinstance(rc.get("allowed_operator_labels"), list)
+        else []
+    )
+    alias_set = set(aliases)
+    matched_id = ""
+    matched_idx = -1
+    for idx, op in enumerate(raw_ops):
+        if op in alias_set:
+            matched_id = op
+            matched_idx = idx
+            break
+    if not matched_id:
+        matched_id = ext_uid or (aliases[0] if aliases else "channel_user")
+
+    label_from_rc = (
+        raw_labels[matched_idx]
+        if 0 <= matched_idx < len(raw_labels) and raw_labels[matched_idx]
+        else ""
+    )
+    if label_from_rc and label_from_rc != matched_id:
+        resolved_label = label_from_rc
+    elif display_name and display_name != "channel_user":
+        resolved_label = display_name
+    else:
+        resolved_label = label_from_rc or matched_id
+    return matched_id, resolved_label
 
 
 def _authorize_operator(
@@ -475,6 +548,153 @@ async def handle_card_action(
             "correlation_id": proposal_id,
             "status": cur_status,
             "toast": {"type": "error", "content": invalid_reason},
+        }
+
+    # 4.5 全员会签模式（require_all=True 且指定名单非空）：逐人记录、原地刷新活卡、全员确认后统一结案
+    rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
+    allowed_ops = [
+        str(x).strip()
+        for x in (rc.get("allowed_operators") or rc.get("allowed_senders") or [])
+        if str(x or "").strip()
+    ]
+    if bool(rc.get("require_all")) and allowed_ops:
+        canonical_op_id, canonical_op_label = _match_countersign_operator(
+            rc,
+            ext_uid=ext_uid,
+            aliases=aliases,
+            display_name=display_name,
+        )
+        try:
+            updated, already_signed, all_signed, progress = inbox_svc.submit_countersign(
+                proposal_id,
+                operator_id=canonical_op_id,
+                operator_label=canonical_op_label,
+                selected_keys=selected_keys,
+                text=text,
+                idempotency_key=idempotency_key or None,
+                now=ts,
+            )
+        except DecisionConflictError:
+            latest = inbox_svc.store.get(proposal_id) or item
+            latest_status = str(latest.get("status") or "")
+            if latest_status == "expired":
+                err_code, out_status, msg = "CARD_EXPIRED", "expired", "该决策卡已超时失效"
+            elif latest_status == "superseded":
+                err_code, out_status, msg = "CARD_SUPERSEDED", "superseded", "该决策卡已被新消息替代"
+            else:
+                err_code = "ALREADY_RESOLVED"
+                out_status = "answered" if latest_status == "resolved" else "rejected"
+                msg = "该决策卡已被其他终端处理"
+            return 409, {
+                "ok": False,
+                "error_code": err_code,
+                "proposal_id": proposal_id,
+                "correlation_id": proposal_id,
+                "status": out_status,
+                "toast": {"type": "warning", "content": msg},
+                "resolved_summary": _resolved_summary_from_item(latest),
+            }
+        except (InvalidDecisionTransitionError, DecisionNotFoundError) as exc:
+            return 422, {
+                "ok": False,
+                "error_code": "INVALID_SUBMISSION",
+                "proposal_id": proposal_id,
+                "correlation_id": proposal_id,
+                "status": cur_status,
+                "toast": {"type": "error", "content": str(exc)},
+            }
+
+        done_count = int(progress["confirmed_count"])
+        total_count = int(progress["total"])
+
+        if already_signed:
+            live_card = _build_live_feishu_card(updated)
+            return 200, {
+                "ok": True,
+                "error_code": "ALREADY_SIGNED",
+                "proposal_id": proposal_id,
+                "correlation_id": proposal_id,
+                "status": "pending",
+                "toast": {
+                    "type": "info",
+                    "content": f"你已完成确认，正在等待其余成员（{done_count}/{total_count}）",
+                },
+                "countersign_progress": progress,
+                "updated_card": live_card,
+                "dispatched": False,
+            }
+
+        if not all_signed:
+            live_card = _build_live_feishu_card(updated)
+            with contextlib.suppress(Exception):
+                from frago.server.websocket import broadcast_decision_inbox_update
+
+                await broadcast_decision_inbox_update(
+                    None, action="countersign_progress", proposal_id=proposal_id
+                )
+            return 200, {
+                "ok": True,
+                "error_code": None,
+                "proposal_id": proposal_id,
+                "correlation_id": proposal_id,
+                "status": "pending",
+                "toast": {
+                    "type": "success",
+                    "content": f"已记录你的确认（{done_count}/{total_count}），等待其余成员确认",
+                },
+                "countersign_progress": progress,
+                "updated_card": live_card,
+                "dispatched": False,
+            }
+
+        # 最后一位成员完成会签：跨端冻结卡片 + 替代同会话其余挂起卡 + 唯一一次汇总唤醒
+        summary = _resolved_summary_from_item(updated)
+        canonical_answer = summary["answer_text"]
+        trigger_patch_card_for_items(
+            [updated],
+            status="answered",
+            summary_text=canonical_answer,
+        )
+        superseded_others = inbox_svc.supersede_pending_for_conv(
+            conv_key=updated.get("conv_key") or ctx.get("conv_key") or None,
+            session_id=updated.get("session_id"),
+            reason="同会话已有新决策回执，旧卡自动失效",
+            actor="system",
+            exclude_proposal_id=proposal_id,
+            now=ts,
+        )
+        if superseded_others:
+            trigger_patch_card_for_items(
+                superseded_others,
+                status="superseded",
+                summary_text="同会话已有新决策回执，旧卡已失效",
+            )
+        dispatched = await _dispatch_wakeup(
+            updated,
+            canonical_answer=canonical_answer,
+            fallback_conv_key=ctx.get("conv_key", ""),
+            fallback_channel=payload_channel,
+            fallback_ext_msg_id=ctx.get("external_message_id", ""),
+        )
+        with contextlib.suppress(Exception):
+            from frago.server.websocket import broadcast_decision_inbox_update
+
+            await broadcast_decision_inbox_update(None, action="resolve", proposal_id=proposal_id)
+
+        return 200, {
+            "ok": True,
+            "error_code": None,
+            "proposal_id": proposal_id,
+            "correlation_id": proposal_id,
+            "status": "answered",
+            "canonical_answer": canonical_answer,
+            "toast": {
+                "type": "success",
+                "content": f"全员已确认（{total_count}/{total_count}），决策已落盘",
+            },
+            "resolved_summary": summary,
+            "countersign_progress": progress,
+            "dispatched": dispatched,
         }
 
     # 5. 原子状态跃迁 + 幂等落盘

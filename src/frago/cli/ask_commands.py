@@ -411,6 +411,7 @@ def validate_and_build_component(
     request: str | None,
     changes: str | None,
     allowed_operators: tuple[str, ...] = (),
+    require_all: bool = False,
 ) -> dict[str, Any]:
     """按组件类型校验所有输入参数，生成前端 UI 交互组件所需的结构化数据。"""
     _check_unattended_ask_guard()
@@ -531,6 +532,12 @@ def validate_and_build_component(
         allowed_operators,
         on_error=lambda msg: _raise_for_component(component_type, msg),
     )
+    if require_all and not parsed_allowed_ops:
+        _raise_for_component(
+            component_type,
+            "--require-all / --countersign（全员会签模式）必须同时通过 --assignee / --allowed-operator 指定至少 1 位决策人"
+            '（例如 --assignee "ou_xxx|汪婷" --assignee "ou_yyy|纪宏伟" --require-all）。',
+        )
 
     data: dict[str, Any] = {
         "type": component_type,
@@ -556,6 +563,8 @@ def validate_and_build_component(
         data["allowed_operators"] = parsed_allowed_ops
         if parsed_allowed_labels:
             data["allowed_operator_labels"] = parsed_allowed_labels
+    if require_all:
+        data["require_all"] = True
 
     return {
         "frago_ui_component": UI_COMPONENT_MARKER,
@@ -643,6 +652,14 @@ def _common_component_options(func: Any) -> Any:
             multiple=True,
             help='选填：指定允许操作此卡片的决策人（可多次传入），格式为 "ID"、"ID|显示名" 或 "@sender"（如 "ou_xxx|汪婷"、"@sender|发起人"）。',
         ),
+        click.option(
+            "--require-all",
+            "--countersign",
+            "require_all",
+            is_flag=True,
+            default=False,
+            help="选填：启用全员会签模式（须配合 --assignee / --allowed-operator 使用，需全部指定决策人逐一确认后卡片才冻结并汇总回调）。",
+        ),
     ]
     for dec in reversed(decorators):
         func = dec(func)
@@ -671,6 +688,7 @@ def _make_subcommand(component_type: str, short_help: str) -> click.Command:
         request: str | None,
         changes: str | None,
         allowed_operators_raw: tuple[str, ...],
+        require_all: bool,
     ) -> None:
         payload = validate_and_build_component(
             component_type=component_type,
@@ -686,6 +704,7 @@ def _make_subcommand(component_type: str, short_help: str) -> click.Command:
             request=request,
             changes=changes,
             allowed_operators=allowed_operators_raw,
+            require_all=require_all,
         )
         # 单行紧凑输出，避免 agent 在命令后接 `| tail -N` / `| head -N` 按行截断时把多行 JSON 切碎。
         click.echo(json.dumps(payload, ensure_ascii=False))

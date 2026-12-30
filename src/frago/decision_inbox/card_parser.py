@@ -181,6 +181,7 @@ def _normalize_card_detail(data: dict[str, Any], *, fallback_question: str) -> d
         "changes": changes,
         "allowed_operators": allowed_operators,
         "allowed_operator_labels": allowed_operator_labels,
+        "require_all": bool(data.get("require_all", False)),
     }
 
 
@@ -256,6 +257,7 @@ def extract_decision_card_detail(answer: str) -> dict[str, Any] | None:
             "changes": None,
             "allowed_operators": [],
             "allowed_operator_labels": [],
+            "require_all": False,
         }
     return _normalize_card_detail(data, fallback_question=question)
 
@@ -313,7 +315,9 @@ def render_decision_card_fallback_text(card: dict[str, Any]) -> str:
     lines: list[str] = []
     if question:
         lines.append(question)
-    if assignee_display:
+    if card.get("require_all") and assignee_display:
+        lines.append(f"会签模式：需全员逐人确认（{'、'.join(assignee_display)}）")
+    elif assignee_display:
         lines.append(f"指定决策人：{'、'.join(assignee_display)}")
     if why:
         lines.append(f"原因：{why}")

@@ -659,3 +659,74 @@ class TestAskAllowedOperators:
         assert expected_fragment in res.output
         assert "frago app ask single-choice" in res.output
         assert "frago app ask text-answer" not in res.output
+
+
+class TestAskRequireAll:
+    @pytest.mark.parametrize(
+        ("subcmd", "base_args", "flag"),
+        [
+            ("single-choice", ["-q", "是否发布？", "-o", "A|发布|执行发布"], "--require-all"),
+            ("multi-choice", ["-q", "选哪些模块？", "-o", "A|支付|通知支付", "-o", "B|风控|通知风控"], "--countersign"),
+            ("text-answer", ["-q", "请填写审批意见"], "--require-all"),
+            ("choice-and-text", ["-q", "请确认窗口并补充意见", "-o", "A|今晚|22:00 执行", "--multi"], "--countersign"),
+        ],
+    )
+    def test_require_all_and_countersign_alias_across_all_subcommands(
+        self, subcmd: str, base_args: list[str], flag: str
+    ) -> None:
+        runner = CliRunner()
+        res = runner.invoke(
+            ask_group,
+            [
+                subcmd,
+                *base_args,
+                "--assignee",
+                "ou_wt|汪婷",
+                "--allowed-operator",
+                "ou_jhw|纪宏伟",
+                flag,
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        assert "\n" not in res.output.strip()
+        data = json.loads(res.output)["data"]
+        assert data["require_all"] is True
+        assert data["allowed_operators"] == ["ou_wt", "ou_jhw"]
+        assert data["allowed_operator_labels"] == ["汪婷", "纪宏伟"]
+
+    @pytest.mark.parametrize(
+        ("subcmd", "base_args", "flag"),
+        [
+            ("single-choice", ["-q", "是否发布？", "-o", "A|发布|执行发布"], "--require-all"),
+            ("multi-choice", ["-q", "选哪些？", "-o", "A|甲|执行甲"], "--countersign"),
+            ("text-answer", ["-q", "请批注"], "--require-all"),
+            ("choice-and-text", ["-q", "请确认", "-o", "A|同意|通过"], "--countersign"),
+        ],
+    )
+    def test_require_all_without_assignee_rejected_with_component_example(
+        self, subcmd: str, base_args: list[str], flag: str
+    ) -> None:
+        runner = CliRunner()
+        res = runner.invoke(ask_group, [subcmd, *base_args, flag])
+        assert res.exit_code != 0
+        assert "--assignee" in res.output
+        assert f"frago app ask {subcmd}" in res.output
+
+    def test_without_require_all_omits_field_for_backward_compat(self) -> None:
+        runner = CliRunner()
+        res = runner.invoke(
+            ask_group,
+            [
+                "single-choice",
+                "-q",
+                "普通指定人卡片？",
+                "-o",
+                "A|同意|执行",
+                "--assignee",
+                "ou_wt|汪婷",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.output)["data"]
+        assert "require_all" not in data
+        assert data["allowed_operators"] == ["ou_wt"]

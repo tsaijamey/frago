@@ -1501,7 +1501,12 @@ class FeishuStreamMessages(Recipe):
             "已提交决策" if body.get("ok") else "该决策卡暂不可用"
         )
         status = str(body.get("status") or "answered")
-        if body.get("ok") or status in ("answered", "superseded", "expired"):
+        updated_card = body.get("updated_card") if isinstance(body, dict) else None
+        if status == "pending":
+            if isinstance(updated_card, dict) and updated_card:
+                return _build_card_trigger_response(toast_type, toast_content, updated_card)
+            return _build_card_trigger_response(toast_type, toast_content)
+        if status in ("answered", "superseded", "expired") or body.get("ok"):
             frozen = build_frozen_card(body.get("resolved_summary"), status=status)
             return _build_card_trigger_response(toast_type, toast_content, frozen)
         return _build_card_trigger_response(toast_type, toast_content)

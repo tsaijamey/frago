@@ -29,49 +29,59 @@ import tempfile
 from pathlib import Path
 from urllib.parse import unquote
 
-from frago_recipe import Recipe
+if globals().get("_FRAGO_IMPORT_PURE_HELPERS"):
 
-# 飞书是国内服务，带着代理打飞书会被判地域异常。
-# 仅清理代理环境变量还不够：Python 的 requests / urllib 在无环境变量时会回退读取
-# 操作系统级代理（macOS/Windows 系统代理），必须同时把飞书域名写入 NO_PROXY 兜底。
-# 以上操作必须在 import lark_oapi 之前完成。
-for _leaked in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-                "http_proxy", "https_proxy", "all_proxy"):
-    os.environ.pop(_leaked, None)
-_NO_PROXY_REQUIRED = (
-    "open.feishu.cn",
-    ".feishu.cn",
-    "feishu.cn",
-    "open.larksuite.com",
-    ".larksuite.com",
-    "localhost",
-    "127.0.0.1",
-    "::1",
-)
-_existing_no_proxy = [
-    item.strip()
-    for key in ("NO_PROXY", "no_proxy")
-    for item in os.environ.get(key, "").split(",")
-    if item.strip()
-]
-_merged_no_proxy = ",".join(dict.fromkeys([*_existing_no_proxy, *_NO_PROXY_REQUIRED]))
-os.environ["NO_PROXY"] = _merged_no_proxy
-os.environ["no_proxy"] = _merged_no_proxy
+    class Recipe:  # type: ignore[no-redef]
+        """纯函数安全导入模式占位基类（跳过代理清理、lark_oapi 导入与 main 入口）。"""
 
-import lark_oapi as lark  # noqa: E402
-from lark_oapi.api.im.v1 import (  # noqa: E402
-    CreateFileRequest,
-    CreateFileRequestBody,
-    CreateImageRequest,
-    CreateImageRequestBody,
-    CreateMessageRequest,
-    CreateMessageRequestBody,
-    DeleteMessageRequest,
-    PatchMessageRequest,
-    PatchMessageRequestBody,
-    ReplyMessageRequest,
-    ReplyMessageRequestBody,
-)
+        @classmethod
+        def main(cls, _argv=None):
+            return None
+
+else:
+    from frago_recipe import Recipe
+
+    # 飞书是国内服务，带着代理打飞书会被判地域异常。
+    # 仅清理代理环境变量还不够：Python 的 requests / urllib 在无环境变量时会回退读取
+    # 操作系统级代理（macOS/Windows 系统代理），必须同时把飞书域名写入 NO_PROXY 兜底。
+    # 以上操作必须在 import lark_oapi 之前完成。
+    for _leaked in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy"):
+        os.environ.pop(_leaked, None)
+    _NO_PROXY_REQUIRED = (
+        "open.feishu.cn",
+        ".feishu.cn",
+        "feishu.cn",
+        "open.larksuite.com",
+        ".larksuite.com",
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    )
+    _existing_no_proxy = [
+        item.strip()
+        for key in ("NO_PROXY", "no_proxy")
+        for item in os.environ.get(key, "").split(",")
+        if item.strip()
+    ]
+    _merged_no_proxy = ",".join(dict.fromkeys([*_existing_no_proxy, *_NO_PROXY_REQUIRED]))
+    os.environ["NO_PROXY"] = _merged_no_proxy
+    os.environ["no_proxy"] = _merged_no_proxy
+
+    import lark_oapi as lark  # noqa: E402
+    from lark_oapi.api.im.v1 import (  # noqa: E402
+        CreateFileRequest,
+        CreateFileRequestBody,
+        CreateImageRequest,
+        CreateImageRequestBody,
+        CreateMessageRequest,
+        CreateMessageRequestBody,
+        DeleteMessageRequest,
+        PatchMessageRequest,
+        PatchMessageRequestBody,
+        ReplyMessageRequest,
+        ReplyMessageRequestBody,
+    )
 
 #: 后缀（小写）→ 上传时声明的 file_type。其余一律 stream，尤其是视频。
 FILE_TYPE_BY_SUFFIX = {
@@ -2060,7 +2070,11 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
     why = str(card.get("why") or "").strip()
     from_who = str(card.get("from") or "").strip()
     request_text = str(card.get("request") or "").strip()
-    changes = str(card.get("changes") or "").strip()
+    changes_raw = card.get("changes")
+    if isinstance(changes_raw, list):
+        changes = "；".join(str(c).strip() for c in changes_raw if str(c).strip())
+    else:
+        changes = str(changes_raw or "").strip()
     draft = str(card.get("draft") or "")
     suggestions = [str(s).strip() for s in (card.get("suggestions") or []) if str(s).strip()]
     multi = bool(card.get("multi", False))
@@ -2077,6 +2091,51 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
         if str(x or "").strip()
     ]
     assignee_display = allowed_operator_labels or allowed_operators
+    require_all = bool(card.get("require_all", False))
+    raw_progress = card.get("countersign_progress")
+    countersign_block_md = ""
+    if require_all:
+        if isinstance(raw_progress, dict):
+            confirmed_items = [x for x in (raw_progress.get("confirmed") or []) if isinstance(x, dict)]
+            pending_items = [x for x in (raw_progress.get("pending") or []) if isinstance(x, dict)]
+            confirmed_count = int(raw_progress.get("confirmed_count", len(confirmed_items)))
+            pending_count = int(raw_progress.get("pending_count", len(pending_items)))
+            total_count = int(raw_progress.get("total", confirmed_count + pending_count))
+        else:
+            confirmed_items = []
+            pending_items = [{"label": name} for name in assignee_display]
+            confirmed_count = 0
+            pending_count = len(pending_items)
+            total_count = len(pending_items)
+
+        if total_count > 0:
+            cs_lines: list[str] = [f"**全员会签（已确认 {confirmed_count}/{total_count}）**"]
+            if confirmed_count > 0:
+                conf_parts: list[str] = []
+                for entry in confirmed_items:
+                    lbl = str(
+                        entry.get("label")
+                        or entry.get("operator_label")
+                        or entry.get("operator_id")
+                        or ""
+                    ).strip()
+                    choice_sum = str(entry.get("choice_summary") or "").strip()
+                    if choice_sum:
+                        conf_parts.append(f"{lbl}（{_truncate_text(choice_sum, 60)}）")
+                    elif lbl:
+                        conf_parts.append(lbl)
+                if conf_parts:
+                    cs_lines.append(f"✅ **已确认**：{_truncate_text('、'.join(conf_parts), 400)}")
+            if pending_count > 0:
+                pend_names = [
+                    str(entry.get("label") or entry.get("operator_id") or "").strip()
+                    for entry in pending_items
+                ]
+                pend_names = [n for n in pend_names if n]
+                if pend_names:
+                    cs_lines.append(f"⏳ **待确认**：{_truncate_text('、'.join(pend_names), 240)}")
+            cs_lines.append("每位指定成员各自提交一次；全员确认后卡片自动锁定。")
+            countersign_block_md = "\n".join(cs_lines)
 
     title_text = str(card.get("title") or "").strip() or (
         "请确认（含不可撤回操作）" if has_irreversible else "需要你的决策确认"
@@ -2085,7 +2144,14 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
     def _assemble(intro_lim: int, why_lim: int, q_lim: int, changes_lim: int) -> dict:
         elements: list[dict] = []
 
-        if assignee_display:
+        if countersign_block_md:
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "content": countersign_block_md,
+                }
+            )
+        elif assignee_display:
             assignee_text = _truncate_text("、".join(assignee_display), 200)
             elements.append(
                 {
