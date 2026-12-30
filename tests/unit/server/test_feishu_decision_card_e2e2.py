@@ -675,8 +675,27 @@ class TestGap2WebUICrossSurfaceFeishuFreeze:
             assert res0 == {"resolved": 0, "superseded": 0}
             assert patched == []
 
-            # 2) WebUI 点卡发送【answer】A · 按推荐继续 —— ... -> 最新卡 resolved(green)，更早卡 superseded(grey)
+            # 2) WebUI 点卡发送【answer】A · 按推荐继续 —— ... -> 最新飞书卡 resolved(green)，
+            #    受 v1.5.174 渠道持久化策略保护的更早飞书并行卡保持 pending，webui 线性旧卡 superseded(grey)
             old_card = _seed_feishu_card(svc, external_message_id="om_older", now=now_ts - 20.0, turn_marker="m_old")
+            old_webui = svc.register_channel_card(
+                card={
+                    "action_type": "single-choice",
+                    "question": "线性工作台旧卡",
+                    "options": [{"key": "A", "label": "继续"}],
+                },
+                conv_key="feishu:oc_e2e_1",
+                channel="webui",
+                turn_marker="m_old_webui",
+                session_id="sess_e2e_1",
+                now=now_ts - 15.0,
+            )
+            svc.bind_delivery_result(
+                old_webui["proposal_id"],
+                external_message_id="om_old_webui",
+                channel="webui",
+                conv_key="feishu:oc_e2e_1",
+            )
             new_card = _seed_feishu_card(svc, external_message_id="om_newer", now=now_ts - 10.0, turn_marker="m_new")
             res1 = await coord.sync_external_cards_after_session_reply(
                 "sess_e2e_1",
@@ -687,7 +706,8 @@ class TestGap2WebUICrossSurfaceFeishuFreeze:
             await asyncio.sleep(0.02)
             assert res1 == {"resolved": 1, "superseded": 1}
             assert svc.get(new_card["proposal_id"])["status"] == "resolved"
-            assert svc.get(old_card["proposal_id"])["status"] == "superseded"
+            assert svc.get(old_card["proposal_id"])["status"] == "pending"
+            assert svc.get(old_webui["proposal_id"])["status"] == "superseded"
             assert any(
                 p["proposal_id"] == new_card["proposal_id"]
                 and p["status"] == "answered"
@@ -695,14 +715,28 @@ class TestGap2WebUICrossSurfaceFeishuFreeze:
                 for p in patched
             )
             assert any(
-                p["proposal_id"] == old_card["proposal_id"]
+                p["proposal_id"] == old_webui["proposal_id"]
                 and p["status"] == "superseded"
                 for p in patched
             )
 
-            # 3) 自由编辑后无法匹配选项的【answer】 -> 安全降级 superseded
+            # 3) 自由编辑后无法匹配选项的【answer】 -> 飞书持久化卡受 v1.5.174 保护保持 pending，webui 线性卡降级 superseded
             patched.clear()
             c3 = _seed_feishu_card(svc, external_message_id="om_free_edit", now=now_ts - 5.0, turn_marker="m_free")
+            c3_webui = svc.register_channel_card(
+                card={"action_type": "single-choice", "question": "自由编辑旧卡", "options": [{"key": "A", "label": "好"}]},
+                conv_key="feishu:oc_e2e_1",
+                channel="webui",
+                turn_marker="m_free_webui",
+                session_id="sess_e2e_1",
+                now=now_ts - 4.0,
+            )
+            svc.bind_delivery_result(
+                c3_webui["proposal_id"],
+                external_message_id="om_free_webui",
+                channel="webui",
+                conv_key="feishu:oc_e2e_1",
+            )
             res2 = await coord.sync_external_cards_after_session_reply(
                 "sess_e2e_1",
                 text="【answer】我手写了一段不在选项里的话",
@@ -711,13 +745,29 @@ class TestGap2WebUICrossSurfaceFeishuFreeze:
             )
             await asyncio.sleep(0.02)
             assert res2 == {"resolved": 0, "superseded": 1}
-            assert svc.get(c3["proposal_id"])["status"] == "superseded"
+            assert svc.get(c3["proposal_id"])["status"] == "pending"
+            assert svc.get(c3_webui["proposal_id"])["status"] == "superseded"
+            assert patched[0]["proposal_id"] == c3_webui["proposal_id"]
             assert patched[0]["status"] == "superseded"
             assert patched[0]["source_surface"] == "webui"
 
-            # 4) 普通续聊消息 -> superseded
+            # 4) 普通续聊消息 -> 飞书持久化卡受 v1.5.174 保护保持 pending，webui 线性卡 superseded
             patched.clear()
             c4 = _seed_feishu_card(svc, external_message_id="om_chat", now=now_ts - 2.0, turn_marker="m_chat")
+            c4_webui = svc.register_channel_card(
+                card={"action_type": "single-choice", "question": "续聊旧卡", "options": [{"key": "A", "label": "好"}]},
+                conv_key="feishu:oc_e2e_1",
+                channel="webui",
+                turn_marker="m_chat_webui",
+                session_id="sess_e2e_1",
+                now=now_ts - 1.0,
+            )
+            svc.bind_delivery_result(
+                c4_webui["proposal_id"],
+                external_message_id="om_chat_webui",
+                channel="webui",
+                conv_key="feishu:oc_e2e_1",
+            )
             res3 = await coord.sync_external_cards_after_session_reply(
                 "sess_e2e_1",
                 text="先别管刚才那张卡，帮我看下日志",
@@ -726,7 +776,8 @@ class TestGap2WebUICrossSurfaceFeishuFreeze:
             )
             await asyncio.sleep(0.02)
             assert res3 == {"resolved": 0, "superseded": 1}
-            assert svc.get(c4["proposal_id"])["status"] == "superseded"
+            assert svc.get(c4["proposal_id"])["status"] == "pending"
+            assert svc.get(c4_webui["proposal_id"])["status"] == "superseded"
 
         asyncio.run(_run())
 

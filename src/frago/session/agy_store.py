@@ -1225,6 +1225,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     records: list[dict[str, Any]] = []
     last_user_pos: int | None = None
     last_user_step: Any = None
+    degraded_from_full = False
     while True:
         exhausted = window >= file_size
         records = _iter_records(path, tail_bytes=None if exhausted else window)
@@ -1237,13 +1238,29 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         if last_user_pos is not None:
             break
         if exhausted:
-            _latest_turn_cache_put(cache_key, stat_sig, None, None)
+            # 完整版转录损坏或尚未落出有效记录时，优雅退回同目录精简版 transcript.jsonl
+            if not degraded_from_full and path.name == "transcript_full.jsonl":
+                fallback = transcript_path(conversation_id)
+                if fallback != path:
+                    try:
+                        fb_st = fallback.stat()
+                    except OSError:
+                        fb_st = None
+                    if fb_st is not None and int(fb_st.st_size) > 0:
+                        path = fallback
+                        file_size = int(fb_st.st_size)
+                        window = _TAIL_BYTES
+                        degraded_from_full = True
+                        continue
+            if not degraded_from_full:
+                _latest_turn_cache_put(cache_key, stat_sig, None, None)
             return None
         window *= 2
         try:
             st = path.stat()
             file_size = int(st.st_size)
-            stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
+            if not degraded_from_full:
+                stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
         except OSError:
             return None
 
@@ -1539,7 +1556,8 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 turn_outcome="completed",
                 tool_decision_cards=cards_tuple,
             )
-    _latest_turn_cache_put(cache_key, stat_sig, next_timer_expiry, result)
+    if not degraded_from_full:
+        _latest_turn_cache_put(cache_key, stat_sig, next_timer_expiry, result)
     return result
 
 

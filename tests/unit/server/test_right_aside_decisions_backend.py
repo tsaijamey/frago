@@ -850,10 +850,15 @@ class TestRealtimeBroadcastAndChannelCardSupersede:
                 }
             )
 
-        def _fake_patch(items, *, status: str, summary_text: str):
+        def _fake_patch(items, *, status: str, summary_text: str = "", **kwargs):
             for it in items:
                 patched_cards.append(
-                    {"proposal_id": it["proposal_id"], "status": status, "summary_text": summary_text}
+                    {
+                        "proposal_id": it["proposal_id"],
+                        "status": status,
+                        "summary_text": summary_text,
+                        "source_surface": kwargs.get("source_surface"),
+                    }
                 )
 
         monkeypatch.setattr("frago.server.websocket.broadcast_decision_inbox_update", _fake_broadcast)
@@ -864,13 +869,24 @@ class TestRealtimeBroadcastAndChannelCardSupersede:
         client = TestClient(app, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         svc = get_decision_inbox_service()
 
-        # 1) 原会话点卡作答 -> 广播 decision_inbox_update + 允许自动替代的渠道卡与搁置影子均 superseded，飞书持久化卡受 v1.5.174 保护保持 pending
+        # 1) 原会话点卡作答 -> 广播 decision_inbox_update + 目标飞书卡联动落盘 resolved 并回刷绿卡，
+        #    允许自动替代的 webui 渠道卡与搁置影子均 superseded，其余并行飞书持久卡受 v1.5.174 保护保持 pending
+        ch0_feishu = svc.register_channel_card(
+            card={"type": "single-choice", "question": "另一张并行飞书卡？", "options": [{"key": "A", "label": "方案 A"}]},
+            conv_key=conv_key,
+            channel="feishu",
+            turn_marker="tm_rt_0_fs",
+            session_id=sid,
+            now=time.time() - 30.0,
+        )
+        svc.bind_delivery_result(ch0_feishu["proposal_id"], external_message_id="om_rt_0_fs", channel="feishu", conv_key=conv_key)
         ch1 = svc.register_channel_card(
             card={"type": "single-choice", "question": "是否发布版本？", "options": [{"key": "A", "label": "方案 A"}]},
             conv_key=conv_key,
             channel="webui",
             turn_marker="tm_rt_1",
             session_id=sid,
+            now=time.time() - 20.0,
         )
         svc.bind_delivery_result(ch1["proposal_id"], external_message_id="om_rt_1", channel="webui", conv_key=conv_key)
         ch1_feishu = svc.register_channel_card(
@@ -879,6 +895,7 @@ class TestRealtimeBroadcastAndChannelCardSupersede:
             channel="feishu",
             turn_marker="tm_rt_1_fs",
             session_id=sid,
+            now=time.time() - 10.0,
         )
         svc.bind_delivery_result(ch1_feishu["proposal_id"], external_message_id="om_rt_1_fs", channel="feishu", conv_key=conv_key)
         shadow1 = svc.propose(
@@ -896,7 +913,14 @@ class TestRealtimeBroadcastAndChannelCardSupersede:
         assert r1.status_code == 200
         assert svc.get(ch1["proposal_id"])["status"] == "superseded"
         assert svc.get(shadow1["proposal_id"])["status"] == "superseded"
-        assert svc.get(ch1_feishu["proposal_id"])["status"] == "pending"
+        assert svc.get(ch1_feishu["proposal_id"])["status"] == "resolved"
+        assert svc.get(ch0_feishu["proposal_id"])["status"] == "pending"
+        assert any(
+            p["proposal_id"] == ch1_feishu["proposal_id"]
+            and p["status"] == "answered"
+            and p["source_surface"] == "webui"
+            for p in patched_cards
+        )
         assert any(p["proposal_id"] == ch1["proposal_id"] and p["status"] == "superseded" for p in patched_cards)
         assert any(b["action"] == "session_reply" and b["session_id"] == sid for b in broadcasts)
 
@@ -915,7 +939,7 @@ class TestRealtimeBroadcastAndChannelCardSupersede:
         r2 = client.post(f"/api/workbench/sessions/{sid}/send", json={"text": "好的，按方案 A 继续"})
         assert r2.status_code == 200
         assert svc.get(ch2["proposal_id"])["status"] == "superseded"
-        assert svc.get(ch1_feishu["proposal_id"])["status"] == "pending"
+        assert svc.get(ch0_feishu["proposal_id"])["status"] == "pending"
         assert any(p["proposal_id"] == ch2["proposal_id"] and p["status"] == "superseded" for p in patched_cards)
         assert any(b["action"] == "session_reply" and b["session_id"] == sid for b in broadcasts)
 
@@ -934,7 +958,7 @@ class TestRealtimeBroadcastAndChannelCardSupersede:
         r3 = client.post(f"/api/workbench/sessions/{sid}/interrupt-send", json={"text": "先停一下，换方案 B"})
         assert r3.status_code == 200
         assert svc.get(ch3["proposal_id"])["status"] == "superseded"
-        assert svc.get(ch1_feishu["proposal_id"])["status"] == "pending"
+        assert svc.get(ch0_feishu["proposal_id"])["status"] == "pending"
         assert any(p["proposal_id"] == ch3["proposal_id"] and p["status"] == "superseded" for p in patched_cards)
         assert any(b["action"] == "session_interrupt_reply" and b["session_id"] == sid for b in broadcasts)
 
