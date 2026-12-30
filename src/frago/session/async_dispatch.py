@@ -2314,8 +2314,24 @@ def _try_load_active_jobs_from_index(
         else list(active_jids)
     )
     loaded: list[AsyncDispatchJob] = []
+    with _DISPATCH_INDEX_LOCK:
+        bucket = _get_dispatch_bucket(root, create=False)
     for jid in target_jids:
-        job = load_dispatch_job(root / f"{jid}.json")
+        fname = f"{jid}.json"
+        jp = root / fname
+        job: AsyncDispatchJob | None = None
+        if bucket is not None:
+            try:
+                st = os.stat(jp)
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            except OSError:
+                continue
+            with _DISPATCH_INDEX_LOCK:
+                cached = bucket.entries.get(fname)
+                if cached is not None and cached.sig == sig:
+                    job = _clone_dispatch_job(cached.job)
+        if job is None:
+            job = _read_dispatch_job_file(jp)
         if job is not None:
             loaded.append(job)
     return loaded
