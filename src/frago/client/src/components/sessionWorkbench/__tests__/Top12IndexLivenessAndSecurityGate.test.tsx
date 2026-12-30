@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider } from 'react-i18next';
 import i18n from '@/i18n';
 
@@ -59,6 +59,12 @@ import type {
   SessionIndexHealthSnapshot,
 } from '@/types/api';
 import type { EmployeePost } from '@/hooks/useEmployees';
+import {
+  resetSessionIndexHealthStoreForTest,
+  useSessionIndexHealth,
+  useStalledReconcile,
+} from '@/hooks/useSessionIndexHealth';
+import { useUIStore } from '@/stores/uiStore';
 import * as apiClient from '@/api/client';
 
 const FAKE_SECRET = 'sk-LIVE-SECRET-SHOULD-NEVER-ECHO-9999';
@@ -491,6 +497,122 @@ describe('Top-1 & Top-2 Frontend Acceptance Gate (PM-RELEASE-20261229)', () => {
       expect(select.textContent).not.toContain('Stalled session');
       expect(select.textContent).not.toContain('Placeholder session');
       fetchSpy.mockRestore();
+    });
+
+    it('useStalledReconcile honors backend still_live_ids / still_live_count and shows still-alive notice instead of done toast', async () => {
+      useUIStore.setState({ toasts: [] });
+      const reconcileSpy = vi
+        .spyOn(apiClient, 'reconcileStalledSessions')
+        .mockResolvedValueOnce({
+          ok: true,
+          reconciled_ids: [],
+          reconciled_count: 0,
+          still_live_ids: ['s-live-1'],
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          reconciled_ids: ['s-dead-1'],
+          reconciled_count: 1,
+          still_live_count: 2,
+        });
+
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <I18nextProvider i18n={i18n}>{children}</I18nextProvider>
+      );
+      const onReconciled = vi.fn();
+      const { result } = renderHook(() => useStalledReconcile(onReconciled), { wrapper });
+
+      await act(async () => {
+        await result.current.reconcileOne('s-live-1');
+      });
+
+      const toastsAfterSingle = useUIStore.getState().toasts;
+      expect(toastsAfterSingle).toHaveLength(1);
+      expect(toastsAfterSingle[0].type).toBe('info');
+      expect(toastsAfterSingle[0].message).toBe(
+        i18n.t('workbench.stalled.reconcileStillAlive', { count: 1 })
+      );
+      expect(toastsAfterSingle[0].message).not.toBe(
+        i18n.t('workbench.stalled.reconcileDoneOne')
+      );
+
+      await act(async () => {
+        await result.current.reconcileAll(['s-dead-1', 's-live-2', 's-live-3']);
+      });
+
+      const toastsAfterBatch = useUIStore.getState().toasts;
+      expect(toastsAfterBatch).toHaveLength(2);
+      expect(toastsAfterBatch[1].type).toBe('info');
+      expect(toastsAfterBatch[1].message).toBe(
+        i18n.t('workbench.stalled.reconcileMixed', { archived: 1, alive: 2 })
+      );
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+      expect(onReconciled).toHaveBeenCalledTimes(2);
+      useUIStore.setState({ toasts: [] });
+    });
+
+    it('useSessionIndexHealth triggerSync adopts top-level SessionIndexHealthSnapshot directly without redundant refetch', async () => {
+      resetSessionIndexHealthStoreForTest();
+      useUIStore.setState({ toasts: [] });
+      const laggingSnap: SessionIndexHealthSnapshot = {
+        server_boot_id: 'boot-1',
+        sync_rev: 5,
+        status: 'lagging',
+        reason_code: 'index.lagging',
+        lag_seconds: 18_000,
+        last_indexed_at: '2026-12-29T07:00:00+08:00',
+        missing_session_estimate: 12,
+        ledger_cursor_lagging: false,
+        ledger_unclaimed_ratio_pct: 0,
+        stalled_total_count: 3,
+        can_trigger_sync: true,
+      };
+      const topLevelHealthySnap: SessionIndexHealthSnapshot = {
+        server_boot_id: 'boot-1',
+        sync_rev: 6,
+        status: 'healthy',
+        reason_code: 'index.healthy',
+        lag_seconds: 0,
+        last_indexed_at: '2026-12-29T12:35:00+08:00',
+        missing_session_estimate: 0,
+        ledger_cursor_lagging: false,
+        ledger_unclaimed_ratio_pct: 0,
+        stalled_total_count: 0,
+        can_trigger_sync: true,
+      };
+
+      const getHealthSpy = vi
+        .spyOn(apiClient, 'getSessionIndexHealth')
+        .mockResolvedValue(laggingSnap);
+      const triggerSpy = vi
+        .spyOn(apiClient, 'triggerSessionIndexSync')
+        .mockResolvedValue(topLevelHealthySnap);
+
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <I18nextProvider i18n={i18n}>{children}</I18nextProvider>
+      );
+      const onSynced = vi.fn();
+      const { result } = renderHook(() => useSessionIndexHealth({ enabled: true, onSynced }), {
+        wrapper,
+      });
+
+      await waitFor(() => {
+        expect(result.current.health?.status).toBe('lagging');
+      });
+      getHealthSpy.mockClear();
+
+      await act(async () => {
+        await result.current.triggerSync('incremental');
+      });
+
+      expect(triggerSpy).toHaveBeenCalledWith('incremental');
+      expect(getHealthSpy).not.toHaveBeenCalled();
+      expect(result.current.health).toBeNull();
+      expect(result.current.recovered).toBe(true);
+      expect(result.current.syncing).toBe(false);
+      expect(onSynced).toHaveBeenCalledTimes(1);
+      resetSessionIndexHealthStoreForTest();
+      useUIStore.setState({ toasts: [] });
     });
   });
 

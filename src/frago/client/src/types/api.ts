@@ -2225,9 +2225,10 @@ export interface TriggerSessionIndexSyncRequest {
   mode?: 'incremental' | 'full';
 }
 
-export interface TriggerSessionIndexSyncResponse {
+export interface TriggerSessionIndexSyncResponse
+  extends Partial<Omit<SessionIndexHealthSnapshot, 'status'>> {
   ok?: boolean;
-  status?: string;
+  status?: SessionIndexHealthStatus | string;
   already_running?: boolean;
   health?: SessionIndexHealthSnapshot | null;
   session_index_sync?: SessionIndexHealthSnapshot | null;
@@ -2242,9 +2243,11 @@ export interface ReconcileSessionsResponse {
   ok?: boolean;
   reconciled_ids?: string[];
   still_alive_ids?: string[];
+  still_live_ids?: string[];
   failed_ids?: string[];
   reconciled_count?: number;
   still_alive_count?: number;
+  still_live_count?: number;
   error?: string | null;
 }
 

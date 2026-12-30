@@ -198,7 +198,11 @@ export function useSessionIndexHealth(options?: {
       req = (async () => {
         try {
           const res = await triggerSessionIndexSync(mode);
-          const snap = res?.health ?? res?.session_index_sync ?? null;
+          const rawSnap =
+            res?.health ??
+            res?.session_index_sync ??
+            (res && 'status' in res ? res : null);
+          const snap = normalizeSessionIndexHealthSnapshot(rawSnap);
           if (snap) {
             applyIncomingSnapshot(snap, { fromManualSync: true });
           } else {
@@ -283,11 +287,13 @@ export function useStalledReconcile(onReconciled?: () => void): StalledReconcile
           : Array.isArray(res.reconciled_ids)
             ? res.reconciled_ids.length
             : 0;
+      const aliveCount = res.still_alive_count ?? res.still_live_count;
+      const aliveIds = res.still_alive_ids ?? res.still_live_ids;
       const alive =
-        typeof res.still_alive_count === 'number'
-          ? res.still_alive_count
-          : Array.isArray(res.still_alive_ids)
-            ? res.still_alive_ids.length
+        typeof aliveCount === 'number'
+          ? aliveCount
+          : Array.isArray(aliveIds)
+            ? aliveIds.length
             : 0;
       if (archived > 0 && alive > 0) {
         showToast(t('workbench.stalled.reconcileMixed', { archived, alive }), 'info');
