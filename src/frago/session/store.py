@@ -60,7 +60,7 @@ DISPATCH_PARENT_HISTORY_LIMIT = 20
 DEFAULT_MAX_POOL_SIZE = 8
 DEFAULT_POOL_IDLE_TIMEOUT_S = 60.0
 
-_SCHEMA_VERSION = "3"
+_SCHEMA_VERSION = "4"
 _MIGRATION_META_KEY = "migrated_from_json_v1"
 _BACKFILL_V2_META_KEY = "backfilled_channel_conversations_v2"
 _RELATIONS_VERSION_META_KEY = "relations_version"
@@ -89,6 +89,11 @@ _CHANNEL_CONV_V2_COLUMNS: tuple[tuple[str, str], ...] = (
     ("inflight_progress_msg_id", "TEXT"),
     ("inflight_progress_turn_marker", "TEXT"),
     ("inflight_progress_updated_at", "INTEGER"),
+)
+_CHANNEL_CONV_V4_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("outbound_channel", "TEXT"),
+    ("outbound_reply_context_json", "TEXT"),
+    ("outbound_employee_id", "TEXT"),
 )
 
 _SCHEMA_DDL = """
@@ -161,6 +166,9 @@ CREATE TABLE IF NOT EXISTS channel_conversations (
     inflight_progress_msg_id TEXT,
     inflight_progress_turn_marker TEXT,
     inflight_progress_updated_at INTEGER,
+    outbound_channel TEXT,
+    outbound_reply_context_json TEXT,
+    outbound_employee_id TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -196,6 +204,7 @@ CREATE INDEX IF NOT EXISTS idx_rel_parent_created ON session_relations(parent_se
 CREATE INDEX IF NOT EXISTS idx_rel_kind_created ON session_relations(relation_kind, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_chan_conv_state ON channel_conversations(state);
 CREATE INDEX IF NOT EXISTS idx_chan_conv_active_sid ON channel_conversations(active_session_id);
+CREATE INDEX IF NOT EXISTS idx_chan_conv_updated_at ON channel_conversations(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chan_gen_session ON channel_conversation_generations(session_id);
 """
 
@@ -1282,11 +1291,14 @@ class SessionOntologyStore:
                     f"ALTER TABLE session_state ADD COLUMN {col_name} {col_ddl}"
                 )
         chan_cols = _table_column_names(conn, "channel_conversations")
-        for col_name, col_ddl in _CHANNEL_CONV_V2_COLUMNS:
+        for col_name, col_ddl in (*_CHANNEL_CONV_V2_COLUMNS, *_CHANNEL_CONV_V4_COLUMNS):
             if col_name not in chan_cols:
                 conn.execute(
                     f"ALTER TABLE channel_conversations ADD COLUMN {col_name} {col_ddl}"
                 )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chan_conv_updated_at ON channel_conversations(updated_at DESC)"
+        )
 
     def _resolve_bindings_root_for_backfill(self) -> Path | None:
         """Resolve `*-sessions.json` root while strictly guarding against host `~/.frago/` leakage in tests."""
@@ -2660,6 +2672,55 @@ class SessionOntologyStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_channel_conversations_updated_since(self, since_ts: int) -> list[dict[str, Any]]:
+        """List persisted `channel_conversations` rows with `updated_at > since_ts` via index."""
+        if not self._has_any_backing_file():
+            return []
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM channel_conversations
+                WHERE updated_at > ?
+                ORDER BY updated_at ASC, conv_key ASC
+                """,
+                (int(since_ts),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def find_channel_conversation_by_active_session(self, session_id: str) -> dict[str, Any] | None:
+        """Find the active `channel_conversations` row bound to `session_id` (indexed)."""
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid or not self._has_any_backing_file():
+            return None
+        with self._borrow_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM channel_conversations
+                WHERE active_session_id = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (clean_sid,),
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+            gen = conn.execute(
+                """
+                SELECT conv_key FROM channel_conversation_generations
+                WHERE session_id = ?
+                ORDER BY generation DESC
+                LIMIT 1
+                """,
+                (clean_sid,),
+            ).fetchone()
+            if gen is None:
+                return None
+            conv_row = conn.execute(
+                "SELECT * FROM channel_conversations WHERE conv_key = ?",
+                (str(gen["conv_key"]),),
+            ).fetchone()
+            return dict(conv_row) if conv_row is not None else None
+
     def get_channel_conversation_generations(self, conv_key: str) -> list[dict[str, Any]]:
         """List ordered generation rows for a `conv_key` (`generation ASC`)."""
         clean_key = str(conv_key or "").strip()
@@ -2737,8 +2798,9 @@ class SessionOntologyStore:
                     last_user_activity_at,
                     inflight_progress_msg_id, inflight_progress_turn_marker,
                     inflight_progress_updated_at,
+                    outbound_channel, outbound_reply_context_json, outbound_employee_id,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conv_key) DO UPDATE SET
                     channel_id = excluded.channel_id,
                     chat_id = excluded.chat_id,
@@ -2756,6 +2818,9 @@ class SessionOntologyStore:
                     inflight_progress_msg_id = excluded.inflight_progress_msg_id,
                     inflight_progress_turn_marker = excluded.inflight_progress_turn_marker,
                     inflight_progress_updated_at = excluded.inflight_progress_updated_at,
+                    outbound_channel = COALESCE(excluded.outbound_channel, channel_conversations.outbound_channel),
+                    outbound_reply_context_json = COALESCE(excluded.outbound_reply_context_json, channel_conversations.outbound_reply_context_json),
+                    outbound_employee_id = COALESCE(excluded.outbound_employee_id, channel_conversations.outbound_employee_id),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -2776,6 +2841,9 @@ class SessionOntologyStore:
                     _opt_nullable_str(record.get("inflight_progress_msg_id")),
                     _opt_nullable_str(record.get("inflight_progress_turn_marker")),
                     _opt_nullable_int(record.get("inflight_progress_updated_at")),
+                    _opt_nullable_str(record.get("outbound_channel")),
+                    _opt_nullable_str(record.get("outbound_reply_context_json")),
+                    _opt_nullable_str(record.get("outbound_employee_id")),
                     created_at,
                     updated_at,
                 ),

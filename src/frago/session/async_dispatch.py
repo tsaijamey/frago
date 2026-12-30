@@ -940,7 +940,9 @@ def _read_dispatch_job_file(path: Path) -> AsyncDispatchJob | None:
     return None
 
 
-def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
+def _refresh_dispatch_bucket(
+    root: Path, *, return_jobs: bool = True
+) -> list[AsyncDispatchJob]:
     """进程内纯内存增量快照刷新：按目录单飞扫描 + 全局单调代数 MVCC 合并，既避免并发双扫描旧盖新，又不阻塞单条写通与读取。"""
     key = os.path.abspath(root)
     if not root.is_dir():
@@ -1009,7 +1011,9 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
                         live = orig_bucket.entries.get(name)
                         if live is None or live.written_gen <= scan_gen:
                             _update_bucket_entry_locked(orig_bucket, name, new_entry)
-                    return _get_sorted_bucket_jobs_locked(orig_bucket)
+                    return _get_sorted_bucket_jobs_locked(orig_bucket) if return_jobs else []
+                if not return_jobs:
+                    return []
                 merged = dict(prev_entries)
                 for name in removed_names:
                     merged.pop(name, None)
@@ -1080,7 +1084,7 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
             orig_bucket.initialized = True
             orig_bucket.dir_mtime_ns = cur_dir_mtime_ns
             orig_bucket.last_full_scan_mono = time.monotonic()
-            return _get_sorted_bucket_jobs_locked(orig_bucket)
+            return _get_sorted_bucket_jobs_locked(orig_bucket) if return_jobs else []
 
 
 def _refresh_dispatch_bucket_for_caller(root: Path, caller_session_id: str) -> list[AsyncDispatchJob]:
@@ -1104,9 +1108,11 @@ def _refresh_dispatch_bucket_for_caller(root: Path, caller_session_id: str) -> l
 
 def clear_dispatch_cache() -> int:
     """清空进程内派发任务快照缓存并返回被清理的条目总数。"""
+    global _ALL_CALLER_INDEX_MEM_CACHE
     with _DISPATCH_INDEX_LOCK:
         cleared = sum(len(b.entries) for b in _DISPATCH_INDEX_BUCKETS.values())
         _DISPATCH_INDEX_BUCKETS.clear()
+        _ALL_CALLER_INDEX_MEM_CACHE = None
         return cleared
 
 
@@ -1594,6 +1600,7 @@ def _write_active_callback_callers_raw(callers: set[str], *, seeded: bool = True
         index_path,
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         save_lkg=False,
+        fsync=False,
     )
 
 
@@ -1679,13 +1686,146 @@ def dispatch_active_index_dir_readonly() -> Path:
     return dispatch_store_dir_readonly().parent / "dispatch_active_index"
 
 
-def _read_active_dispatches_index_raw() -> tuple[dict[str, list[str]], bool]:
+def _read_active_dispatches_index_state() -> (
+    tuple[dict[str, list[str]], list[str], list[str], bool, bool]
+):
+    """读取活跃派发轻索引：返回 ``(by_caller, active_job_ids, reconcile_job_ids, seeded, all_active_seeded)``。"""
     index_path = dispatch_active_index_dir_readonly() / _ACTIVE_DISPATCHES_INDEX_FILENAME
     if not index_path.is_file():
-        return {}, False
+        return {}, [], [], False, False
     try:
         data = json.loads(index_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
+            return {}, [], [], False, False
+        raw_map = data.get("by_caller") or {}
+        if not isinstance(raw_map, dict):
+            return {}, [], [], False, False
+        cleaned: dict[str, list[str]] = {}
+        for cid, jids in raw_map.items():
+            if not isinstance(cid, str) or not cid.strip() or not isinstance(jids, list):
+                continue
+            vals = [str(j).strip() for j in jids if isinstance(j, str) and j.strip()]
+            if vals:
+                cleaned[cid.strip()] = sorted(set(vals))
+        raw_active = data.get("active_job_ids")
+        active_job_ids = (
+            sorted({str(j).strip() for j in raw_active if isinstance(j, str) and j.strip()})
+            if isinstance(raw_active, list)
+            else []
+        )
+        raw_reconcile = data.get("reconcile_job_ids")
+        reconcile_job_ids = (
+            sorted({str(j).strip() for j in raw_reconcile if isinstance(j, str) and j.strip()})
+            if isinstance(raw_reconcile, list)
+            else []
+        )
+        seeded = bool(data.get("seeded"))
+        all_active_seeded = bool(
+            data.get("all_active_seeded") and isinstance(raw_active, list)
+        )
+        return cleaned, active_job_ids, reconcile_job_ids, seeded, all_active_seeded
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取活跃派发索引失败：%s（%s）", index_path, exc)
+        return {}, [], [], False, False
+
+
+def _read_active_dispatches_index_raw() -> tuple[dict[str, list[str]], bool]:
+    mapping, _active_jids, _reconcile_jids, seeded, _all_seeded = (
+        _read_active_dispatches_index_state()
+    )
+    return mapping, seeded
+
+
+def _write_active_dispatches_index_raw(
+    mapping: dict[str, list[str]],
+    *,
+    seeded: bool = True,
+    active_job_ids: Sequence[str] | None = None,
+    reconcile_job_ids: Sequence[str] | None = None,
+    all_active_seeded: bool | None = None,
+) -> None:
+    idx_dir = dispatch_active_index_dir_readonly()
+    idx_dir.mkdir(parents=True, exist_ok=True)
+    index_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_FILENAME
+    cleaned = {
+        cid: sorted(set(jids))
+        for cid, jids in sorted(mapping.items())
+        if cid and jids
+    }
+    has_all_active = bool(
+        all_active_seeded
+        if all_active_seeded is not None
+        else (active_job_ids is not None or reconcile_job_ids is not None)
+    )
+    payload: dict[str, Any] = {
+        "version": 2 if has_all_active else 1,
+        "seeded": seeded,
+        "by_caller": cleaned,
+    }
+    if has_all_active:
+        payload["all_active_seeded"] = True
+        payload["active_job_ids"] = sorted(
+            {str(j).strip() for j in (active_job_ids or ()) if str(j).strip()}
+        )
+        payload["reconcile_job_ids"] = sorted(
+            {str(j).strip() for j in (reconcile_job_ids or ()) if str(j).strip()}
+        )
+    atomic_write_text(
+        index_path,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        save_lkg=False,
+        fsync=False,
+    )
+
+
+def _extract_active_index_from_jobs(
+    jobs: Sequence[AsyncDispatchJob],
+) -> tuple[dict[str, list[str]], list[str], list[str]]:
+    mapping: dict[str, list[str]] = {}
+    active_set: set[str] = set()
+    reconcile_set: set[str] = set()
+    for job in jobs:
+        jid = (job.job_id or "").strip()
+        if not jid:
+            continue
+        st = (job.status or "").strip().lower()
+        if st in _DISPATCH_ACTIVE_STATUSES:
+            active_set.add(jid)
+        elif _needs_superseded_reconcile(job):
+            reconcile_set.add(jid)
+        if _is_job_awaiting_callback(job):
+            cid = (job.caller_session_id or "").strip()
+            if cid:
+                mapping.setdefault(cid, []).append(jid)
+    return (
+        {cid: sorted(set(jids)) for cid, jids in mapping.items()},
+        sorted(active_set),
+        sorted(reconcile_set),
+    )
+
+
+_ALL_CALLER_INDEX_FILENAME = "all-dispatches-by-caller.json"
+# (abs_path, mtime_ns, size, by_caller_map)
+_ALL_CALLER_INDEX_MEM_CACHE: tuple[str, int, int, dict[str, list[str]]] | None = None
+
+
+def _read_all_caller_index_raw() -> tuple[dict[str, list[str]], bool]:
+    global _ALL_CALLER_INDEX_MEM_CACHE
+    index_path = dispatch_active_index_dir_readonly() / _ALL_CALLER_INDEX_FILENAME
+    try:
+        if not index_path.is_file():
+            return {}, False
+        st = os.stat(index_path)
+    except OSError:
+        return {}, False
+    abs_p = os.path.abspath(index_path)
+    with _DISPATCH_INDEX_LOCK:
+        cached = _ALL_CALLER_INDEX_MEM_CACHE
+        if cached is not None and cached[0] == abs_p and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return cached[3], True
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not bool(data.get("seeded")):
             return {}, False
         raw_map = data.get("by_caller") or {}
         if not isinstance(raw_map, dict):
@@ -1697,18 +1837,19 @@ def _read_active_dispatches_index_raw() -> tuple[dict[str, list[str]], bool]:
             vals = [str(j).strip() for j in jids if isinstance(j, str) and j.strip()]
             if vals:
                 cleaned[cid.strip()] = sorted(set(vals))
-        return cleaned, bool(data.get("seeded"))
+        with _DISPATCH_INDEX_LOCK:
+            _ALL_CALLER_INDEX_MEM_CACHE = (abs_p, st.st_mtime_ns, st.st_size, cleaned)
+        return cleaned, True
     except Exception as exc:  # noqa: BLE001
-        logger.warning("读取活跃派发索引失败：%s（%s）", index_path, exc)
+        logger.warning("读取全量发起方派发索引失败：%s（%s）", index_path, exc)
         return {}, False
 
 
-def _write_active_dispatches_index_raw(
-    mapping: dict[str, list[str]], *, seeded: bool = True
-) -> None:
+def _write_all_caller_index_raw(mapping: dict[str, list[str]], *, seeded: bool = True) -> None:
+    global _ALL_CALLER_INDEX_MEM_CACHE
     idx_dir = dispatch_active_index_dir_readonly()
     idx_dir.mkdir(parents=True, exist_ok=True)
-    index_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_FILENAME
+    index_path = idx_dir / _ALL_CALLER_INDEX_FILENAME
     cleaned = {
         cid: sorted(set(jids))
         for cid, jids in sorted(mapping.items())
@@ -1721,43 +1862,174 @@ def _write_active_dispatches_index_raw(
     }
     atomic_write_text(
         index_path,
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         save_lkg=False,
+        fsync=False,
     )
+    with contextlib.suppress(OSError):
+        st = os.stat(index_path)
+        with _DISPATCH_INDEX_LOCK:
+            _ALL_CALLER_INDEX_MEM_CACHE = (
+                os.path.abspath(index_path),
+                st.st_mtime_ns,
+                st.st_size,
+                cleaned,
+            )
 
 
-def _rebuild_active_dispatches_index() -> dict[str, list[str]]:
-    root = dispatch_store_dir_readonly()
-    if not root.is_dir():
-        return {}
+def _extract_all_caller_index_from_jobs(
+    jobs: Sequence[AsyncDispatchJob],
+) -> dict[str, list[str]]:
     mapping: dict[str, list[str]] = {}
-    for job in _refresh_dispatch_bucket(root):
-        if not _is_job_awaiting_callback(job):
-            continue
+    for job in jobs:
+        jid = (job.job_id or "").strip()
         cid = (job.caller_session_id or "").strip()
-        if cid:
-            mapping.setdefault(cid, []).append(job.job_id)
+        if cid and jid:
+            mapping.setdefault(cid, []).append(jid)
     return {cid: sorted(set(jids)) for cid, jids in mapping.items()}
 
 
+def _sync_all_caller_index_for_job_locked(
+    job: AsyncDispatchJob,
+    *,
+    all_jobs_for_rebuild: Sequence[AsyncDispatchJob] | None = None,
+) -> None:
+    """在已持 ``_ACTIVE_DISPATCH_INDEX_THREAD_LOCK`` + ``_flock_path`` 内增量维护全量发起方索引。"""
+    cid = (job.caller_session_id or "").strip()
+    jid = (job.job_id or "").strip()
+    idx_path = dispatch_active_index_dir_readonly() / _ALL_CALLER_INDEX_FILENAME
+    mapping, seeded = _read_all_caller_index_raw()
+    if not seeded:
+        jobs_src = (
+            all_jobs_for_rebuild
+            if all_jobs_for_rebuild is not None
+            else _refresh_dispatch_bucket(dispatch_store_dir_readonly())
+        )
+        mapping = _extract_all_caller_index_from_jobs(jobs_src)
+        if cid and jid:
+            cur = set(mapping.get(cid, ()))
+            cur.add(jid)
+            mapping[cid] = sorted(cur)
+        _write_all_caller_index_raw(mapping, seeded=True)
+        return
+    if cid and jid and jid not in mapping.get(cid, ()):
+        updated = dict(mapping)
+        cur = set(updated.get(cid, ()))
+        cur.add(jid)
+        updated[cid] = sorted(cur)
+        _write_all_caller_index_raw(updated, seeded=True)
+    elif idx_path.is_file():
+        with contextlib.suppress(OSError):
+            os.utime(idx_path, None)
+            st = os.stat(idx_path)
+            with _DISPATCH_INDEX_LOCK:
+                global _ALL_CALLER_INDEX_MEM_CACHE
+                _ALL_CALLER_INDEX_MEM_CACHE = (
+                    os.path.abspath(idx_path),
+                    st.st_mtime_ns,
+                    st.st_size,
+                    mapping,
+                )
+
+
+def _try_load_caller_jobs_from_index(
+    root: Path,
+    caller_session_id: str,
+) -> list[AsyncDispatchJob] | None:
+    """严格只读 O(单发起方任务数) 路径：仅在全量发起方索引新鲜时直接按 ID 加载该发起方历史单据。"""
+    cid = (caller_session_id or "").strip()
+    if not cid:
+        return []
+    idx_path = dispatch_active_index_dir_readonly() / _ALL_CALLER_INDEX_FILENAME
+    try:
+        if not idx_path.is_file():
+            return None
+        idx_st = os.stat(idx_path)
+        root_st = os.stat(root)
+        if idx_st.st_mtime_ns < root_st.st_mtime_ns:
+            return None
+    except OSError:
+        return None
+    mapping, seeded = _read_all_caller_index_raw()
+    if not seeded:
+        return None
+    jids = mapping.get(cid)
+    if not jids:
+        return []
+    loaded: list[AsyncDispatchJob] = []
+    for jid in jids:
+        job = load_dispatch_job(root / f"{jid}.json")
+        if job is not None and job.caller_session_id == cid:
+            loaded.append(job)
+    return loaded
+
+
+def _rebuild_active_dispatches_index_full() -> tuple[dict[str, list[str]], list[str], list[str]]:
+    root = dispatch_store_dir_readonly()
+    if not root.is_dir():
+        return {}, [], []
+    return _extract_active_index_from_jobs(_refresh_dispatch_bucket(root))
+
+
+def _rebuild_active_dispatches_index() -> dict[str, list[str]]:
+    return _rebuild_active_dispatches_index_full()[0]
+
+
+def _persist_active_dispatches_index_from_jobs(jobs: Sequence[AsyncDispatchJob]) -> None:
+    """将已计算的活跃集合原子落盘为 v2 轻索引，供后续跨进程与只读路径 O(活跃数) 秒级命中。"""
+    idx_dir = dispatch_active_index_dir_readonly()
+    try:
+        idx_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_LOCK_FILENAME
+        mapping, active_jids, reconcile_jids = _extract_active_index_from_jobs(jobs)
+        with _ACTIVE_DISPATCH_INDEX_THREAD_LOCK, _flock_path(lock_path):
+            _write_active_dispatches_index_raw(
+                mapping,
+                seeded=True,
+                active_job_ids=active_jids,
+                reconcile_job_ids=reconcile_jids,
+                all_active_seeded=True,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("落盘活跃派发索引失败（%s）：%s", idx_dir, exc)
+
+
 def _sync_active_dispatch_index_for_job(job: AsyncDispatchJob) -> None:
-    """随 ``save_dispatch_job`` 维护按父会话分组的轻量活跃索引：
-    索引不存在或未播种时自动冷建落盘（根治死卵未初始化），已播种时 O(1) 增量维护并保活 mtime。
+    """随 ``save_dispatch_job`` 维护按父会话与全站活跃 ID 的轻量活跃索引（v2）：
+    索引不存在或未播种完整活跃列表时自动冷建落盘，已播种时 O(1) 增量维护并保活 mtime。
     """
     cid = (job.caller_session_id or "").strip()
     jid = (job.job_id or "").strip()
-    should_be_active = _is_job_awaiting_callback(job)
+    should_be_active_caller = _is_job_awaiting_callback(job)
+    should_be_active_status = (job.status or "").strip().lower() in _DISPATCH_ACTIVE_STATUSES
+    should_be_reconcile = _needs_superseded_reconcile(job)
     idx_dir = dispatch_active_index_dir_readonly()
     idx_dir.mkdir(parents=True, exist_ok=True)
     idx_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_FILENAME
     lock_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_LOCK_FILENAME
     with _ACTIVE_DISPATCH_INDEX_THREAD_LOCK, _flock_path(lock_path):
-        mapping, seeded = _read_active_dispatches_index_raw()
-        if not seeded:
-            mapping = _rebuild_active_dispatches_index()
+        mapping, active_jids, reconcile_jids, seeded, all_active_seeded = (
+            _read_active_dispatches_index_state()
+        )
+        if not seeded or not all_active_seeded:
+            all_jobs_snapshot = _refresh_dispatch_bucket(dispatch_store_dir_readonly())
+            mapping, active_jids, reconcile_jids = _extract_active_index_from_jobs(
+                all_jobs_snapshot
+            )
+            active_set = set(active_jids)
+            reconcile_set = set(reconcile_jids)
+            if jid:
+                if should_be_active_status:
+                    active_set.add(jid)
+                else:
+                    active_set.discard(jid)
+                if should_be_reconcile:
+                    reconcile_set.add(jid)
+                else:
+                    reconcile_set.discard(jid)
             if cid and jid:
                 cur_list = list(mapping.get(cid, []))
-                if should_be_active:
+                if should_be_active_caller:
                     if jid not in cur_list:
                         cur_list.append(jid)
                         mapping[cid] = sorted(set(cur_list))
@@ -1768,13 +2040,39 @@ def _sync_active_dispatch_index_for_job(job: AsyncDispatchJob) -> None:
                             mapping[cid] = cur_list
                         else:
                             mapping.pop(cid, None)
-            _write_active_dispatches_index_raw(mapping, seeded=True)
+            _write_active_dispatches_index_raw(
+                mapping,
+                seeded=True,
+                active_job_ids=sorted(active_set),
+                reconcile_job_ids=sorted(reconcile_set),
+                all_active_seeded=True,
+            )
+            _sync_all_caller_index_for_job_locked(
+                job, all_jobs_for_rebuild=all_jobs_snapshot
+            )
             return
 
         changed = False
+        active_set = set(active_jids)
+        reconcile_set = set(reconcile_jids)
+        if jid:
+            if should_be_active_status:
+                if jid not in active_set:
+                    active_set.add(jid)
+                    changed = True
+            elif jid in active_set:
+                active_set.discard(jid)
+                changed = True
+            if should_be_reconcile:
+                if jid not in reconcile_set:
+                    reconcile_set.add(jid)
+                    changed = True
+            elif jid in reconcile_set:
+                reconcile_set.discard(jid)
+                changed = True
         if cid and jid:
             cur_list = list(mapping.get(cid, []))
-            if should_be_active:
+            if should_be_active_caller:
                 if jid not in cur_list:
                     cur_list.append(jid)
                     mapping[cid] = sorted(set(cur_list))
@@ -1788,16 +2086,57 @@ def _sync_active_dispatch_index_for_job(job: AsyncDispatchJob) -> None:
                         mapping.pop(cid, None)
                     changed = True
         if changed:
-            _write_active_dispatches_index_raw(mapping, seeded=True)
+            _write_active_dispatches_index_raw(
+                mapping,
+                seeded=True,
+                active_job_ids=sorted(active_set),
+                reconcile_job_ids=sorted(reconcile_set),
+                all_active_seeded=True,
+            )
         elif idx_path.is_file():
             # 无集合变化（如活跃任务更新字段或终态单重写）时同步刷新索引 mtime，
             # 防止 async_dispatches 目录 mtime 领先于索引文件导致后续只读查询被迫全量回退重建。
             with contextlib.suppress(OSError):
                 os.utime(idx_path, None)
+        _sync_all_caller_index_for_job_locked(job)
+
+
+def _try_load_active_jobs_from_index(
+    root: Path,
+    *,
+    reconcile: bool,
+) -> list[AsyncDispatchJob] | None:
+    """严格只读 O(活跃数) 路径：仅在轻索引覆盖全站活跃 ID 且 mtime 不落后于目录时直接按 ID 加载。"""
+    idx_path = dispatch_active_index_dir_readonly() / _ACTIVE_DISPATCHES_INDEX_FILENAME
+    try:
+        if not idx_path.is_file():
+            return None
+        idx_st = os.stat(idx_path)
+        root_st = os.stat(root)
+        if idx_st.st_mtime_ns < root_st.st_mtime_ns:
+            return None
+    except OSError:
+        return None
+    _mapping, active_jids, reconcile_jids, seeded, all_active_seeded = (
+        _read_active_dispatches_index_state()
+    )
+    if not (seeded and all_active_seeded):
+        return None
+    target_jids = (
+        sorted(set(active_jids) | set(reconcile_jids))
+        if reconcile
+        else list(active_jids)
+    )
+    loaded: list[AsyncDispatchJob] = []
+    for jid in target_jids:
+        job = load_dispatch_job(root / f"{jid}.json")
+        if job is not None:
+            loaded.append(job)
+    return loaded
 
 
 def ensure_active_dispatch_index_initialized() -> dict[str, list[str]]:
-    """供服务端启动预热或后台巡检显式触发活跃派发索引冷建（非只读路径）。"""
+    """供服务端启动预热或后台巡检显式触发活跃派发索引冷建与 v2 升级（非只读路径）。"""
     root = dispatch_store_dir_readonly()
     if not root.is_dir():
         return {}
@@ -1816,21 +2155,33 @@ def list_active_dispatch_job_ids_by_caller(*, readonly: bool = True) -> dict[str
             idx_st = os.stat(idx_path)
             root_st = os.stat(root)
             if idx_st.st_mtime_ns >= root_st.st_mtime_ns:
-                mapping, seeded = _read_active_dispatches_index_raw()
-                if seeded:
+                mapping, _active_jids, _reconcile_jids, seeded, all_active_seeded = (
+                    _read_active_dispatches_index_state()
+                )
+                if seeded and (readonly or all_active_seeded):
                     return mapping
     except OSError as exc:
         logger.warning("探测活跃派发索引文件状态失败：%s（%s）", idx_path, exc)
-    rebuilt = _rebuild_active_dispatches_index()
-    if not readonly:
-        try:
-            idx_dir.mkdir(parents=True, exist_ok=True)
-            lock_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_LOCK_FILENAME
-            with _ACTIVE_DISPATCH_INDEX_THREAD_LOCK, _flock_path(lock_path):
-                _write_active_dispatches_index_raw(rebuilt, seeded=True)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("冷建落盘活跃派发索引失败：%s（%s）", idx_path, exc)
-    return rebuilt
+    if readonly:
+        return _rebuild_active_dispatches_index()
+    all_jobs_snapshot = _refresh_dispatch_bucket(root)
+    mapping, active_jids, reconcile_jids = _extract_active_index_from_jobs(all_jobs_snapshot)
+    all_by_caller = _extract_all_caller_index_from_jobs(all_jobs_snapshot)
+    try:
+        idx_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_LOCK_FILENAME
+        with _ACTIVE_DISPATCH_INDEX_THREAD_LOCK, _flock_path(lock_path):
+            _write_active_dispatches_index_raw(
+                mapping,
+                seeded=True,
+                active_job_ids=active_jids,
+                reconcile_job_ids=reconcile_jids,
+                all_active_seeded=True,
+            )
+            _write_all_caller_index_raw(all_by_caller, seeded=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("冷建落盘活跃派发索引失败：%s（%s）", idx_path, exc)
+    return mapping
 
 
 def list_active_dispatches_for_caller(
@@ -2746,29 +3097,53 @@ def list_dispatch_jobs(
     target_session_id: str | None = None,
     active_only: bool = False,
     _reconcile: bool = True,
+    readonly: bool = False,
 ) -> list[AsyncDispatchJob]:
-    """按条件检索异步派发任务单（目录尚未建立时零副作用直接返回空列表）。"""
+    """按条件检索异步派发任务单（目录尚未建立时零副作用直接返回空列表）。
+
+    ``active_only=True`` 优先命中 ``dispatch_active_index`` 轻量活跃索引实现 O(活跃数)
+    零扫盘读取，消除万级历史派发文件扫描瓶颈；索引未初始化或落后于目录时平滑回退增量桶，
+    并在非只读模式下自动回写 v2 索引。
+    """
     root = dispatch_store_dir_readonly()
     if not root.is_dir():
         return []
-    if caller_session_id:
-        source_jobs = _refresh_dispatch_bucket_for_caller(root, caller_session_id)
-    elif active_only:
-        _refresh_dispatch_bucket(root)
-        key = os.path.abspath(root)
-        with _DISPATCH_INDEX_LOCK:
-            bucket = _DISPATCH_INDEX_BUCKETS.get(key)
-            if bucket is None:
-                source_jobs = []
-            else:
-                target_names = (
-                    bucket.reconcile_names if _reconcile else bucket.active_names
-                )
-                source_jobs = [
-                    bucket.entries[name].job
-                    for name in sorted(target_names)
-                    if name in bucket.entries
-                ]
+    if active_only:
+        indexed_jobs = _try_load_active_jobs_from_index(root, reconcile=_reconcile)
+        if indexed_jobs is not None:
+            source_jobs = indexed_jobs
+        else:
+            _refresh_dispatch_bucket(root, return_jobs=False)
+            key = os.path.abspath(root)
+            index_seed_jobs: list[AsyncDispatchJob] = []
+            with _DISPATCH_INDEX_LOCK:
+                bucket = _DISPATCH_INDEX_BUCKETS.get(key)
+                if bucket is None:
+                    source_jobs = []
+                else:
+                    target_names = (
+                        bucket.reconcile_names if _reconcile else bucket.active_names
+                    )
+                    source_jobs = [
+                        bucket.entries[name].job
+                        for name in sorted(target_names)
+                        if name in bucket.entries
+                    ]
+                    if not readonly:
+                        seed_names = bucket.active_names | bucket.reconcile_names
+                        index_seed_jobs = [
+                            bucket.entries[name].job
+                            for name in seed_names
+                            if name in bucket.entries
+                        ]
+            if not readonly:
+                _persist_active_dispatches_index_from_jobs(index_seed_jobs)
+    elif caller_session_id:
+        indexed_caller = _try_load_caller_jobs_from_index(root, caller_session_id)
+        if indexed_caller is not None:
+            source_jobs = indexed_caller
+        else:
+            source_jobs = _refresh_dispatch_bucket_for_caller(root, caller_session_id)
     else:
         source_jobs = _refresh_dispatch_bucket(root)
     jobs: list[AsyncDispatchJob] = []

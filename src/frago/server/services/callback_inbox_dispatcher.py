@@ -324,6 +324,7 @@ def try_deliver_callback_inbox(
         if sent:
             cancel_debounced_callback_drain(sid)
             async_dispatch.finalize_claimed_callbacks(sid, to_send, success=True)
+            _notify_channel_callback_wakeup(sid)
             broadcast_kind = "delivered"
             broadcast_reason = "callback_inbox_delivered"
             broadcast_job_id = to_send[-1].job_id if to_send else None
@@ -356,6 +357,47 @@ def try_deliver_callback_inbox(
     if broadcast_kind == "delivered":
         broadcast_dispatch_updated(sid, job_id=broadcast_job_id)
     return outcome
+
+
+def _notify_channel_callback_wakeup(caller_session_id: str) -> str | None:
+    """跨进程安全通知外部渠道转发器：异步回传已唤醒归属某外部渠道的会话。
+
+    1. 优先在 SQLite ``channel_conversations`` 单调推进 ``updated_at``（跨进程可见，
+       兼容独立监听进程或子进程触发投递时 ``PrimaryAgentService._instance is None``）。
+    2. 若当前进程内存在活跃 ``PrimaryAgentService`` 单例，立刻将该 ``conv_key`` 纳入受监看集
+       并清除 ``_watch_mtime`` 缓存，消除重启/空闲回收/超 7 天窗口后的异步漏投递。
+    """
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return None
+    conv_key: str | None = None
+    try:
+        from frago.session.service import (
+            SessionOntologyService,
+            can_write_ontology_store,
+        )
+
+        session_svc = SessionOntologyService()
+        if can_write_ontology_store(session_svc):
+            conv_key = session_svc.touch_channel_callback_wakeup(sid)
+    except Exception:  # noqa: BLE001
+        logger.debug("刷新外部渠道回调唤醒时间戳失败（session=%s）", sid, exc_info=True)
+
+    if conv_key:
+        try:
+            from frago.server.services.primary_agent_service import PrimaryAgentService
+
+            pa = PrimaryAgentService._instance
+            if pa is not None and hasattr(pa, "ensure_conv_watched"):
+                pa.ensure_conv_watched(conv_key, session_id=sid, clear_mtime=True)
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "进程内注册外部渠道回调监看失败（conv=%s, session=%s）",
+                conv_key,
+                sid,
+                exc_info=True,
+            )
+    return conv_key
 
 
 def _build_callback_inbox_ws_message(

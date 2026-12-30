@@ -962,7 +962,12 @@ async def handle_card_action(
     with contextlib.suppress(Exception):
         from frago.server.websocket import broadcast_decision_inbox_update
 
-        await broadcast_decision_inbox_update(None, action="resolve", proposal_id=proposal_id)
+        await broadcast_decision_inbox_update(
+            None,
+            action="resolve",
+            proposal_id=proposal_id,
+            session_id=updated.get("session_id"),
+        )
 
     summary = _resolved_summary_from_item(updated)
     toast_suffix = "、".join(selected_keys) if selected_keys else (text[:20] if text else "已确认")

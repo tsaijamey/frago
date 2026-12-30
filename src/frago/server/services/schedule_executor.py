@@ -341,11 +341,11 @@ def _count_jsonl_steps_and_tools(path: Path) -> tuple[int, int]:
 
 
 def _count_agy_steps_and_tools(session_id: str) -> tuple[int, int]:
-    """只读统计 agy 原生 transcript.jsonl 中的模型步数与工具调用次数。"""
+    """只读统计 agy 原生转录（优先未截断 ``transcript_full.jsonl``）中的模型步数与工具调用次数。"""
     try:
         from frago.session import agy_store
 
-        path = agy_store.transcript_path(session_id)
+        path = agy_store.display_transcript_path(session_id)
         if not path.is_file():
             return 0, 0
         records = agy_store.read_records(path)

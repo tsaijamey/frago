@@ -854,7 +854,7 @@ def _resolve_session_via_record_reader(
 
         if not model_name:
             model_name = agy_store.session_model(resolved_sid)
-        source_file = str(agy_store.transcript_path(resolved_sid))
+        source_file = str(agy_store.display_transcript_path(resolved_sid))
 
     monitored = MonitoredSession(
         session_id=resolved_sid,

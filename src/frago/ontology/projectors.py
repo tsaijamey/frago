@@ -2001,6 +2001,104 @@ def project_decision_inbox_item_dict(
     )
 
 
+DECISION_QUEUE_ALLOWED_SCOPES: frozenset[str] = frozenset({"all", "navigable_sessions"})
+DECISION_QUEUE_ALLOWED_SORT_MODES: frozenset[str] = frozenset({"updated_desc", "oldest_first"})
+
+
+def _decision_oldest_sort_key(item: Mapping[str, Any]) -> tuple[float, str]:
+    raw_ts = item.get("card_created_at")
+    if raw_ts is None:
+        raw_ts = item.get("created_at")
+    try:
+        ts_val = float(raw_ts) if raw_ts is not None else 0.0
+    except (TypeError, ValueError):
+        ts_val = 0.0
+    return (ts_val, str(item.get("proposal_id") or ""))
+
+
+def _decision_updated_desc_sort_key(item: Mapping[str, Any]) -> tuple[float, str]:
+    raw_ts = item.get("updated_at")
+    if raw_ts is None:
+        raw_ts = item.get("created_at")
+    try:
+        ts_val = float(raw_ts) if raw_ts is not None else 0.0
+    except (TypeError, ValueError):
+        ts_val = 0.0
+    return (ts_val, str(item.get("proposal_id") or ""))
+
+
+def project_decision_inbox_queue(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    scope: str = "all",
+    status: str | None = None,
+    source: str | None = None,
+    sort: str = "updated_desc",
+    exclude_session_id: str | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """依据 `DecisionInboxItem` 唯一真源契约对全站决策收件箱条目执行过滤、排除当前会话、排序与截断。
+
+    不变量：
+    - `scope="navigable_sessions"` 仅收录 `status == "pending"` 且可点击进入对话会话的交互卡
+      （自动排除 `snoozed`、终态与无对话会话可进的 `schedule` 定时异步提案）；
+    - `exclude_session_id` 先于 `limit` 生效，确保「总 3 含 current → 余 2」「总 5 含 current → 排后取最老前 3 且 total=4」；
+    - `sort="oldest_first"` 严格按卡片自身真实发起时间 `card_created_at` 升序（同秒按 `proposal_id` 稳定排布）。
+    """
+    clean_scope = str(scope or "all").strip().lower() or "all"
+    if clean_scope not in DECISION_QUEUE_ALLOWED_SCOPES:
+        raise ProjectionValidationError(
+            f"DecisionInboxItem scope '{clean_scope}' is invalid; expected one of {sorted(DECISION_QUEUE_ALLOWED_SCOPES)}."
+        )
+    clean_sort = str(sort or "updated_desc").strip().lower() or "updated_desc"
+    if clean_sort not in DECISION_QUEUE_ALLOWED_SORT_MODES:
+        raise ProjectionValidationError(
+            f"DecisionInboxItem sort '{clean_sort}' is invalid; expected one of {sorted(DECISION_QUEUE_ALLOWED_SORT_MODES)}."
+        )
+
+    filtered: list[dict[str, Any]] = [dict(i) for i in items]
+    if clean_scope == "navigable_sessions":
+        filtered = [
+            i
+            for i in filtered
+            if i.get("status") == "pending"
+            and bool(i.get("is_navigable_session"))
+            and bool(str(i.get("session_id") or "").strip())
+            and str(i.get("source") or "") != "schedule"
+        ]
+    else:
+        if status and status != "all":
+            filtered = [i for i in filtered if i.get("status") == status]
+        else:
+            filtered = [i for i in filtered if i.get("status") in {"pending", "snoozed"}]
+
+    if source and source != "all":
+        filtered = [i for i in filtered if i.get("source") == source]
+
+    clean_exclude = str(exclude_session_id or "").strip()
+    if clean_exclude:
+        filtered = [
+            i
+            for i in filtered
+            if str(i.get("session_id") or "").strip() != clean_exclude
+        ]
+
+    if clean_sort == "oldest_first":
+        filtered.sort(key=_decision_oldest_sort_key)
+    else:
+        filtered.sort(key=_decision_updated_desc_sort_key, reverse=True)
+
+    total_matching = len(filtered)
+    out_items = filtered[:limit] if limit is not None and limit >= 0 else filtered
+
+    return {
+        "items": out_items,
+        "total": total_matching,
+        "scope": clean_scope,
+        "sort": clean_sort,
+    }
+
+
 # ============================================================================
 # Harness Subscription & Daily Model Ranking Projections (v1.3.0)
 # ============================================================================

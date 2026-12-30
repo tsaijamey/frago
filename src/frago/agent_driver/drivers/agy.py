@@ -635,7 +635,7 @@ def _cold_start_baseline(session: TmuxAgentSession) -> int | None:
     sid = _bound_session_id(session)
     if not sid:
         return None
-    path = agy_store.transcript_path(sid)
+    path = agy_store.display_transcript_path(sid)
     try:
         return int(path.stat().st_size) if path.exists() else 0
     except OSError:
@@ -841,11 +841,11 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
 
 
 def transcript_path_for(session: TmuxAgentSession) -> Path | None:
-    """该会话的原文文件路径（探针与投喂验证共用）。未认领时 None。"""
+    """该会话的原文文件路径（流式读取与投喂验证共用，优先未截断的 ``transcript_full.jsonl``）。未认领时 None。"""
     sid = _claim_once(session) or _bound_session_id(session)
     if sid is None:
         return None
-    path = agy_store.transcript_path(sid)
+    path = agy_store.display_transcript_path(sid)
     return path if path.exists() else None
 
 
@@ -1727,22 +1727,24 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
 
 # ── 流式来源 ────────────────────────────────────────────────────────
 class AgyTranscriptSource(JsonlTranscriptSource):
-    """agy 的记录来源：brain 下 transcript.jsonl 的字节偏移增量读取。
+    """agy 的记录来源：优先 brain 下未截断的 ``transcript_full.jsonl`` 字节偏移增量读取。
 
     转录是 append-only 的 JSONL，claude 那套"文件 + 字节偏移"原样成立，故直接复用
-    ``JsonlTranscriptSource``。只有两处要改：
+    ``JsonlTranscriptSource``。此外做三处适配：
 
-    - **会话编号不在文件名里**。文件名恒为 ``transcript.jsonl``，编号在它上面两级
-      那个目录名上（``brain/<编号>/.system_generated/logs/``），基类按 stem 取的
-      那个值永远是 "transcript"——照它盖上去，这一场就被记到一个叫 transcript 的
-      会话名下。所以由知道自己在读哪一场的本类补上；
-    - 每行转录里也没有编号（agy 只把它记在目录名与摘要库上），交给 adapter 之前先
-      盖上去。
+    - **会话编号不在文件名里**。文件名恒为 ``transcript_full.jsonl`` 或 ``transcript.jsonl``，
+      编号在它上面两级那个目录名上（``brain/<编号>/.system_generated/logs/``），基类按 stem
+      取的值不是会话编号，由知道自己在读哪一场的本类补上；
+    - 每行转录里也没有编号（agy 只把它记在目录名与摘要库上），交给 adapter 之前先盖上去；
+    - **首写窗口平滑升级**：若会话首拍刚落盘时仅见 ``transcript.jsonl``，随后约 1ms 内
+      ``transcript_full.jsonl`` 出现，则按已消费物理行数对齐新文件偏移，既不重发旧行、
+      也不遗漏后续完整行。
     """
 
     def __init__(self, session: TmuxAgentSession) -> None:
         super().__init__("agy", lambda: transcript_path_for(session))
         self._session = session
+        self._consumed_lines = 0
 
     @property
     def native_session_id(self) -> str | None:
@@ -1753,6 +1755,87 @@ class AgyTranscriptSource(JsonlTranscriptSource):
         if sid is None or "session_id" in data:
             return data
         return {**data, "session_id": sid}
+
+    @staticmethod
+    def _offset_after_n_lines(path: Path, n_lines: int) -> int | None:
+        if n_lines <= 0:
+            return 0
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return None
+        pos = 0
+        for _ in range(n_lines):
+            nl = data.find(b"\n", pos)
+            if nl == -1:
+                return None
+            pos = nl + 1
+        return pos
+
+    def _resolve_path(self) -> Path | None:
+        prev_path = self._path
+        try:
+            candidate = self._path_provider()
+        except Exception:
+            logger.debug("agy transcript path_provider raised", exc_info=True)
+            return self._path
+        if candidate is None:
+            return self._path
+        if prev_path is not None and candidate != prev_path:
+            if (
+                prev_path.name == "transcript.jsonl"
+                and candidate.name == "transcript_full.jsonl"
+                and candidate.parent == prev_path.parent
+            ):
+                new_offset = self._offset_after_n_lines(candidate, self._consumed_lines)
+                if new_offset is None:
+                    return None
+                self._path = candidate
+                self._offset = new_offset
+                return self._path
+            self._path = candidate
+            self._offset = 0
+            self._consumed_lines = 0
+            return self._path
+        if prev_path is None:
+            self._path = candidate
+            self._offset = 0
+            self._consumed_lines = 0
+        return self._path
+
+    def seek_to_end(self) -> None:
+        super().seek_to_end()
+        if self._path is None or self._offset <= 0:
+            self._consumed_lines = 0
+            return
+        try:
+            with self._path.open("rb") as fh:
+                self._consumed_lines = fh.read(self._offset).count(b"\n")
+        except OSError:
+            self._consumed_lines = 0
+
+    def poll_once(self) -> list[Any]:
+        path = self._resolve_path()
+        if path is None:
+            return []
+        before_offset = self._offset
+        records = super().poll_once()
+        after_offset = self._offset
+        if self._path is not None:
+            if self._path == path and after_offset > before_offset:
+                try:
+                    with path.open("rb") as fh:
+                        fh.seek(before_offset)
+                        self._consumed_lines += fh.read(after_offset - before_offset).count(b"\n")
+                except OSError:
+                    pass
+            elif self._path != path:
+                try:
+                    with self._path.open("rb") as fh:
+                        self._consumed_lines = fh.read(self._offset).count(b"\n")
+                except OSError:
+                    pass
+        return records
 
 
 def _transcript_source(session: TmuxAgentSession) -> AgyTranscriptSource:

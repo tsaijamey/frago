@@ -8,6 +8,7 @@ _warn_bareword_paths 逐字一致（self → svc）。
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 from collections.abc import Sequence
@@ -221,6 +222,15 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
                 employee_id=employee_id,
             )
             outbound_card = build_outbound_decision_card(inbox_item, source_card=card_detail)
+            with contextlib.suppress(Exception):
+                from frago.server.websocket import broadcast_decision_inbox_update
+
+                await broadcast_decision_inbox_update(
+                    None,
+                    action="channel_card_created",
+                    proposal_id=str(inbox_item.get("proposal_id") or "") or None,
+                    session_id=session_id,
+                )
 
     from frago.server.services.channel_policy import get_channel_policy
     from frago.server.services.primary.outbound_formatter import format_outbound_reply

@@ -4472,7 +4472,7 @@ class TestOntologyV160ServerlessWhisperAdmission:
         )
 
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.7.0"
+        assert insp.schema["ontology_version"] == "1.8.0"
         assert insp.validate_schema_integrity() == []
 
         for cid, expected_rigidity in (

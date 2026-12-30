@@ -109,6 +109,7 @@ class UiSessionRunner:
         profile_env: dict[str, str] | None = None,
         model: str | None = None,
         on_stage: Callable[[str], None] | None = None,
+        on_submitted: Callable[[], None] | None = None,
         require_existing_session: bool = False,
     ) -> SessionActivation:
         """向该 session_id 的常驻会话投喂一轮，返回激活态。
@@ -145,6 +146,8 @@ class UiSessionRunner:
             run_kwargs["model"] = model
         if on_stage is not None and _accepts_kw(self._pool.run, "on_stage"):
             run_kwargs["on_stage"] = on_stage
+        if on_submitted is not None and _accepts_kw(self._pool.run, "on_submitted"):
+            run_kwargs["on_submitted"] = on_submitted
         if require_existing_session and _accepts_kw(self._pool.run, "require_existing_session"):
             run_kwargs["require_existing_session"] = True
         try:

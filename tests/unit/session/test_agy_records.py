@@ -581,21 +581,30 @@ def test_未截那份不在时退回主账(app_dir):
     assert records[0].payload["text"] == "退回主账也能读"
 
 
-def test_完成探针仍读主账(app_dir):
-    """探针只回读末尾一段固定字节数；未截那份大出四成，同样一段窗口盖住的记录就少一截。
-
-    两份条数与次序一致（本机 9 场逐个核过），所以探针读哪份判出来的结果一样——挑小的
-    那份是为了让那一段窗口盖得住长会话。
-    """
+def test_完成探针优先读未截完整版(app_dir):
+    """完成探针同时抽取终答正文与后台任务标记，主账会截断长正文，必须优先读完整版。"""
     _write_both(
         app_dir,
-        [_user(0, "<USER_REQUEST>主账这句</USER_REQUEST>")],
-        [_user(0, "<USER_REQUEST>未截那句</USER_REQUEST>")],
+        [
+            _user(0, "<USER_REQUEST>主账这句</USER_REQUEST>"),
+            {
+                **_planner(1, content="前段\n<truncated 2076 bytes>\n后段"),
+                "truncated_fields": ["content"],
+            },
+        ],
+        [
+            _user(0, "<USER_REQUEST>未截那句</USER_REQUEST>"),
+            _planner(1, content="前段\n中间完整 6 项正文\n后段"),
+        ],
     )
 
     assert agy_store.display_transcript_path(CONVERSATION_ID).name == "transcript_full.jsonl"
     assert agy_store.transcript_path(CONVERSATION_ID).name == "transcript.jsonl"
-    assert agy_store.latest_turn(CONVERSATION_ID) is not None
+    turn = agy_store.latest_turn(CONVERSATION_ID)
+    assert turn is not None
+    assert turn.done is True
+    assert "<truncated" not in turn.text
+    assert "中间完整 6 项正文" in turn.text
 
 
 def test_被截过的注入照实说(app_dir):

@@ -44,6 +44,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1298,6 +1299,7 @@ def send(
     surface: str | None = None,
     extra_env: dict[str, str] | None = None,
     wait_s: float = WAIT_S,
+    on_submitted: Callable[[], None] | None = None,
 ) -> SessionActivation:
     """把这句话排给这一场，最多等 ``wait_s``，到点先回「在跑」。
 
@@ -1325,6 +1327,9 @@ def send(
         extra_env=extra_env,
     )
     _enqueue(sess, prompt)
+    if on_submitted is not None:
+        with contextlib.suppress(Exception):
+            on_submitted()
     got = _wait_for_turn(sess, wait_s)
     if not got:
         logger.info("coreagent turn still running after %ss (session=%s)", wait_s, session_id)

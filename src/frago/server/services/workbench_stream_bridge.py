@@ -357,6 +357,136 @@ class WorkbenchStreamBridge:
             else:
                 self._schedule_settle(session_id)
 
+    def _sync_decisions_on_records(
+        self,
+        session_id: str,
+        records: list[dict],
+        loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
+        """在会话增量记录落盘时同步决策收件箱与会话实时运行态：
+        新卡产生实时推送并原地覆写缓存，CLI/原会话回复落盘实时消退、原地覆写缓存、
+        经主事件循环线程安全触发列表刷新、作废渠道旧卡并推送 session_updated 轻量状态。
+        """
+        try:
+            from frago.server.routes import workbench as workbench_route
+            from frago.server.services import workbench_queue
+        except Exception:
+            return
+
+        active_loop = loop if (loop is not None and not loop.is_closed()) else None
+
+        trailing_cards = workbench_queue.extract_trailing_unanswered_cards(records)
+        if trailing_cards:
+            with contextlib.suppress(Exception):
+                workbench_route.patch_session_runtime_in_cache(
+                    session_id,
+                    need_decision=True,
+                    running=False,
+                    status="done",
+                )
+            with contextlib.suppress(Exception):
+                workbench_route.invalidate_trailing_card_cache(
+                    (session_id,), loop=active_loop
+                )
+            if active_loop is not None:
+                async def _notify_card_created() -> None:
+                    from frago.server.websocket import (
+                        broadcast_decision_inbox_update,
+                        broadcast_session_updated,
+                    )
+
+                    await broadcast_decision_inbox_update(
+                        None,
+                        action="session_card_created",
+                        proposal_id=f"session:{session_id}",
+                        session_id=session_id,
+                    )
+                    await broadcast_session_updated(
+                        session_id,
+                        need_decision=True,
+                        running=False,
+                        status="done",
+                        reason="session_card_created",
+                    )
+
+                asyncio.run_coroutine_threadsafe(_notify_card_created(), active_loop)
+            return
+
+        has_human_reply = any(
+            workbench_queue.is_human_reply_record(r) for r in records
+        )
+        if not has_human_reply:
+            return
+
+        cached_had_card = workbench_route.peek_trailing_card_cache(session_id)
+        with contextlib.suppress(Exception):
+            workbench_route.patch_session_runtime_in_cache(
+                session_id,
+                need_decision=False,
+                running=True,
+                status="running",
+            )
+        with contextlib.suppress(Exception):
+            workbench_route.invalidate_trailing_card_cache(
+                (session_id,), loop=active_loop
+            )
+
+        is_card_answer = any(
+            workbench_queue.is_card_answer_record(r) for r in records
+        )
+        superseded_cards: list[dict] = []
+        try:
+            superseded_cards = workbench_route._supersede_session_decisions_sync(
+                (session_id,),
+                reason="会话记录检测到新人类回复落盘，同会话渠道旧卡与搁置记录自动失效",
+            )
+        except Exception:
+            logger.debug(
+                "WorkbenchStreamBridge: supersede pending decisions failed (session=%s)",
+                session_id,
+                exc_info=True,
+            )
+
+        should_broadcast_inbox = bool(
+            is_card_answer or superseded_cards or cached_had_card is not False
+        )
+        if active_loop is None:
+            return
+
+        async def _notify_reply_settled() -> None:
+            if superseded_cards:
+                with contextlib.suppress(Exception):
+                    from frago.server.services.channel_card_coordinator import (
+                        trigger_patch_card_for_items,
+                    )
+
+                    trigger_patch_card_for_items(
+                        superseded_cards,
+                        status="superseded",
+                        summary_text="会话已收到新回复，旧决策卡已失效",
+                    )
+            from frago.server.websocket import (
+                broadcast_decision_inbox_update,
+                broadcast_session_updated,
+            )
+
+            if should_broadcast_inbox:
+                await broadcast_decision_inbox_update(
+                    None,
+                    action="session_reply_recorded",
+                    proposal_id=f"session:{session_id}",
+                    session_id=session_id,
+                )
+            await broadcast_session_updated(
+                session_id,
+                need_decision=False,
+                running=True,
+                status="running",
+                reason="session_reply_recorded",
+            )
+
+        asyncio.run_coroutine_threadsafe(_notify_reply_settled(), active_loop)
+
     def _on_new_records(self, session_id: str, records: list[dict]) -> None:
         """Called by SessionStream when new records arrive."""
         if not records:
@@ -373,9 +503,12 @@ class WorkbenchStreamBridge:
 
                 workbench_queue.sync_turn_seq(session_id, next_seq)
         self._trigger_the_observer(session_id, records)
-        try:
-            loop = self._loop or asyncio.get_event_loop()
-        except RuntimeError:
+        loop: asyncio.AbstractEventLoop | None = self._loop
+        if loop is None:
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_event_loop()
+        self._sync_decisions_on_records(session_id, records, loop)
+        if loop is None:
             return
 
         data = {"session_id": session_id, "records": records}

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "ontology_id": "frago-agent-os-ontology",
-  "ontology_version": "1.7.0",
+  "ontology_version": "1.8.0",
   "description": "frago Agent OS 操作型本体（Operational Ontology）全量原始数据模型：覆盖五根支柱与全部 26 个子系统目录的业务概念，基于三轴正交超类、OntoClean 刚性公理、一等公民关系代数与三层同心圆动作契约。",
   "orthogonal_axes": {
     "mereotemporality": {
@@ -548,13 +548,32 @@
         "pillar": "1. 会话伴侣 / 5. 边界",
         "rigidity": "+R",
         "identity": "proposal_id",
+        "default_session_window_days": 7,
+        "tail_scan_limit": 200,
+        "allowed_scopes": [
+          "all",
+          "navigable_sessions"
+        ],
+        "allowed_sort_modes": [
+          "updated_desc",
+          "oldest_first"
+        ],
+        "session_decision_projection_fields": [
+          "card_created_at",
+          "card_record_id",
+          "pending_card_count",
+          "is_navigable_session",
+          "employee_avatar"
+        ],
         "current_code_locations": [
           "src/frago/decision_inbox/store.py",
           "src/frago/decision_inbox/service.py",
           "src/frago/cli/propose_commands.py",
-          "src/frago/server/routes/decisions.py"
+          "src/frago/server/routes/decisions.py",
+          "src/frago/ontology/projectors.py#project_decision_inbox_item_dict",
+          "src/frago/ontology/projectors.py#project_decision_inbox_queue"
         ],
-        "description": "统一决策收件箱中的异步提案资源实体（由 frago app propose 创建或在线等待聚合）：以 proposal_id 为全局稳定唯一身份，承载 dedup_key、风险等级、不可逆标记、影响范围、证据摘要、推荐项与 TTL 过期契约；运行态由 DecisionInboxState 承载。"
+        "description": "统一决策收件箱中的待拍板资源实体（由 frago app propose 创建、外部渠道外发 channel_card 登记或在线会话末轮未答交互卡聚合）：以 proposal_id 为全局稳定唯一身份，承载 dedup_key、风险等级、不可逆标记、影响范围、证据摘要、推荐项、真实卡片发起时间（card_created_at）、最早未答卡记录 ID（card_record_id）、单会话合并未答卡计数（pending_card_count）与可进会话标记（is_navigable_session）；在线会话与外部渠道 channel_card 按 session_id 严格去重，单会话单轮连发多张未答卡合并为 1 条并以最早未答卡落盘时间为时间锚点，已停会话默认纳入近 7 天窗口且尾轮扫描深度统一收口至 200 条；与 SessionLifecycleState 协同遵循 Tier-1（status == 'running'）严格压制 Tier-2（need_decision）的唯一口径；运行态由 DecisionInboxState 承载。"
       },
       {
         "class_id": "ChannelConversationUnit",
@@ -1021,14 +1040,30 @@
           "last_failure_kind",
           "last_failure_reason"
         ],
+        "session_updated_runtime_fields": [
+          "session_id",
+          "need_decision",
+          "running",
+          "status",
+          "reason",
+          "updated_at"
+        ],
+        "session_updated_reasons": [
+          "session_reply",
+          "session_reply_recorded",
+          "session_card_created",
+          "session_interrupt_reply"
+        ],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
           "src/frago/session/models.py#MonitoredSession",
           "src/frago/session/transcript_completion.py",
-          "src/frago/server/services/workbench_queue.py"
+          "src/frago/server/services/workbench_queue.py",
+          "src/frago/server/routes/workbench.py#_session_needs_decision",
+          "src/frago/server/websocket.py#broadcast_session_updated"
         ],
-        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（队列自动投递挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。其中故障熔断阻断码（submit_view_drifted、queue_retry_circuit_open）与瞬时打断挂起正交分离，豁免空闲态自动解挂；队首故障退避账本字段（queue_retry_ledger_fields）在队首 item_id 变更、成功投递、移除/调离故障队首或显式调用恢复接口时清空。"
+        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（队列自动投递挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。其中故障熔断阻断码（submit_view_drifted、queue_retry_circuit_open）与瞬时打断挂起正交分离，豁免空闲态自动解挂；队首故障退避账本字段（queue_retry_ledger_fields）在队首 item_id 变更、成功投递、移除/调离故障队首或显式调用恢复接口时清空。Tier-1（status == 'running'）严格压制 Tier-2（need_decision），工作台会话列表与批量增量对账共用同一口径；人类回复落盘、发信受理/落盘与新未答交互卡产生时同步原地覆写列表缓存切片并广播轻量权威 session_updated 事件。"
       },
       {
         "class_id": "DesktopInstanceRuntimeState",
@@ -1464,7 +1499,13 @@
           "last_user_activity_at",
           "inflight_progress_msg_id",
           "inflight_progress_turn_marker",
-          "inflight_progress_updated_at"
+          "inflight_progress_updated_at",
+          "outbound_channel",
+          "outbound_reply_context_json",
+          "outbound_employee_id"
+        ],
+        "private_state_fields": [
+          "outbound_reply_context_json"
         ],
         "nullable_reserved_fields": [
           "inflight_progress_msg_id",
@@ -1488,7 +1529,7 @@
           "src/frago/ontology/projectors.py#ChannelSessionWorkbenchProjection",
           "src/frago/ontology/projectors.py#project_channel_session_workbench_fields"
         ],
-        "description": "依附于 ChannelConversationUnit（+R）的反刚性当前代绑定运行态（~R，通过函数性关系 exhibits_state 挂载）：承载活跃代际号 active_generation、slot_key、active_session_id、延迟切代过渡态（rollover_pending / rolling_over）、持久化投递游标 last_delivered_turn_marker 与末次活跃时间；同步预留 WP-2B 进度卡原地刷新所需的 3 个可空槽位（inflight_progress_msg_id / inflight_progress_turn_marker / inflight_progress_updated_at）。"
+        "description": "依附于 ChannelConversationUnit（+R）的反刚性当前代绑定运行态（~R，通过函数性关系 exhibits_state 挂载）：承载活跃代际号 active_generation、slot_key、active_session_id、延迟切代过渡态（rollover_pending / rolling_over）、持久化投递游标 last_delivered_turn_marker、末次活跃时间与跨重启持久化出站路由信封（outbound_channel / outbound_reply_context_json / outbound_employee_id，其中 outbound_reply_context_json 仅限服务端内部投递读取，严禁进入对外公共投影白名单）；同步预留 WP-2B 进度卡原地刷新所需的 3 个可空槽位（inflight_progress_msg_id / inflight_progress_turn_marker / inflight_progress_updated_at）。"
       },
       {
         "class_id": "ServerlessChannelState",
@@ -3894,7 +3935,9 @@
         ],
         "invariants": [
           "All five kernels (claude, codex, opencode, agy, coreagent) converge on this single contract; coreagent NEVER silently bypasses workbench-queue.json into an isolated in-memory drop queue.",
-          "Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox."
+          "Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox.",
+          "Cross-process inject guard (workbench-inject.lock) MUST release immediately once message submission/landing is confirmed (on_submitted), NEVER held across the full 180s synchronous turn wait.",
+          "When synchronous waiting times out or raises after the message has already landed on disk, cache invalidation, runtime state advancement, and real-time session_updated/decision_inbox_update broadcasts MUST NOT be skipped."
         ],
         "side_effects": {
           "mutates": [
@@ -4059,6 +4102,7 @@
           "Under the same server_boot_id, authoritative watermarks (queue_rev, inbox_rev, dispatch_rev, turn_seq, abort_epoch) NEVER regress.",
           "Returned queue slice NEVER contains <frago-async-callback payloads and returned inbox slice NEVER mixes human Next Task entries.",
           "Returned dispatches slice strictly enforces the DispatchRunProjection whitelist and NEVER exposes env_list or credential fields.",
+          "Active dispatch lookup MUST resolve via O(active_count) incremental active dispatch index when fresh, avoiding full historical directory scans.",
           "Action is strictly read-only with zero side effects."
         ],
         "side_effects": {

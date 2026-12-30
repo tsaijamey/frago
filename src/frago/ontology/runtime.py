@@ -2687,6 +2687,54 @@ DECISION_INBOX_ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
 )
 DECISION_INBOX_ALLOWED_RISKS: frozenset[str] = frozenset({"low", "medium", "high"})
 
+_DECISION_INBOX_ITEM_SPEC = _get_domain_spec("DecisionInboxItem")
+DECISION_SESSION_WINDOW_DAYS: int = int(
+    _DECISION_INBOX_ITEM_SPEC.get("default_session_window_days") or 7
+)
+DECISION_SESSION_WINDOW_HOURS: float = float(DECISION_SESSION_WINDOW_DAYS) * 24.0
+DECISION_SESSION_WINDOW_MS: int = DECISION_SESSION_WINDOW_DAYS * 24 * 60 * 60 * 1000
+DECISION_TAIL_SCAN_LIMIT: int = int(
+    _DECISION_INBOX_ITEM_SPEC.get("tail_scan_limit") or 200
+)
+DECISION_INBOX_SCOPES: tuple[str, ...] = tuple(
+    _DECISION_INBOX_ITEM_SPEC.get("allowed_scopes") or ("all", "navigable_sessions")
+)
+DECISION_INBOX_SORT_MODES: tuple[str, ...] = tuple(
+    _DECISION_INBOX_ITEM_SPEC.get("allowed_sort_modes") or ("updated_desc", "oldest_first")
+)
+DECISION_SESSION_PROJECTION_FIELDS: tuple[str, ...] = tuple(
+    _DECISION_INBOX_ITEM_SPEC.get("session_decision_projection_fields")
+    or (
+        "card_created_at",
+        "card_record_id",
+        "pending_card_count",
+        "is_navigable_session",
+        "employee_avatar",
+    )
+)
+
+_SESSION_LIFECYCLE_STATE_SPEC = _get_domain_spec("SessionLifecycleState")
+SESSION_UPDATED_RUNTIME_FIELDS: tuple[str, ...] = tuple(
+    _SESSION_LIFECYCLE_STATE_SPEC.get("session_updated_runtime_fields")
+    or (
+        "session_id",
+        "need_decision",
+        "running",
+        "status",
+        "reason",
+        "updated_at",
+    )
+)
+SESSION_UPDATED_REASONS: tuple[str, ...] = tuple(
+    _SESSION_LIFECYCLE_STATE_SPEC.get("session_updated_reasons")
+    or (
+        "session_reply",
+        "session_reply_recorded",
+        "session_card_created",
+        "session_interrupt_reply",
+    )
+)
+
 
 def _persisted_inbox_state(args: Mapping[str, Any]) -> str | None:
     raw = args.get("prior_inbox_state")

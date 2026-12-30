@@ -791,7 +791,10 @@ async def compact_tmux_session(
         if not sent:
             return
         await svc._wait_until_truly_idle(session_key)
-        svc._seed_marker(thread_id)
+        try:
+            svc._seed_marker(thread_id, force_anchor_tail=True)
+        except TypeError:
+            svc._seed_marker(thread_id)
         svc._watch_mtime.pop(session_key, None)
     finally:
         if thread_id:

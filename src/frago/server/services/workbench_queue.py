@@ -2137,8 +2137,26 @@ def segment_main_turns(
     return valid_turns
 
 
-def _is_human_reply_record(rec: UnifiedRecord | dict[str, Any]) -> bool:
-    """判断单条记录是否为主会话人类答复（交互卡 ``【answer】`` 或非命令人类发言 ``user.say``）。"""
+_RELAY_PREFIX_FOR_REPLY = "【frago team】"
+
+
+def _strip_leading_async_callbacks_for_reply(text: str) -> tuple[str, bool]:
+    stripped = text.lstrip()
+    if not stripped.startswith("<frago-async-callbacks"):
+        return text, False
+    end_tag = "</frago-async-callbacks>"
+    idx = stripped.rfind(end_tag)
+    if idx < 0:
+        return "", True
+    return stripped[idx + len(end_tag) :].strip(), True
+
+
+def is_human_reply_record(rec: UnifiedRecord | dict[str, Any]) -> bool:
+    """判断单条记录是否为主会话人类答复（交互卡 ``【answer】`` 或非命令本机主人发言 ``user.say``）。
+
+    自动排除纯异步回调注入（``<frago-async-callbacks>``）与结对队友中继（``【frago team】``），
+    与 ``decision_send_guard`` 保持全仓唯一真源口径。
+    """
     agent_path = _record_field(rec, "agent_path") or []
     if agent_path:
         return False
@@ -2151,7 +2169,100 @@ def _is_human_reply_record(rec: UnifiedRecord | dict[str, Any]) -> bool:
         return False
     from frago.server.services import session_observer
 
-    return session_observer.spoken_text(payload) is not None
+    spoken = session_observer.spoken_text(payload)
+    if spoken is None:
+        return False
+    remainder, had_callbacks = _strip_leading_async_callbacks_for_reply(spoken)
+    if had_callbacks and not remainder:
+        return False
+    effective = remainder if remainder else spoken.strip()
+    return bool(effective) and not effective.startswith(_RELAY_PREFIX_FOR_REPLY)
+
+
+_is_human_reply_record = is_human_reply_record
+
+
+def _extract_record_card_detail(rec: UnifiedRecord | dict[str, Any]) -> dict[str, Any] | None:
+    """从单条已判定为交互卡的记录提取结构化决策卡详情。"""
+    from frago.decision_inbox.card_parser import extract_decision_card_detail
+
+    payload = _record_field(rec, "payload") or {}
+    if not isinstance(payload, dict):
+        return None
+    text_candidates: list[str] = []
+    if isinstance(payload.get("body"), str):
+        text_candidates.append(payload["body"])
+    if isinstance(payload.get("text"), str):
+        text_candidates.append(payload["text"])
+    content = payload.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                text_candidates.append(block["text"])
+    elif isinstance(content, str):
+        text_candidates.append(content)
+    for txt in reversed(text_candidates):
+        detail = extract_decision_card_detail(txt)
+        if detail is not None:
+            return detail
+    return None
+
+
+def extract_trailing_unanswered_cards(
+    records: Sequence[UnifiedRecord | dict[str, Any]],
+) -> list[UnifiedRecord | dict[str, Any]]:
+    """按物理序（从早到晚）返回主会话末尾尚未被人类答复的全部交互决策卡记录列表。"""
+    unanswered: list[UnifiedRecord | dict[str, Any]] = []
+    for rec in records:
+        if _record_field(rec, "agent_path") or []:
+            continue
+        if is_human_reply_record(rec):
+            unanswered.clear()
+            continue
+        if record_has_interactive_card(rec, records):
+            unanswered.append(rec)
+    return unanswered
+
+
+def extract_trailing_unanswered_card_summary(
+    records: Sequence[UnifiedRecord | dict[str, Any]],
+) -> dict[str, Any] | None:
+    """提取主会话末轮未答交互卡的唯一真源合并摘要（多卡合并为 1 条，锚定最早未答卡）。
+
+    返回字段在保留最早未答卡全部 ``extract_decision_card_detail`` 键的基础上，附加：
+    - ``card_created_at``：最早一张未答卡记录自身的真实落盘 UNIX 秒级时间戳（防补充文本/日志漂移）；
+    - ``card_record_id``：最早一张未答卡记录 ID；
+    - ``card_record_ids``：末轮全部有效未答卡记录 ID 列表（从早到晚）；
+    - ``pending_card_count``：末轮合并的未答交互卡总数（>= 1）。
+    """
+    unanswered = extract_trailing_unanswered_cards(records)
+    if not unanswered:
+        return None
+    parsed: list[tuple[UnifiedRecord | dict[str, Any], dict[str, Any]]] = []
+    for rec in unanswered:
+        detail = _extract_record_card_detail(rec)
+        if detail is not None:
+            parsed.append((rec, detail))
+    if not parsed:
+        return None
+    earliest_rec, earliest_detail = parsed[0]
+    raw_ts = _record_ts_ms(earliest_rec)
+    card_created_at: float | None = None
+    if raw_ts is not None and raw_ts > 0:
+        card_created_at = (raw_ts / 1000.0) if raw_ts > 1e11 else float(raw_ts)
+    earliest_id = str(_record_field(earliest_rec, "id") or "").strip() or None
+    all_ids = [
+        rid
+        for r, _ in parsed
+        if (rid := str(_record_field(r, "id") or "").strip())
+    ]
+    return {
+        **earliest_detail,
+        "card_created_at": card_created_at,
+        "card_record_id": earliest_id,
+        "card_record_ids": all_ids,
+        "pending_card_count": len(parsed),
+    }
 
 
 def has_interactive_card_in_tail_turns(

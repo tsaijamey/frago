@@ -250,7 +250,7 @@ def _has_zero_transcript_side_effect(launch: PendingLaunch) -> bool:
         if launch.agent_type == "agy":
             from frago.session import agy_store
 
-            t_path = agy_store.transcript_path(claimed)
+            t_path = agy_store.display_transcript_path(claimed)
             return not t_path.is_file() or t_path.stat().st_size <= 0
     except Exception:  # noqa: BLE001
         return False
@@ -268,7 +268,7 @@ def _reset_cold_start_retry_state(launch: PendingLaunch) -> None:
             agy_driver._LAUNCH_ANCHORS.pop(launch.handle, None)
             existing = agy_store.get_binding(launch.handle)
             if existing:
-                t_path = agy_store.transcript_path(existing)
+                t_path = agy_store.display_transcript_path(existing)
                 if not t_path.is_file() or t_path.stat().st_size <= 0:
                     agy_store.drop_binding(launch.handle)
 

@@ -16,6 +16,7 @@ board.timeline.jsonl is the only persistence layer.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -363,6 +364,23 @@ class IngestionScheduler:
                             status="superseded",
                             summary_text="同会话收到新文本消息，旧卡已失效",
                         )
+                        with contextlib.suppress(Exception):
+                            from frago.server.websocket import broadcast_decision_inbox_update
+
+                            first_sid = next(
+                                (
+                                    str(c.get("session_id") or "").strip()
+                                    for c in superseded_cards
+                                    if str(c.get("session_id") or "").strip()
+                                ),
+                                None,
+                            )
+                            await broadcast_decision_inbox_update(
+                                None,
+                                action="channel_reply_superseded",
+                                proposal_id=str(superseded_cards[0].get("proposal_id") or "") or None,
+                                session_id=first_sid,
+                            )
                 except Exception:
                     logger.warning(
                         "Failed to supersede pending cards for conv_key=%s",

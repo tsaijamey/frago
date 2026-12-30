@@ -919,6 +919,34 @@ async def dispatch_group_tmux(
             session_id=initial_sid,
             employee_id=resolved.employee_id,
         )
+        if (
+            channel
+            and channel.lower() != "cli"
+            and channel not in NON_DELIVERABLE_CHANNELS
+        ):
+            pa_watcher._watched_convs_set(svc).add(tid)
+            try:
+                from frago.session.service import (
+                    SessionOntologyService,
+                    can_write_ontology_store,
+                )
+
+                session_svc = SessionOntologyService()
+                if can_write_ontology_store(session_svc):
+                    session_svc.upsert_channel_outbound_route(
+                        tid,
+                        channel=channel,
+                        reply_context=reply_ctx if isinstance(reply_ctx, dict) else None,
+                        session_id=initial_sid,
+                        employee_id=resolved.employee_id,
+                        agent_kernel=resolved.agent_kernel,
+                    )
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "Persist outbound channel route failed on dispatch (conv=%s)",
+                    tid,
+                    exc_info=True,
+                )
 
     input_len = len(merged)
     logger.info(
@@ -1195,6 +1223,33 @@ async def dispatch_group_tmux(
                     session_id=resolved_post_sid,
                     employee_id=resolved.employee_id,
                 )
+                if (
+                    channel
+                    and channel.lower() != "cli"
+                    and channel not in NON_DELIVERABLE_CHANNELS
+                ):
+                    try:
+                        from frago.session.service import (
+                            SessionOntologyService,
+                            can_write_ontology_store,
+                        )
+
+                        session_svc = SessionOntologyService()
+                        if can_write_ontology_store(session_svc):
+                            session_svc.upsert_channel_outbound_route(
+                                tid,
+                                channel=channel,
+                                reply_context=reply_ctx if isinstance(reply_ctx, dict) else None,
+                                session_id=resolved_post_sid,
+                                employee_id=resolved.employee_id,
+                                agent_kernel=resolved.agent_kernel,
+                            )
+                    except Exception:  # noqa: BLE001
+                        logger.debug(
+                            "Update outbound route post-claim failed (conv=%s)",
+                            tid,
+                            exc_info=True,
+                        )
 
         if result.status not in {"ok", "needs_input"}:
             if tid:

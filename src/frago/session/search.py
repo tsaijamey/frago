@@ -97,7 +97,7 @@ MIN_TERM_LEN_CJK = 2
 # 备份里的两代文件名。两个都搜。
 RAW_FILENAME = "raw.jsonl"
 STEPS_FILENAME = "steps.jsonl"
-AGY_TRANSCRIPT_FILENAMES = ("transcript.jsonl", "transcript_full.jsonl")
+AGY_TRANSCRIPT_FILENAMES = ("transcript_full.jsonl", "transcript.jsonl")
 RG_TIMEOUT_S = 30
 
 # 备份根下的一级目录 → 会话所属的核。``claude-misc`` 是早期归档出来的一批
@@ -973,8 +973,11 @@ class _Candidate:
 
     @property
     def primary(self) -> Path:
-        """代表这场会话的文件：原生转录优先，其次冷归档原文，最后加工副本。"""
-        # agy 原生目录里优先 transcript.jsonl（其次 transcript_full.jsonl）
+        """代表这场会话的文件：原生未截断转录优先，其次原生精简版、冷归档原文，最后加工副本。"""
+        # agy 原生目录里优先 transcript_full.jsonl（缺失或未命中时退回 transcript.jsonl）
+        for path in self.files:
+            if path.name == "transcript_full.jsonl":
+                return path
         for path in self.files:
             if path.name == "transcript.jsonl":
                 return path

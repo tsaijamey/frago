@@ -807,7 +807,11 @@ def detect_employee_id(
 
     loaded_records = records
     if loaded_records is None:
-        path: Path | None = Path(transcript_path) if transcript_path else None
+        path: Path | None = (
+            agy_store.prefer_full_transcript_path(Path(transcript_path))
+            if transcript_path
+            else None
+        )
         if path is None or not path.is_file():
             path = agy_store.display_transcript_path(conversation_id) if conversation_id else None
         if path is not None and path.is_file():
@@ -878,7 +882,11 @@ def review_context(
     ``should_review`` 为 True，让引擎照旧干活——**首拍少跑一次的代价，远小于它悄悄
     再也不跑**（那正是这套东西上一次栽的地方）。
     """
-    path: Path | None = Path(transcript_path) if transcript_path else None
+    path: Path | None = (
+        agy_store.prefer_full_transcript_path(Path(transcript_path))
+        if transcript_path
+        else None
+    )
     if path is None or not path.is_file():
         path = agy_store.display_transcript_path(conversation_id) if conversation_id else None
     if path is None or not path.is_file():

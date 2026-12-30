@@ -158,7 +158,7 @@ class TestWPBSchemaV3AndRelationsVersionG3:
 
         store = SessionOntologyStore(db_file)
         try:
-            assert store.schema_version() == "3"
+            assert store.schema_version() == "4"
             assert store.relations_version()[1] == 0
 
             with store._borrow_conn() as conn:
