@@ -39,7 +39,7 @@
       "note": "schedule 到期后投递 scheduled_task 消息给你决策，你决定 run/skip。发现用户有日常重复需求时，直接用 action:schedule 注册，不需要启动 sub-agent。CLI 命令供 sub-agent 或高级用户使用"
     },
     "reply": {
-      "send": "frago reply --channel <name> --params '{...}' — 回复来源渠道"
+      "send": "frago reply \"<正文>\" — 免拆参回复当前来源外部渠道会话（自动继承机器人账号与会话上下文；支持 --quote 引用入站消息；长任务中途播报专用，终答由系统自动回投）"
     }
   },
   "downstream": {

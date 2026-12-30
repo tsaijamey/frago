@@ -500,17 +500,20 @@
         "class_id": "CommunicationChannel",
         "pillar": "5. 边界",
         "rigidity": "+R",
-        "identity": "channel_id (feishu | slack | email | team_relay)",
+        "identity": "channel_id (feishu | feishu:<profile> | slack | email | team_relay)",
         "current_code_locations": [
           "src/frago/team/relay.py",
           "src/frago/cli/channel_commands.py",
           "src/frago/cli/reply_command.py",
+          "src/frago/channel_outbound_guard.py",
+          "src/frago/server/routes/channels.py",
+          "src/frago/server/services/channel_reply_service.py",
           "src/frago/server/services/channel_policy.py",
           "src/frago/server/services/primary/outbound_formatter.py",
           "src/frago/server/services/ingestion/scheduler.py",
           "src/frago/server/services/ingestion/feishu_pool.py"
         ],
-        "description": "跨边界通信管道：外部消息进件与回传渠道（飞书、邮件、Slack）或结对中继服务器；通过 has_capability 挂载反刚性能力切面 ChannelRenderingCapability（~R），并受 ChannelDeliveryFormatPolicy 治理出站渲染与三级降级回退链。"
+        "description": "跨边界通信管道：外部消息进件与回传渠道（飞书含多机器人实例、邮件、Slack）或结对中继服务器；通过 has_capability 挂载反刚性能力切面 ChannelRenderingCapability（~R），通过 exhibits_state 挂载反刚性租户信任分级质量态 ChannelTenantTrustTier（~R），并受 ChannelDeliveryFormatPolicy 治理统一权威出站、跨租户防串号锁死与三级降级回退链。"
       },
       {
         "class_id": "RemoteFragoNode",
@@ -1779,6 +1782,58 @@
         "description": "依附于 ChannelConversationUnit（+R）的反刚性当前代绑定运行态（~R，通过函数性关系 exhibits_state 挂载）：承载活跃代际号 active_generation、slot_key、active_session_id、延迟切代过渡态（rollover_pending / rolling_over）、持久化投递游标 last_delivered_turn_marker、末次活跃时间与跨重启持久化出站路由信封（outbound_channel / outbound_reply_context_json / outbound_employee_id，其中 outbound_reply_context_json 仅限服务端内部投递读取，严禁进入对外公共投影白名单）；同步预留 WP-2B 进度卡原地刷新所需的 3 个可空槽位（inflight_progress_msg_id / inflight_progress_turn_marker / inflight_progress_updated_at）。"
       },
       {
+        "class_id": "ChannelTenantTrustTier",
+        "pillar": "5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "CommunicationChannel",
+        "allowed_values": [
+          "unclassified",
+          "owner_internal",
+          "external_client"
+        ],
+        "default_value": "unclassified",
+        "restricted_values": [
+          "unclassified",
+          "external_client"
+        ],
+        "reply_scope_enum": [
+          "in_session",
+          "cross_context"
+        ],
+        "cross_tenant_outbound_policy": {
+          "locked_tiers": [
+            "unclassified",
+            "external_client"
+          ],
+          "locked_employee_audiences": [
+            "external_client"
+          ],
+          "fail_closed_on_missing_or_invalid_tier": true,
+          "forbid_cross_channel_or_profile": true,
+          "forbid_silent_default_profile_fallback_multi_bot": true,
+          "child_worker_inherit_unidirectional": true,
+          "enforced_entrypoints": [
+            "frago_reply_cli",
+            "server_channel_reply_api",
+            "recipe_runner_outbound"
+          ],
+          "security_boundary_note": "工具层、配方执行器与服务端出站契约层机器硬拦截（防误用与常规提示词注入），不等价于宿主操作系统级文件系统沙盒。"
+        },
+        "env_vars": {
+          "channel_instance": "FRAGO_CHANNEL_INSTANCE",
+          "tenant_trust_tier": "FRAGO_TENANT_TRUST_TIER"
+        },
+        "current_code_locations": [
+          "src/frago/init/models.py#TaskIngestionChannel",
+          "src/frago/server/services/routing/channel_route_resolver.py",
+          "src/frago/channel_outbound_guard.py",
+          "src/frago/cli/reply_command.py",
+          "src/frago/server/services/channel_reply_service.py",
+          "src/frago/recipes/runner.py"
+        ],
+        "description": "依附于 CommunicationChannel（+R）的反刚性租户信任分级质量态（~R，通过 exhibits_state 挂载；与 PM-RELEASE-20261230-FEISHU-WORKSPACE-TODO-P1-1 及 PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1 同口径）：缺省或非法值一律按 Fail-Closed 归入 unclassified；external_client 与 unclassified（以及绑定 external_client 受众员工的最严交集）物理锁定为「仅允许回复当前来源会话（in_session）」，在 frago reply（新旧签名）、POST /api/channels/reply 与直调发信配方（feishu_send_message 等）双入口同时封堵跨通道/跨会话/跨 secret_profile 发信，多机器人配置下彻底禁止静默回落无前缀默认槽位，子 Worker 单向收紧继承锁定态不可提权。"
+      },
+      {
         "class_id": "ServerlessChannelState",
         "pillar": "5. 边界",
         "rigidity": "~R",
@@ -2528,13 +2583,16 @@
         "event_types": [
           "inbound_task_received",
           "outbound_reply_delivered",
+          "outbound_intermediate_reply_delivered",
           "outbound_progress_updated"
         ],
         "current_code_locations": [
           "src/frago/cli/channel_commands.py",
-          "src/frago/cli/reply_command.py"
+          "src/frago/cli/reply_command.py",
+          "src/frago/server/services/channel_reply_service.py",
+          "src/frago/server/services/primary/delivery.py"
         ],
-        "description": "外部渠道进件消息到达与 frago reply 原路回传完成的瞬时事件。"
+        "description": "外部渠道进件消息到达、终答回传与 frago reply 权威中间回复完成时的不可变瞬时事件。"
       },
       {
         "class_id": "TelemetryEvent",
@@ -3633,28 +3691,35 @@
           "reply_payload": "str",
           "render_policy": "ChannelDeliveryFormatPolicy | None",
           "attachments": "list[dict[str, Any]] | None",
-          "overflow_target": "str | None"
+          "overflow_target": "str | None",
+          "reply_scope": "str | None",
+          "tenant_trust_tier": "str | None",
+          "requested_secret_profile": "str | None",
+          "source_secret_profile": "str | None"
         },
         "return_type": "ChannelMessageEvent",
         "error_types": [
           "ChannelMismatchError",
-          "ChannelDeliveryError"
+          "ChannelDeliveryError",
+          "TenantOutboundLockError"
         ]
       },
       "contract": {
         "preconditions": [
           "channel_id MUST match the originating CommunicationChannel of inbound_message_id (external tasks must reply back to the exact channel they arrived from).",
-          "Outbound reply_payload MUST be compiled and sanitized according to target CommunicationChannel's ChannelRenderingCapability and ChannelDeliveryFormatPolicy."
+          "Outbound reply_payload MUST be compiled and sanitized according to target CommunicationChannel's ChannelRenderingCapability and ChannelDeliveryFormatPolicy.",
+          "Restricted tenant sessions (external_client | unclassified) MUST enforce reply_scope == 'in_session' and matching source channel_id + source_secret_profile (PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1)."
         ],
         "postconditions": [
-          "Emits ChannelMessageEvent with event_type == 'outbound_reply_delivered'.",
+          "Emits ChannelMessageEvent with event_type in {'outbound_reply_delivered', 'outbound_intermediate_reply_delivered'}.",
           "ChannelMessageEvent payload records requested_format, actual_render_format (card_v2 | rich_post | plain_text | decision_card | file | image), degraded flag, and overflow_mode (none | attachment | pinned_doc)."
         ],
         "invariants": [
           "Reply payload MUST NOT contain secrets, tokens, or .env contents.",
           "Channels with supports_file_uri == false MUST NOT receive raw file:// hyperlinks or local user home path prefixes (/Users/<user>/.frago/).",
           "__fallback__ sessions MUST NOT read outbox or cross-group deliver business attachments (SEC-E01), and format degradation MUST NOT drop reply delivery.",
-          "Auto-collapsible panels MUST NOT fold ordinary business sections by position/length or swallow human-facing trailing questions, decision options, or calls to action (PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX)."
+          "Auto-collapsible panels MUST NOT fold ordinary business sections by position/length or swallow human-facing trailing questions, decision options, or calls to action (PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX).",
+          "Multi-bot environments MUST NOT silently fall back to an unprefixed default secret_profile slot, and empty final text MUST NOT swallow pending pa_outbox attachments (PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1)."
         ],
         "side_effects": {
           "initiates": "ChannelIngestionProcess",

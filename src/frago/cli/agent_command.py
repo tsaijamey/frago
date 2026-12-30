@@ -518,6 +518,9 @@ def _run_tmux_driver(
 
     run_env = dict(env) if env else {}
     run_env.setdefault("FRAGO_CONV_KEY", os.environ.get("FRAGO_CONV_KEY") or sid)
+    from frago.channel_outbound_guard import propagate_locked_tenant_env
+
+    propagate_locked_tenant_env(run_env, os.environ)
 
     from frago.session.report_offload import current_next_seq, extract_task_interval_report
 
@@ -892,6 +895,9 @@ def _run_kernel(
     run_env = dict(env) if env else {}
     run_env.setdefault("FRAGO_SESSION_ID", sid)
     run_env.setdefault("FRAGO_CONV_KEY", os.environ.get("FRAGO_CONV_KEY") or sid)
+    from frago.channel_outbound_guard import propagate_locked_tenant_env
+
+    propagate_locked_tenant_env(run_env, os.environ)
 
     from frago.session.report_offload import current_next_seq, extract_task_interval_report
 

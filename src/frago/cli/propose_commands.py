@@ -319,10 +319,27 @@ def submit_proposal(
         conv_key or os.environ.get("FRAGO_CONV_KEY") or ""
     ).strip() or None
     resolved_channel = (
-        channel or os.environ.get("FRAGO_CHANNEL") or ""
+        channel
+        or os.environ.get("FRAGO_CHANNEL_INSTANCE")
+        or ""
     ).strip() or None
     if not resolved_channel and resolved_conv_key and ":" in resolved_conv_key:
-        resolved_channel = resolved_conv_key.split(":", 1)[0].strip() or None
+        from frago.channel_outbound_guard import (
+            derive_channel_and_target_from_conv_key,
+            load_channels_from_config,
+        )
+
+        known = [
+            str(c.get("name") or "").strip()
+            for c in load_channels_from_config()
+            if c.get("name")
+        ]
+        derived_ch, _target, _ctype = derive_channel_and_target_from_conv_key(
+            resolved_conv_key, known_channels=known
+        )
+        resolved_channel = derived_ch or None
+    if not resolved_channel:
+        resolved_channel = (os.environ.get("FRAGO_CHANNEL") or "").strip() or None
 
     resolved_source = (source or "").strip().lower()
     if resolved_source not in ("schedule", "session", "channel_card"):

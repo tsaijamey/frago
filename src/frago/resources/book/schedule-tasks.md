@@ -34,8 +34,10 @@ agent 可以自己敲 `frago schedule add` 给自己或给系统排活。
 ```bash
 frago schedule add github_star_watch --cron "0 9,21 * * *" \
   --params '{"action":"update","no_open":true}' \
-  --notify-on change --notify-to feishu --notify-context '{"chat_id":"oc_xxx"}'
+  --notify-on change --notify-to feishu:<app_id> --notify-context '{"chat_id":"oc_xxx"}'
 ```
+
+> 多机器人环境下，`--notify-to` 请写 `frago channel list` 中精确的通道实例名（如 `feishu:<app_id>`；单机器人默认通道为 `feishu`），避免填错裸通道名串用默认机器人。
 
 落点三选一：
 

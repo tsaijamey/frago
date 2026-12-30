@@ -3963,10 +3963,78 @@ def build_rollover_channel_session_contract(
     )
 
 
+# ============================================================================
+# Channel Tenant Trust Tier & Outbound Unification Governance (v1.9.0)
+# ============================================================================
+
+class ChannelTenantTrustTier(StrEnum):
+    """Anti-rigid tenant trust tier attached to ``CommunicationChannel`` (~R, v1.9.0).
+
+    Fail-Closed: missing or unrecognized values MUST always resolve to ``unclassified``.
+    """
+
+    UNCLASSIFIED = "unclassified"
+    OWNER_INTERNAL = "owner_internal"
+    EXTERNAL_CLIENT = "external_client"
+
+
+CHANNEL_TENANT_TRUST_TIERS: tuple[str, ...] = (
+    ChannelTenantTrustTier.UNCLASSIFIED.value,
+    ChannelTenantTrustTier.OWNER_INTERNAL.value,
+    ChannelTenantTrustTier.EXTERNAL_CLIENT.value,
+)
+DEFAULT_CHANNEL_TENANT_TRUST_TIER: str = ChannelTenantTrustTier.UNCLASSIFIED.value
+RESTRICTED_TENANT_TRUST_TIERS: frozenset[str] = frozenset(
+    {
+        ChannelTenantTrustTier.UNCLASSIFIED.value,
+        ChannelTenantTrustTier.EXTERNAL_CLIENT.value,
+    }
+)
+CHANNEL_REPLY_SCOPES: tuple[str, ...] = ("in_session", "cross_context")
+
+_TENANT_TRUST_RANK: dict[str, int] = {
+    ChannelTenantTrustTier.EXTERNAL_CLIENT.value: 0,
+    ChannelTenantTrustTier.UNCLASSIFIED.value: 1,
+    ChannelTenantTrustTier.OWNER_INTERNAL.value: 2,
+}
+
+
+def normalize_tenant_trust_tier(raw: object) -> str:
+    """Normalize a tenant trust tier strictly Fail-Closed (unknown/empty -> 'unclassified')."""
+    text = str(raw or "").strip().lower()
+    if text in _TENANT_TRUST_RANK:
+        return text
+    return DEFAULT_CHANNEL_TENANT_TRUST_TIER
+
+
+def is_restricted_tenant_tier(tier: object) -> bool:
+    """Return True iff the tier is locked to in-session replies (external_client | unclassified)."""
+    return normalize_tenant_trust_tier(tier) in RESTRICTED_TENANT_TRUST_TIERS
+
+
+def effective_tenant_trust_tier(
+    *tiers: object,
+    employee_audience: object = None,
+) -> str:
+    """Compute the strictest intersection of all supplied tenant trust tiers and employee audience.
+
+    - ``external_client`` (strictest) < ``unclassified`` < ``owner_internal`` (most permissive).
+    - Missing/invalid tier inputs always evaluate as ``unclassified`` (Fail-Closed).
+    - Employee audience ``external_client`` always tightens the result to ``external_client``.
+    """
+    candidates: list[str] = [normalize_tenant_trust_tier(t) for t in tiers]
+    if not candidates:
+        candidates.append(DEFAULT_CHANNEL_TENANT_TRUST_TIER)
+    aud = str(employee_audience or "").strip().lower()
+    if aud == "external_client":
+        candidates.append(ChannelTenantTrustTier.EXTERNAL_CLIENT.value)
+    return min(candidates, key=lambda t: _TENANT_TRUST_RANK[t])
+
+
 def build_reply_to_inbound_channel_contract(
     introspector: OntologyIntrospector | None = None,
 ) -> OntologicalActionContract:
-    """Build the activated `reply_to_inbound_channel` kinetic action contract (v1.5.0)."""
+    """Build the activated `reply_to_inbound_channel` kinetic action contract (v1.5.0 → v1.9.0)."""
 
     def _channel_matches_source(args: Mapping[str, Any]) -> bool:
         ch = str(args.get("channel_id") or "").strip()
@@ -3976,6 +4044,25 @@ def build_reply_to_inbound_channel_contract(
         if src is None or not str(src).strip():
             return True
         return ch == str(src).strip()
+
+    def _tenant_outbound_lock_ok(args: Mapping[str, Any]) -> bool:
+        raw_tier = args.get("tenant_trust_tier")
+        if raw_tier is None:
+            return True
+        tier = normalize_tenant_trust_tier(raw_tier)
+        if not is_restricted_tenant_tier(tier):
+            return True
+        scope = str(args.get("reply_scope") or "in_session").strip().lower()
+        if scope != "in_session":
+            return False
+        req_prof = args.get("requested_secret_profile")
+        src_prof = args.get("source_secret_profile")
+        if req_prof is not None or src_prof is not None:
+            clean_req = str(req_prof or "").strip()
+            clean_src = str(src_prof or "").strip()
+            if clean_req != clean_src:
+                return False
+        return True
 
     def _fallback_blocks_attachments(args: Mapping[str, Any]) -> bool:
         is_fallback = bool(args.get("is_fallback_session")) or (
@@ -3997,11 +4084,12 @@ def build_reply_to_inbound_channel_contract(
 
     def _post_delivery_event_ok(ctx: Mapping[str, Any]) -> bool:
         res = ctx.get("result")
+        valid_events = {"outbound_reply_delivered", "outbound_intermediate_reply_delivered"}
         if isinstance(res, Event):
-            return res.event_type == "outbound_reply_delivered"
+            return res.event_type in valid_events
         if isinstance(res, Mapping):
             evt_type = res.get("event_type", "outbound_reply_delivered")
-            return evt_type == "outbound_reply_delivered"
+            return evt_type in valid_events
         return False
 
     insp = introspector if introspector is not None else get_default_introspector()
@@ -4025,6 +4113,10 @@ def build_reply_to_inbound_channel_contract(
                 description="SEC-E01: __fallback__ sessions MUST NOT deliver business attachments.",
                 predicate=_fallback_blocks_attachments,
             ),
+            ConditionCheck(
+                description="Restricted tenant sessions (external_client | unclassified) MUST stay in_session with matching source_secret_profile.",
+                predicate=_tenant_outbound_lock_ok,
+            ),
         ),
         invariants=(
             ConditionCheck(
@@ -4034,7 +4126,7 @@ def build_reply_to_inbound_channel_contract(
         ),
         postconditions=(
             ConditionCheck(
-                description="Emits or returns an outbound_reply_delivered outcome.",
+                description="Emits or returns an outbound_reply_delivered or outbound_intermediate_reply_delivered outcome.",
                 predicate=_post_delivery_event_ok,
             ),
         ),

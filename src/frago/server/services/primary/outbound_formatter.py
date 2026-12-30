@@ -1086,6 +1086,22 @@ class OverflowRouter:
         extra_collapsible = [dict(x) for x in collapsible_sections]
         has_images = any(str(a.get("kind") or "") == "image" for a in att_list)
 
+        # Attachment-only delivery (e.g. body already sent via `frago reply` and final_text left empty)
+        if not clean_text and att_list:
+            params = {
+                "text": "",
+                "clean_local_paths": False,
+            }
+            if reply_to_message_id:
+                params["reply_to_message_id"] = reply_to_message_id
+            return OutboundFormatPlan(
+                reply_params=params,
+                attachments=att_list,
+                requested_format="image" if has_images else "file",
+                overflow_mode="none",
+                sanitize_result=san,
+            )
+
         # Scenario B: Tier 0 — Lightweight plain text (ALL 4 C2 conditions must hold)
         non_empty_lines = [ln for ln in clean_text.splitlines() if ln.strip()]
         is_tier0_plain = (

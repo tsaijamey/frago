@@ -875,7 +875,16 @@ async def flush_conv_delivery(
 
         text = (tc.final_text or "").strip()
         tool_cards = list(getattr(tc, "tool_decision_cards", None) or [])
+        has_pending_attachments = False
         if not text and not tool_cards:
+            from frago.server.services import pa_outbox
+
+            has_pending_attachments = pa_outbox.has_pending(
+                conv_key,
+                session_id=session_id,
+                active_session_id=session_id,
+            )
+        if not text and not tool_cards and not has_pending_attachments:
             svc._last_delivered_marker[marker_key] = marker
             return False
 

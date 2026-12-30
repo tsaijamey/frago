@@ -226,6 +226,7 @@ class ResolvedChannelRoute:
     matched_by: str = "fallback"
     fingerprint: str = ""
     business_context_block: str = ""
+    tenant_trust_tier: str = "unclassified"
 
 
 def _compute_fingerprint(
@@ -235,6 +236,7 @@ def _compute_fingerprint(
     profile_id: str,
     cwd: str,
     skills: list[str],
+    tenant_trust_tier: str = "unclassified",
 ) -> str:
     payload = {
         "employee_id": employee_id or "",
@@ -242,6 +244,7 @@ def _compute_fingerprint(
         "profile_id": profile_id or "",
         "cwd": cwd,
         "skills": sorted(skills),
+        "tenant_trust_tier": tenant_trust_tier,
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -332,6 +335,8 @@ class ChannelRouteResolver:
             "default_employee_id": ch.default_employee_id,
             "default_agent_kernel": ch.default_agent_kernel,
             "default_profile_id": ch.default_profile_id,
+            "tenant_trust_tier": ch.tenant_trust_tier,
+            "tenant_label": ch.tenant_label,
             "bindings": [b.model_dump() for b in ch.bindings],
         }
 
@@ -427,9 +432,13 @@ class ChannelRouteResolver:
         default_employee_id: str | None = None,
         default_agent_kernel: str | None = None,
         default_profile_id: str | None = None,
+        tenant_trust_tier: str | None = None,
+        tenant_label: str | None = None,
         bindings: list[dict[str, Any] | ChannelSessionBinding] | None = None,
     ) -> dict[str, Any]:
         """校验、原子落盘到 ``config.json`` 并立即热重载路由。"""
+        from frago.ontology.runtime import CHANNEL_TENANT_TRUST_TIERS
+
         config = config_manager.load_config()
         ch = self._find_channel(config, channel_name)
         if ch is None:
@@ -445,6 +454,17 @@ class ChannelRouteResolver:
                 config=config,
             )
         )
+
+        if tenant_trust_tier is not None:
+            clean_tier = str(tenant_trust_tier).strip().lower()
+            if clean_tier not in CHANNEL_TENANT_TRUST_TIERS:
+                raise ChannelRouteError(
+                    f"Unknown tenant_trust_tier {tenant_trust_tier!r}; "
+                    f"expected one of {list(CHANNEL_TENANT_TRUST_TIERS)}"
+                )
+            ch.tenant_trust_tier = clean_tier  # type: ignore[assignment]
+        if tenant_label is not None:
+            ch.tenant_label = str(tenant_label).strip() or None
 
         ch.default_employee_id = clean_emp
         ch.default_agent_kernel = clean_kernel
@@ -468,6 +488,8 @@ class ChannelRouteResolver:
             "default_employee_id": ch.default_employee_id,
             "default_agent_kernel": ch.default_agent_kernel,
             "default_profile_id": ch.default_profile_id,
+            "tenant_trust_tier": ch.tenant_trust_tier,
+            "tenant_label": ch.tenant_label,
             "bindings": [b.model_dump() for b in ch.bindings],
             "reloaded": True,
         }
@@ -603,6 +625,21 @@ class ChannelRouteResolver:
                 )
                 profile_id = ""
 
+        # 计算租户信任分级（通道配置 ∩ 员工受众最严交集，缺省 Fail-Closed 为 unclassified）
+        from frago.ontology.runtime import effective_tenant_trust_tier
+
+        emp_rp = getattr(emp_record, "reporting_profile", None) if emp_record is not None else None
+        emp_audience = (
+            str(emp_rp.get("audience") or "").strip().lower()
+            if isinstance(emp_rp, dict)
+            else str(getattr(emp_rp, "audience", "") or "").strip().lower()
+        ) or None
+        raw_ch_tier = getattr(ch, "tenant_trust_tier", None) if ch is not None else None
+        eff_trust_tier = effective_tenant_trust_tier(
+            raw_ch_tier,
+            employee_audience=emp_audience,
+        )
+
         # 注入会话身份与员工隔离环境变量
         if conv_key:
             env["FRAGO_CONV_KEY"] = conv_key
@@ -612,13 +649,8 @@ class ChannelRouteResolver:
             env["FRAGO_SESSION_ORIGIN"] = "channel"
             env["FRAGO_CHANNEL"] = normalize_channel_family(ch_name)
             env["FRAGO_CHANNEL_INSTANCE"] = ch_name
+            env["FRAGO_TENANT_TRUST_TIER"] = eff_trust_tier
             env["FRAGO_SURFACE"] = "channel"
-            trust_tier = (
-                getattr(ch, "tenant_trust_tier", None)
-                if ch is not None
-                else None
-            ) or "unclassified"
-            env["FRAGO_TENANT_TRUST_TIER"] = str(trust_tier)
             eff_secret_profile = (
                 (ch.secret_profile if ch is not None and ch.secret_profile else "")
                 or str(rc.get("secret_profile") or "").strip()
@@ -660,6 +692,7 @@ class ChannelRouteResolver:
             profile_id=profile_id,
             cwd=cwd,
             skills=skills,
+            tenant_trust_tier=eff_trust_tier,
         )
 
         return ResolvedChannelRoute(
@@ -676,6 +709,7 @@ class ChannelRouteResolver:
             matched_by=matched_by,
             fingerprint=fingerprint,
             business_context_block=business_context_block,
+            tenant_trust_tier=eff_trust_tier,
         )
 
 

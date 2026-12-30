@@ -97,6 +97,10 @@ class PaSendRequest(BaseModel):
 @router.get("/pa/sessions")
 def list_pa_sessions() -> dict:
     """List PA's resident conversations (``primary_agent.warm_convs``, most recent first)."""
+    from frago.channel_outbound_guard import (
+        derive_channel_and_target_from_conv_key,
+        load_channels_from_config,
+    )
     from frago.server.services.primary.lifecycle import load_warm_convs
     from frago.server.services.primary_agent_service import CONFIG_FILE, PrimaryAgentService
     from frago.server.services.routing.channel_route_resolver import (
@@ -108,9 +112,18 @@ def list_pa_sessions() -> dict:
     pa = PrimaryAgentService.get_instance()
     resolver = get_channel_route_resolver()
     runner = pa._pa_tmux_runner
+    known_channels = [
+        str(c.get("name") or "").strip()
+        for c in load_channels_from_config(config_path=CONFIG_FILE)
+        if c.get("name")
+    ]
     sessions = []
     for conv_key in load_warm_convs(CONFIG_FILE):
-        channel, _, native_id = conv_key.partition(":")
+        channel, native_id, _chat_type = derive_channel_and_target_from_conv_key(
+            conv_key, known_channels=known_channels
+        )
+        if not channel and ":" in conv_key:
+            channel, _, native_id = conv_key.partition(":")
         reply_ctx = pa._reply_context_cache.get(f"conv:{conv_key}") or {}
         meta = pa._conv_session_meta.get(conv_key)
         if meta is None and runner is not None and hasattr(runner, "session_meta"):
@@ -175,8 +188,22 @@ async def send_pa_session_message(request: PaSendRequest) -> dict:
         if meta and meta.get("agent_kernel"):
             resolved_kernel = str(meta["agent_kernel"])
         else:
-            channel_prefix = (
-                request.conv_key.split(":", 1)[0] if ":" in request.conv_key else ""
+            from frago.channel_outbound_guard import (
+                derive_channel_and_target_from_conv_key,
+                load_channels_from_config,
+            )
+
+            known = [
+                str(c.get("name") or "").strip()
+                for c in load_channels_from_config()
+                if c.get("name")
+            ]
+            channel_prefix, _, _ = (
+                derive_channel_and_target_from_conv_key(
+                    request.conv_key, known_channels=known
+                )
+                if ":" in request.conv_key
+                else ("", "", "")
             )
             reply_ctx = pa._reply_context_cache.get(f"conv:{request.conv_key}") or {}
             resolved_kernel = (

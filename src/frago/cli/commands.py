@@ -466,7 +466,9 @@ COMMAND_EXAMPLES = {
         "frago book chrome-usage --brief",
     ],
     "reply": [
-        "frago reply --channel email --params '{...}'",
+        'frago reply "正在核查日志，约 2 分钟后同步结果"',
+        'frago reply --text "已完成初筛" --quote',
+        'frago reply --to-channel feishu:<app_id> --to-chat oc_xxx "巡检正常"',
     ],
     # Channel (task ingestion channel CRUD)
     "channel": [
@@ -478,7 +480,7 @@ COMMAND_EXAMPLES = {
     ],
     "channel/add": [
         "frago channel add <name> --poll <recipe> --notify <recipe>",
-        "frago channel add feishu --poll feishu_poll --notify feishu_notify --interval 300",
+        "frago channel add feishu --poll feishu_stream_messages --notify feishu_send_message --interval 10",
     ],
     "channel/rm": [
         "frago channel rm <name>",

@@ -270,3 +270,54 @@ def peek(conv_key: str, *, session_id: str | None = None) -> list[dict[str, Any]
             expected_session_id=clean_sid,
         )
     return _peek_file(_outbox_path(conv_key), expected_conv_key=conv_key)
+
+
+def has_pending(
+    conv_key: str,
+    *,
+    session_id: str | None = None,
+    active_session_id: str | None = None,
+    include_legacy: bool | None = None,
+) -> bool:
+    """只读探测指定 ``(conv_key, session_id)`` 是否仍有待投递真实附件（不清空）。
+
+    与 :func:`drain` 保持完全一致的双键围栏语义，防止回合内已通过 ``frago reply``
+    发完正文且将终答留空时，``watcher`` / ``delivery`` 误判空回而吞掉 outbox 附件。
+    """
+    clean_conv = str(conv_key or "").strip()
+    if not clean_conv or clean_conv == "__fallback__":
+        return False
+    clean_sid = (session_id or "").strip() or None
+    clean_active = (active_session_id or "").strip() or None
+
+    if clean_sid is not None:
+        if _peek_file(
+            _scoped_outbox_path(clean_conv, clean_sid),
+            expected_conv_key=clean_conv,
+            expected_session_id=clean_sid,
+        ):
+            return True
+        allow_legacy = (
+            include_legacy
+            if include_legacy is not None
+            else (clean_active is None or clean_active == clean_sid)
+        )
+        if allow_legacy:
+            legacy_recs = _peek_file(_outbox_path(clean_conv), expected_conv_key=clean_conv)
+            if any(not str(r.get("session_id") or "").strip() for r in legacy_recs):
+                return True
+        return False
+
+    allow_legacy = include_legacy if include_legacy is not None else True
+    if allow_legacy:
+        legacy_recs = _peek_file(_outbox_path(clean_conv), expected_conv_key=clean_conv)
+        if any(not str(r.get("session_id") or "").strip() for r in legacy_recs):
+            return True
+    if clean_active is not None:
+        if _peek_file(
+            _scoped_outbox_path(clean_conv, clean_active),
+            expected_conv_key=clean_conv,
+            expected_session_id=clean_active,
+        ):
+            return True
+    return False

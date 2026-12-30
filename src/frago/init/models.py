@@ -141,6 +141,7 @@ class TaskIngestionChannel(BaseModel):
     default_profile_id: str | None = None
     secret_profile: str | None = None
     tenant_trust_tier: Literal["unclassified", "owner_internal", "external_client"] = "unclassified"
+    tenant_label: str | None = None
     bindings: list[ChannelSessionBinding] = Field(default_factory=list)
 
     @field_validator(
@@ -148,6 +149,7 @@ class TaskIngestionChannel(BaseModel):
         "default_agent_kernel",
         "default_profile_id",
         "secret_profile",
+        "tenant_label",
         mode="before",
     )
     @classmethod
@@ -156,6 +158,14 @@ class TaskIngestionChannel(BaseModel):
             return None
         s = str(v).strip()
         return s or None
+
+    @field_validator("tenant_trust_tier", mode="before")
+    @classmethod
+    def _normalize_trust_tier(cls, v: object) -> str:
+        if v is None:
+            return "unclassified"
+        s = str(v).strip().lower()
+        return s or "unclassified"
 
     @field_validator("default_agent_kernel")
     @classmethod

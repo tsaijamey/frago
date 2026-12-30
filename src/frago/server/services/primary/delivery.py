@@ -42,16 +42,23 @@ def _guard_reply_to_inbound_channel(
     is_fallback_session: bool = False,
     attachments: Sequence[Any] = (),
     supports_file_uri: bool = True,
+    reply_scope: str = "in_session",
+    tenant_trust_tier: str | None = None,
+    requested_secret_profile: str | None = None,
+    source_secret_profile: str | None = None,
+    event_type: str = "outbound_reply_delivered",
 ) -> dict[str, Any]:
     """Ring 3 ``reply_to_inbound_channel`` 出站同心圆护栏。"""
     return {
-        "event_type": "outbound_reply_delivered",
+        "event_type": event_type,
         "channel_id": channel_id,
         "inbound_message_id": inbound_message_id,
         "conv_key": conv_key,
         "attachment_count": len(attachments),
         "is_fallback_session": bool(is_fallback_session),
         "supports_file_uri": bool(supports_file_uri),
+        "reply_scope": reply_scope,
+        "tenant_trust_tier": tenant_trust_tier,
     }
 
 
@@ -139,13 +146,16 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
     explicit_card = route.get("decision_card") if isinstance(route.get("decision_card"), dict) else None
     card_detail = explicit_card or parsed_card or (tool_cards[-1] if tool_cards else None)
 
-    if not clean_text and card_detail is None:
-        logger.info("deliver skipped: empty agent output (channel=%s)", channel)
-        return {"status": "skipped", "reason": "empty", "advance_marker": True}
     if not channel:
+        if not clean_text and card_detail is None:
+            logger.info("deliver skipped: empty agent output (channel=%s)", channel)
+            return {"status": "skipped", "reason": "empty", "advance_marker": True}
         logger.warning("deliver skipped: no channel on route (route keys=%s)", list(route))
         return {"status": "skipped", "reason": "no_channel", "advance_marker": False}
     if channel in NON_DELIVERABLE_CHANNELS:
+        if not clean_text and card_detail is None:
+            logger.info("deliver skipped: empty agent output (channel=%s)", channel)
+            return {"status": "skipped", "reason": "empty", "advance_marker": True}
         logger.info(
             "deliver skipped: internal channel %s has no outbound destination "
             "(text dropped, no reply_failed re-enqueued)", channel,
@@ -188,8 +198,9 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
     task_id = route.get("task_id", "") or ""
     msg_id = route.get("inbound_msg_id") or route.get("msg_id", "") or ""
 
-    # Phase 8（spec 20260627 交付即核心）：转发 pane 文本前按 (conv_key, session_id)
-    # 双键 drain 该代 outbox——agent 经 ``frago agent attach`` 登记的文件作真附件随文本送达。
+    # Phase 8（spec 20260627 交付即核心）+ PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1：
+    # 即使本轮最终文本为空（例如中途已通过 frago reply 发完正文），只要 (conv_key, session_id)
+    # 的 outbox 中存在待投递真实附件，也必须继续 drain 并投递，严禁吞掉附件。
     # 兜底会话 (__fallback__) 严禁读取或跨群静默代发业务附件（SEC-E01）。
     is_fallback = (not conv_key) or (str(conv_key) == _FALLBACK_SESSION_KEY)
     attachments: list[dict[str, Any]] = []
@@ -202,7 +213,12 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
             session_id=session_id,
             active_session_id=active_session_id,
         )
-        svc._warn_bareword_paths(clean_text, attachments, str(conv_key))
+        if clean_text:
+            svc._warn_bareword_paths(clean_text, attachments, str(conv_key))
+
+    if not clean_text and card_detail is None and not attachments:
+        logger.info("deliver skipped: empty agent output (channel=%s)", channel)
+        return {"status": "skipped", "reason": "empty", "advance_marker": True}
 
     outbound_card: dict[str, Any] | None = None
     if card_detail is not None:

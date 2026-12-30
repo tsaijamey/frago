@@ -678,6 +678,10 @@ class AsyncDispatchJob:
     blocked_hint: str | None = None
     caller_audience: str | None = None
     caller_conv_key: str | None = None
+    caller_channel: str | None = None
+    caller_channel_instance: str | None = None
+    caller_tenant_trust_tier: str | None = None
+    caller_session_origin: str | None = None
     redirected_from: str | None = None
     active_retry_window_started_at: str | None = None
     last_attempt_host_boot_epoch: float | None = None
@@ -3979,15 +3983,33 @@ def should_dispatch_worker_async(
     return is_emp
 
 
+def _caller_tenant_snapshot() -> dict[str, str | None]:
+    """采集当前父会话的租户信任级与通道实例快照，用于持久化写入 AsyncDispatchJob。"""
+    from frago.channel_outbound_guard import snapshot_caller_tenant_context
+
+    return snapshot_caller_tenant_context(os.environ)
+
+
 def sanitize_child_env(
     base_env: dict[str, str] | None = None,
     *,
     target_session_id: str | None = None,
     target_employee_id: str | None = None,
     clone_depth: int = 0,
+    inherited_tenant_trust_tier: str | None = None,
+    inherited_channel_instance: str | None = None,
+    inherited_channel: str | None = None,
+    inherited_conv_key: str | None = None,
+    inherited_session_origin: str | None = None,
 ) -> dict[str, str]:
-    """清洗子进程环境，剥离父会话的身份变量，注入子会话自身身份。"""
-    env = dict(base_env if base_env is not None else os.environ)
+    """清洗子进程环境，剥离父会话的身份变量，注入子会话自身身份。
+
+    单向收紧红线（PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1）：
+    若父会话或持久化派发单处于受限租户态（``external_client`` / ``unclassified``），
+    剥离常规会话身份后必须单向回注租户锁定上下文，严禁子 Worker 脱落隔离态越权发信。
+    """
+    src_env = dict(base_env if base_env is not None else os.environ)
+    env = dict(src_env)
     for k in child_agent_strip_env():
         env.pop(k, None)
     if target_session_id:
@@ -4014,6 +4036,17 @@ def sanitize_child_env(
     elif env.get("FRAGO_AGENT_ROLE") in {"employee", "employee_clone"}:
         env.pop("FRAGO_AGENT_ROLE", None)
     env["FRAGO_ASYNC_DISPATCH_CHILD"] = "1"
+    from frago.channel_outbound_guard import propagate_locked_tenant_env
+
+    propagate_locked_tenant_env(
+        env,
+        source_env=src_env,
+        inherited_tier=inherited_tenant_trust_tier,
+        inherited_channel_instance=inherited_channel_instance,
+        inherited_channel=inherited_channel,
+        inherited_conv_key=inherited_conv_key,
+        inherited_session_origin=inherited_session_origin,
+    )
     return env
 
 
@@ -5286,7 +5319,7 @@ def dispatch_employee_turn_async(
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
             caller_audience=eff_caller_audience,
-            caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
+            **_caller_tenant_snapshot(),
         )
         job_path = save_dispatch_job(job)
         if not admitted:
@@ -5418,7 +5451,7 @@ def dispatch_employee_clone_async(
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
             caller_audience=eff_caller_audience,
-            caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
+            **_caller_tenant_snapshot(),
         )
         job_path = save_dispatch_job(job)
         if not admitted:
@@ -5559,7 +5592,7 @@ def dispatch_worker_turn_async(
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
             caller_audience=eff_caller_audience,
-            caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
+            **_caller_tenant_snapshot(),
         )
         job_path = save_dispatch_job(job)
         if not admitted:
@@ -5681,7 +5714,7 @@ def dispatch_drive_send_async(
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
             caller_audience=eff_caller_audience,
-            caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
+            **_caller_tenant_snapshot(),
         )
         job_path = save_dispatch_job(job)
         if not admitted:
@@ -6494,11 +6527,17 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
     orig_env = dict(os.environ)
     try:
         # 清洗当前后台进程环境变量，确保子回合内 resolve_self() 指向 target_session_id
+        # 并单向继承受限租户锁定态（严禁子 Worker 脱锁提权）。
         cleaned = sanitize_child_env(
             os.environ,
             target_session_id=job.target_session_id,
             target_employee_id=job.employee_id,
             clone_depth=max(1, int(job.clone_depth or 1)) if job.kind == "clone" else 0,
+            inherited_tenant_trust_tier=getattr(job, "caller_tenant_trust_tier", None),
+            inherited_channel_instance=getattr(job, "caller_channel_instance", None),
+            inherited_channel=getattr(job, "caller_channel", None),
+            inherited_conv_key=getattr(job, "caller_conv_key", None),
+            inherited_session_origin=getattr(job, "caller_session_origin", None),
         )
         strip_keys = frozenset(child_agent_strip_env())
         for k in list(os.environ.keys()):

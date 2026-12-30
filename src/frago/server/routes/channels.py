@@ -104,7 +104,40 @@ class ChannelBindingsUpdatePayload(BaseModel):
     default_employee_id: str | None = None
     default_agent_kernel: str | None = None
     default_profile_id: str | None = None
+    tenant_trust_tier: str | None = None
+    tenant_label: str | None = None
     bindings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ChannelReplyPayload(BaseModel):
+    """权威外部渠道出站回复载荷（PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1）。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    text: str = Field(default="", description="回复正文")
+    scope: str = Field(default="in_session", description="in_session（当前来源会话）| cross_context（跨会话主动发送）")
+    conv_key: str | None = Field(default=None, description="当前会话路由键")
+    session_id: str | None = Field(default=None, description="当前会话 ID")
+    channel: str | None = Field(default=None, description="目标通道名（跨会话或兼容旧参数时显式提供）")
+    chat_id: str | None = Field(default=None, description="目标群/私聊 chat_id（跨会话主动发送时提供）")
+    render_mode: str | None = Field(default=None, description="可选渲染模式 auto|text|card|post")
+    quote: bool = Field(default=False, description="是否引用当前入站消息")
+    legacy_compat: bool = Field(default=False, description="旧版 --channel/--params 兼容调用标志")
+    params: dict[str, Any] = Field(default_factory=dict)
+    caller_context: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.post("/reply")
+async def channel_reply(
+    body: ChannelReplyPayload,
+    request: Request,
+) -> JSONResponse:
+    """服务端权威出站回复端点：统一继承来源上下文、Ring 3 护栏、租户锁死与工作台留痕。"""
+    _require_channel_auth(request)
+    from frago.server.services.channel_reply_service import handle_channel_reply
+
+    status_code, result = await handle_channel_reply(body.model_dump())
+    return JSONResponse(status_code=status_code, content=result)
 
 
 @router.post("/card-action")
@@ -148,6 +181,8 @@ def put_channel_bindings(
             default_employee_id=body.default_employee_id,
             default_agent_kernel=body.default_agent_kernel,
             default_profile_id=body.default_profile_id,
+            tenant_trust_tier=body.tenant_trust_tier,
+            tenant_label=body.tenant_label,
             bindings=body.bindings,
         )
     except ChannelNotFoundError as exc:

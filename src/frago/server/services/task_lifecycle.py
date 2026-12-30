@@ -228,8 +228,9 @@ class TaskLifecycle:
         params: dict[str, Any],
         secret_profile: str | None = None,
         readable_files: list[Path] | None = None,
+        allow_default_secret_profile: bool = False,
     ) -> Any:
-        """Invoke ``runner.run`` passing ``secret_profile`` and ``readable_files`` when supported."""
+        """Invoke ``runner.run`` passing ``secret_profile``, ``readable_files`` and explicit default-slot opt-in when supported."""
         run_fn = runner.run
         kwargs: dict[str, Any] = {"params": params}
         try:
@@ -241,6 +242,8 @@ class TaskLifecycle:
                 kwargs["secret_profile"] = secret_profile
             if readable_files and (has_varkw or "readable_files" in sig.parameters):
                 kwargs["readable_files"] = list(readable_files)
+            if allow_default_secret_profile and "allow_default_secret_profile" in sig.parameters:
+                kwargs["allow_default_secret_profile"] = True
         except (TypeError, ValueError):
             kwargs["secret_profile"] = secret_profile
             if readable_files:
@@ -345,6 +348,9 @@ class TaskLifecycle:
                     "sent_attachments": [],
                     "failed_attachments": [],
                 }
+            # Authoritative channel delivery resolved `channel` from config.json:
+            # only permit unprefixed default secret slot when this configured channel explicitly uses it.
+            allow_default_slot = secret_profile is None
 
             from frago.recipes.attachment_security import validate_controlled_file_path
             from frago.recipes.exceptions import RecipeValidationError
@@ -469,6 +475,7 @@ class TaskLifecycle:
                         params=send_params,
                         secret_profile=secret_profile,
                         readable_files=inline_readable or None,
+                        allow_default_secret_profile=allow_default_slot,
                     )
                 except RecipeValidationError as ve:
                     ve_str = str(ve)
@@ -486,6 +493,7 @@ class TaskLifecycle:
                             params=send_params,
                             secret_profile=secret_profile,
                             readable_files=inline_readable or None,
+                            allow_default_secret_profile=allow_default_slot,
                         )
                     elif any(k in send_params for k in self._FORMATTING_INPUT_KEYS):
                         logger.info(
@@ -509,6 +517,7 @@ class TaskLifecycle:
                             params=send_params,
                             secret_profile=secret_profile,
                             readable_files=inline_readable or None,
+                            allow_default_secret_profile=allow_default_slot,
                         )
                     else:
                         raise
@@ -566,6 +575,7 @@ class TaskLifecycle:
                         params=params,
                         secret_profile=secret_profile,
                         readable_files=[real_file],
+                        allow_default_secret_profile=allow_default_slot,
                     )
                     sent_attachments.append({
                         "kind": kind,

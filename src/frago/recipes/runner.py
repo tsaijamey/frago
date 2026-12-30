@@ -652,6 +652,7 @@ class RecipeRunner:
         show_page: bool = True,
         secret_profile: str | None = None,
         readable_files: list[str | Path] | None = None,
+        allow_default_secret_profile: bool = False,
     ) -> dict[str, Any]:
         """
         Execute the specified Recipe
@@ -696,6 +697,24 @@ class RecipeRunner:
         # Validate parameters
         self._validate_params(recipe.metadata, params)
 
+        # Cross-tenant outbound lock & multi-bot anti-fallback guard
+        # (PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1)
+        from frago.channel_outbound_guard import (
+            MultiBotSecretProfileRequiredError,
+            TenantOutboundLockError,
+            enforce_recipe_outbound_guard,
+        )
+
+        try:
+            guarded_profile = enforce_recipe_outbound_guard(
+                name,
+                params=params,
+                secret_profile=secret_profile,
+                allow_default_secret_profile=allow_default_secret_profile,
+            )
+        except (TenantOutboundLockError, MultiBotSecretProfileRequiredError) as guard_err:
+            raise RecipeValidationError(name, [str(guard_err)]) from guard_err
+
         # Gate 2: resolve & validate controlled single-file read-only grants
         # (explicit trusted grants + declarative path_access: read_file inputs).
         validated_readable_files = _resolve_controlled_readable_files(
@@ -718,11 +737,14 @@ class RecipeRunner:
 
         # Load and inject secrets from recipes.local.json
         if recipe.metadata.secrets:
-            effective_profile = secret_profile or (
+            effective_profile = guarded_profile or secret_profile or (
                 str((params or {}).get("secret_profile") or "").strip() or None
             )
             secrets = self._resolve_secrets(
-                name, recipe.metadata.secrets, secret_profile=effective_profile
+                name,
+                recipe.metadata.secrets,
+                secret_profile=effective_profile,
+                allow_default_secret_profile=allow_default_secret_profile,
             )
             resolved_env["FRAGO_SECRETS"] = json.dumps(secrets)
 
@@ -759,6 +781,7 @@ class RecipeRunner:
         ctx: context.InvocationContext | None = None,
         secret_profile: str | None = None,
         readable_files: list[str | Path] | None = None,
+        allow_default_secret_profile: bool = False,
     ) -> str:
         """Execute recipe asynchronously, return execution_id immediately.
 
@@ -782,6 +805,23 @@ class RecipeRunner:
         # Fail fast: find/validate/resolve before submitting to background
         recipe = self.registry.find(name, source=source)
         self._validate_params(recipe.metadata, params)
+
+        from frago.channel_outbound_guard import (
+            MultiBotSecretProfileRequiredError,
+            TenantOutboundLockError,
+            enforce_recipe_outbound_guard,
+        )
+
+        try:
+            guarded_profile = enforce_recipe_outbound_guard(
+                name,
+                params=params,
+                secret_profile=secret_profile,
+                allow_default_secret_profile=allow_default_secret_profile,
+            )
+        except (TenantOutboundLockError, MultiBotSecretProfileRequiredError) as guard_err:
+            raise RecipeValidationError(name, [str(guard_err)]) from guard_err
+
         validated_readable_files = _resolve_controlled_readable_files(
             name,
             recipe.metadata,
@@ -797,11 +837,14 @@ class RecipeRunner:
 
         # Load and inject secrets from recipes.local.json
         if recipe.metadata.secrets:
-            effective_profile = secret_profile or (
+            effective_profile = guarded_profile or secret_profile or (
                 str((params or {}).get("secret_profile") or "").strip() or None
             )
             secrets = self._resolve_secrets(
-                name, recipe.metadata.secrets, secret_profile=effective_profile
+                name,
+                recipe.metadata.secrets,
+                secret_profile=effective_profile,
+                allow_default_secret_profile=allow_default_secret_profile,
             )
             resolved_env["FRAGO_SECRETS"] = json.dumps(secrets)
 
@@ -1327,6 +1370,7 @@ class RecipeRunner:
         recipe_name: str,
         secrets_schema: dict[str, Any],
         secret_profile: str | None = None,
+        allow_default_secret_profile: bool = False,
     ) -> dict[str, Any]:
         """从 recipes.local.json 加载凭证，解析 $ref，校验 required 字段。
 
@@ -1334,16 +1378,33 @@ class RecipeRunner:
             recipe_name: recipe name（recipes.local.json 的 key）
             secrets_schema: recipe.md 中声明的 secrets 字段定义
             secret_profile: 可选多实例密钥槽位（非空时读取 ``<recipe_name>:<secret_profile>``）
+            allow_default_secret_profile: 仅由服务端权威通道投递在已确认目标通道使用默认槽位时置 True
 
         Returns:
             凭证字典（只包含 schema 中声明的字段）
 
         Raises:
-            RecipeValidationError: 缺少 required 字段
+            RecipeValidationError: 缺少 required 字段或多机器人下禁止静默回落默认槽位
         """
         profile = (secret_profile or "").strip()
         lookup_key = f"{recipe_name}:{profile}" if profile else recipe_name
         config_path = Path.home() / ".frago" / "recipes.local.json"
+        if not profile and not allow_default_secret_profile:
+            from frago.channel_outbound_guard import (
+                is_multi_bot_environment_for_recipe,
+                is_outbound_messaging_recipe,
+            )
+
+            if is_outbound_messaging_recipe(recipe_name) and is_multi_bot_environment_for_recipe(
+                recipe_name, secrets_path=config_path
+            ):
+                raise RecipeValidationError(
+                    recipe_name,
+                    [
+                        f"检测到多机器人环境，禁止 '{recipe_name}' 在漏传 secret_profile 时静默回落无前缀默认凭证槽位。"
+                        "回复当前会话请直接使用 `frago reply \"<正文>\"`，或显式传入匹配的 secret_profile。"
+                    ],
+                )
         if not config_path.exists():
             raw = {}
         else:

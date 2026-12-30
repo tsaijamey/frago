@@ -67,7 +67,7 @@ frago 不绑定某一个 agent。Claude Code / codex / opencode / agy 任一个�
 
 命令：`frago agent start/send/peek/stop/attach`、`frago channel` + `frago reply`、`frago remote add/send/status`、`frago schedule`。
 
-你怎么用它：子任务用 `frago agent` 驱动 worker，NEVER 手搓 tmux + claude（`frago book agent-worker-driving`）；你自己是 worker 时直接把活干完，NEVER 再拉起新的 agent 会话。外部渠道来的任务用 `frago reply` 回到它来的那个渠道。远程下任务书说要什么结果，不写命令序列（`frago book remote-frago`）。定时任务按 `frago book schedule-tasks` 的三形态选。
+你怎么用它：子任务用 `frago agent` 驱动 worker，NEVER 手搓 tmux + claude（`frago book agent-worker-driving`）；你自己是 worker 时直接把活干完，NEVER 再拉起新的 agent 会话。外部渠道来的任务正常输出由系统自动回投原渠道，长任务中途播报用 `frago reply "<正文>"`（免拆参，自动继承当前机器人与会话，受跨租户隔离约束）。远程下任务书说要什么结果，不写命令序列（`frago book remote-frago`）。定时任务按 `frago book schedule-tasks` 的三形态选。
 
 ## 人面：一层
 

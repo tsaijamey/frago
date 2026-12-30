@@ -334,17 +334,26 @@ def evaluate_rollover_policy(
 def _extract_channel_identity(
     conv_key: str, channel: str, reply_context: Mapping[str, Any] | None
 ) -> tuple[str, str, str]:
+    """Extract ``(channel_instance_id, chat_id, chat_type)`` without mistaking multi-bot secret_profile for chat_type."""
+    from frago.channel_outbound_guard import (
+        derive_channel_and_target_from_conv_key,
+        load_channels_from_config,
+    )
+
     rc = reply_context if isinstance(reply_context, Mapping) else {}
-    ch_id = str(channel or (conv_key.split(":", 1)[0] if ":" in conv_key else "channel")).strip()
-    chat_id = str(rc.get("chat_id") or "").strip()
-    chat_type = str(rc.get("chat_type") or "").strip()
-    if not chat_id and ":" in conv_key:
-        parts = conv_key.split(":")
-        if len(parts) >= 3:
-            chat_type = chat_type or parts[1].strip()
-            chat_id = parts[2].strip()
-        else:
-            chat_id = parts[1].strip()
+    known = [
+        str(c.get("name") or "").strip()
+        for c in load_channels_from_config()
+        if c.get("name")
+    ]
+    derived_ch, derived_target, derived_chat_type = (
+        derive_channel_and_target_from_conv_key(conv_key, known_channels=known)
+        if conv_key and ":" in conv_key
+        else ("", "", "")
+    )
+    ch_id = str(channel or derived_ch or "channel").strip()
+    chat_id = str(rc.get("chat_id") or derived_target or "").strip()
+    chat_type = str(rc.get("chat_type") or derived_chat_type or "").strip()
     return ch_id, chat_id, chat_type
 
 
