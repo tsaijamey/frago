@@ -5201,21 +5201,28 @@ def map_collab_item_state_to_section(state: str) -> str:
 
 def is_cross_tenant_profile_override_allowed(
     trust_tier: str,
-    session_secret_profile: str,
-    requested_secret_profile: str,
+    session_secret_profile: str | None,
+    requested_secret_profile: str | None,
 ) -> bool:
     """Enforce same-origin tenant & account slot isolation.
 
     `external_client` and `unclassified` channels MUST NEVER override `secret_profile`
-    to another bot's slot. Only when the requested slot is empty or identical to the
-    session slot — or when the channel is explicitly `owner_internal` — is it allowed.
+    to another bot's slot — including passing an explicit empty string ``""`` (or whitespace)
+    to escape from a named external bot slot back to the owner's default bot slot.
+
+    Strictly distinguishes ``requested_secret_profile is None`` (no override requested)
+    from an explicit string value (including ``""``): only when no override is requested,
+    when the normalized requested slot equals the session slot, or when the channel is
+    explicitly ``owner_internal`` is the call allowed.
     """
     tier = str(trust_tier or "unclassified").strip().lower() or "unclassified"
     if tier not in CHANNEL_TENANT_TRUST_TIERS:
         return False
+    if requested_secret_profile is None:
+        return True
     sess = str(session_secret_profile or "").strip()
-    req = str(requested_secret_profile or "").strip()
-    if not req or req == sess:
+    req = str(requested_secret_profile).strip()
+    if req == sess:
         return True
     return tier == "owner_internal"
 
@@ -5239,10 +5246,11 @@ def build_sync_collaborative_decision_doc_contract(
         return str(args.get("tenant_trust_tier") or "").strip() in CHANNEL_TENANT_TRUST_TIERS
 
     def _same_origin_isolation(args: Mapping[str, Any]) -> bool:
+        raw_req = args.get("requested_secret_profile")
         return is_cross_tenant_profile_override_allowed(
             str(args.get("tenant_trust_tier") or "unclassified"),
             str(args.get("session_secret_profile") or ""),
-            str(args.get("requested_secret_profile") or ""),
+            None if raw_req is None else str(raw_req),
         )
 
     def _no_destructive_clear(args: Mapping[str, Any]) -> bool:
@@ -5323,7 +5331,7 @@ def build_sync_collaborative_decision_doc_contract(
             "chat_id": str,
             "chat_type": str,
             "session_secret_profile": str,
-            "requested_secret_profile": str,
+            "requested_secret_profile": (str, type(None)),
             "tenant_trust_tier": str,
             "irreversible": bool,
             "destructive_clear_requested": bool,

@@ -532,11 +532,19 @@ class TestOntologyV110CollaborativeDecisionDoc:
         assert len(COLLABORATIVE_DOC_ITEM_STATES) == 5
         assert len(COLLABORATIVE_DOC_DEGRADE_LEVELS) == 3
 
-        # Cross-tenant override helper
+        # Cross-tenant override helper (strictly distinguishes None vs explicit "")
         assert is_cross_tenant_profile_override_allowed("external_client", "ext1", "owner") is False
         assert is_cross_tenant_profile_override_allowed("unclassified", "ext1", "owner") is False
         assert is_cross_tenant_profile_override_allowed("external_client", "ext1", "ext1") is True
+        assert is_cross_tenant_profile_override_allowed("external_client", "ext1", None) is True
+        assert is_cross_tenant_profile_override_allowed("external_client", "ext1", "") is False
+        assert is_cross_tenant_profile_override_allowed("external_client", "ext1", "   ") is False
+        assert is_cross_tenant_profile_override_allowed("unclassified", "ext1", "") is False
+        assert is_cross_tenant_profile_override_allowed("unclassified", "", "") is True
+        assert is_cross_tenant_profile_override_allowed("unclassified", "", "other") is False
         assert is_cross_tenant_profile_override_allowed("owner_internal", "bot1", "bot2") is True
+        assert is_cross_tenant_profile_override_allowed("owner_internal", "bot1", "") is True
+        assert is_cross_tenant_profile_override_allowed("invalid_tier", "ext1", None) is False
 
         # Group irreversible strong-auth helper
         assert requires_group_strong_auth("group", True) is True
@@ -554,12 +562,23 @@ class TestOntologyV110CollaborativeDecisionDoc:
             chat_id: str,
             chat_type: str,
             session_secret_profile: str,
-            requested_secret_profile: str,
+            requested_secret_profile: str | None,
             tenant_trust_tier: str,
             irreversible: bool,
             destructive_clear_requested: bool,
             out: dict[str, Any],
         ) -> dict[str, Any]:
+            _ = (
+                operation,
+                channel_name,
+                chat_id,
+                chat_type,
+                session_secret_profile,
+                requested_secret_profile,
+                tenant_trust_tier,
+                irreversible,
+                destructive_clear_requested,
+            )
             return out
 
         base_kwargs: dict[str, Any] = {
@@ -575,10 +594,14 @@ class TestOntologyV110CollaborativeDecisionDoc:
             "out": {"ok": True},
         }
         assert _exec_sync(**base_kwargs) == {"ok": True}
+        # Omitted requested_secret_profile (None) means "keep session slot" -> allowed
+        assert _exec_sync(**{**base_kwargs, "requested_secret_profile": None}) == {"ok": True}
 
-        # Precondition / Invariant: cross-slot override rejected on external_client
+        # Precondition / Invariant: cross-slot override AND explicit "" default-slot escape rejected
         with pytest.raises((PreconditionViolationError, InvariantViolationError)):
             _exec_sync(**{**base_kwargs, "requested_secret_profile": "owner_default"})
+        with pytest.raises((PreconditionViolationError, InvariantViolationError)):
+            _exec_sync(**{**base_kwargs, "requested_secret_profile": ""})
 
         # Precondition: destructive clear forbidden
         with pytest.raises(PreconditionViolationError):
@@ -922,7 +945,7 @@ class TestFeishuDocxEngineOfflineMocks:
             for i in range(4, 13)
         ]
 
-        def _fake_mermaid(code: str, out_png: Path) -> tuple[bool, str]:
+        def _fake_mermaid(_code: str, out_png: Path) -> tuple[bool, str]:
             out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 256)
             return True, "mock_ok"
 
@@ -1040,6 +1063,253 @@ class TestFeishuDocxEngineOfflineMocks:
         srv.comment_permission_blocked = True
         diff_no_cm = engine.read_human_decisions(doc_token=doc_token, record=record)
         assert "drive:file.comment:readonly" in diff_no_cm["comments_skipped_reason"]
+
+    def test_r1_narrowed_editors_and_p2p_never_escalate_to_tenant_editable(self) -> None:
+        """P1 #3 regression (Probe 2E): narrowed --editors and 1v1 p2p degrade to L2 readonly."""
+        # 1) Group --editors narrowed, member grants all 403 -> MUST NOT call tenant_editable!
+        srv1, client1 = self._make_client_and_server()
+        srv1.fail_member_perm_modes.add("all")
+        eng1 = feishu_docx.DecisionBoardEngine(client1)
+        r_narrow = eng1.create_decision_board(
+            title="群收窄授编受阻回归",
+            items=_sample_items(),
+            chat_id="oc_grp_narrow_fail",
+            chat_type="group",
+            editors=["ou_boss_only"],
+        )
+        tok1 = r_narrow["doc_token"]
+        assert r_narrow["degrade_level"] == feishu_docx.DEGRADE_L2_READONLY
+        assert r_narrow["degrade_required"] is True
+        assert r_narrow["permission"]["editable"] is False
+        assert r_narrow["permission"]["permission_mode"] == "narrowed_editors_degraded_readonly"
+        assert "docs:permission.member:create" in r_narrow["missing_scopes"]
+        assert srv1.public_perms[tok1]["link_share_entity"] == "tenant_readable"
+
+        # 2) Group --editors narrowed, openchat:view succeeds but openid:edit fails -> stay L2 without widening to tenant!
+        srv2, client2 = self._make_client_and_server()
+        srv2.fail_member_perm_modes.add("edit")
+        eng2 = feishu_docx.DecisionBoardEngine(client2)
+        r_view_only = eng2.create_decision_board(
+            title="群只读已授但编辑受阻",
+            items=_sample_items(),
+            chat_id="oc_grp_view_ok",
+            chat_type="group",
+            editors=["ou_boss_only"],
+        )
+        tok2 = r_view_only["doc_token"]
+        assert r_view_only["degrade_level"] == feishu_docx.DEGRADE_L2_READONLY
+        assert r_view_only["permission"]["editable"] is False
+        assert r_view_only["permission"]["permission_mode"] == "narrowed_editors_degraded_readonly"
+        assert "docs:permission.member:create" in r_view_only["missing_scopes"]
+        assert tok2 not in srv2.public_perms
+
+        # 3) 1v1 p2p member grants blocked -> MUST NOT escalate to tenant_editable!
+        srv3, client3 = self._make_client_and_server()
+        srv3.fail_member_perm_modes.add("all")
+        eng3 = feishu_docx.DecisionBoardEngine(client3)
+        r_p2p_fail = eng3.create_decision_board(
+            title="私聊授编受阻回归",
+            items=_sample_items(),
+            chat_id="oc_p2p_fail",
+            chat_type="p2p",
+            sender_open_id="ou_p2p_user",
+        )
+        tok3 = r_p2p_fail["doc_token"]
+        assert r_p2p_fail["degrade_level"] == feishu_docx.DEGRADE_L2_READONLY
+        assert r_p2p_fail["degrade_required"] is True
+        assert r_p2p_fail["permission"]["editable"] is False
+        assert r_p2p_fail["permission"]["permission_mode"] == "p2p_degraded_readonly"
+        assert "docs:permission.member:create" in r_p2p_fail["missing_scopes"]
+        assert srv3.public_perms[tok3]["link_share_entity"] == "tenant_readable"
+
+        # 4) 1v1 p2p member + public share all blocked -> still L2 readonly with full missing_scopes
+        srv4, client4 = self._make_client_and_server()
+        srv4.fail_member_perm_modes.add("all")
+        srv4.fail_public_share_modes.add("all")
+        eng4 = feishu_docx.DecisionBoardEngine(client4)
+        r_p2p_all_fail = eng4.create_decision_board(
+            title="私聊双权受阻回归",
+            items=_sample_items(),
+            chat_id="oc_p2p_all_fail",
+            chat_type="p2p",
+            sender_open_id="ou_p2p_user",
+        )
+        assert r_p2p_all_fail["degrade_level"] == feishu_docx.DEGRADE_L2_READONLY
+        assert r_p2p_all_fail["permission"]["editable"] is False
+        assert r_p2p_all_fail["permission"]["permission_mode"] == "permission_grant_blocked"
+        assert "docs:permission.member:create" in r_p2p_all_fail["missing_scopes"]
+        assert "docs:permission.setting:write_only" in r_p2p_all_fail["missing_scopes"]
+
+    def test_r1_group_irreversible_strong_auth_enforced_in_non_pending_sections(self) -> None:
+        """P1 #2 regression (Probe 3C/3C2): group irreversible gate across in_progress/blocked/done."""
+        items = [
+            {
+                "item_key": "D1",
+                "title": "可逆待拍板",
+                "state": "pending_human",
+                "summary": "普通事务",
+                "irreversible": False,
+                "options": [{"key": "A", "label": "继续", "effect": "可逆"}],
+            },
+            {
+                "item_key": "D3",
+                "title": "生产发布审批（进行中）",
+                "state": "in_progress",
+                "summary": "灰度观察中，涉及不可逆全量发布",
+                "irreversible": True,
+                "options": [
+                    {"key": "A", "label": "全量发版", "effect": "不可逆发版", "irreversible": True},
+                    {"key": "B", "label": "维持灰度", "effect": "保持现状"},
+                ],
+            },
+            {
+                "item_key": "D4",
+                "title": "外发合同审批（遇阻）",
+                "state": "blocked",
+                "summary": "仅选项 A 不可逆",
+                "irreversible": False,
+                "options": [
+                    {"key": "A", "label": "正式对外发函", "effect": "不可逆对外发送", "irreversible": True},
+                    {"key": "B", "label": "仅内部审阅", "effect": "无外部副作用"},
+                ],
+            },
+            {
+                "item_key": "D5",
+                "title": "常规巡检（进行中可逆）",
+                "state": "in_progress",
+                "summary": "普通可逆进度跟踪",
+                "irreversible": False,
+                "options": [{"key": "A", "label": "加测一轮", "effect": "只读复核"}],
+            },
+        ]
+
+        # Probe 3C: in_progress item-level irreversible -> checkbox + yellow highlight
+        srv1, client1 = self._make_client_and_server()
+        eng1 = feishu_docx.DecisionBoardEngine(client1)
+        c1 = eng1.create_decision_board(title="非pending高危3C", items=items, chat_id="oc_3c", chat_type="group")
+        tok1 = c1["doc_token"]
+        rc1, _ = feishu_docx._index_root_children(tok1, client1.list_all_blocks(tok1))
+        d3_idx = -1
+        for idx, blk in enumerate(rc1):
+            if blk["block_type"] == 17 and feishu_docx.extract_block_text(blk).startswith("[D3-A]"):
+                srv1.blocks[tok1][blk["block_id"]]["todo"]["style"]["done"] = True
+                d3_idx = idx + 1
+        assert d3_idx > 0
+        client1.create_children(
+            tok1,
+            tok1,
+            [
+                {
+                    "block_type": 2,
+                    "text": {
+                        "elements": [
+                            {
+                                "text_run": {
+                                    "content": "直接全量发版，不用等灰度",
+                                    "text_element_style": {"background_color": 3},
+                                }
+                            }
+                        ]
+                    },
+                }
+            ],
+            index=d3_idx,
+        )
+        diff1 = eng1.read_human_decisions(doc_token=tok1, record={**c1, "chat_type": "group"})
+        assert diff1["requires_strong_auth"] is True
+        assert diff1["human_decision_receipt_issued"] is False
+        assert all(d["item_key"] != "D3" for d in diff1["clear_decisions"])
+        d3_gate = next(d for d in diff1["strong_auth_required_items"] if d["item_key"] == "D3")
+        assert d3_gate["section"] == "in_progress"
+        assert d3_gate["requires_strong_auth"] is True
+        assert d3_gate["human_decision_receipt_issued"] is False
+
+        # Probe 3C2: in_progress item-level irreversible -> highlight ONLY (no checkbox)
+        srv2, client2 = self._make_client_and_server()
+        eng2 = feishu_docx.DecisionBoardEngine(client2)
+        c2 = eng2.create_decision_board(title="非pending高危3C2", items=items, chat_id="oc_3c2", chat_type="group")
+        tok2 = c2["doc_token"]
+        rc2, _ = feishu_docx._index_root_children(tok2, client2.list_all_blocks(tok2))
+        d3_after = next(
+            idx + 1
+            for idx, blk in enumerate(rc2)
+            if blk["block_type"] == 17 and feishu_docx.extract_block_text(blk).startswith("[D3-A]")
+        )
+        client2.create_children(
+            tok2,
+            tok2,
+            [
+                {
+                    "block_type": 2,
+                    "text": {
+                        "elements": [
+                            {
+                                "text_run": {
+                                    "content": "直接全量发版，不用等灰度",
+                                    "text_element_style": {"background_color": 3},
+                                }
+                            }
+                        ]
+                    },
+                }
+            ],
+            index=d3_after,
+        )
+        diff2 = eng2.read_human_decisions(doc_token=tok2, record={**c2, "chat_type": "group"})
+        assert diff2["requires_strong_auth"] is True
+        assert diff2["human_decision_receipt_issued"] is False
+        assert all(d["item_key"] != "D3" for d in diff2["clear_decisions"])
+        assert any(d["item_key"] == "D3" for d in diff2["strong_auth_required_items"])
+
+        # Probe 3C3: blocked item with option-level irreversible -> checkbox ONLY (no highlight),
+        # plus comment-only & added-text-only triggers, AND reversible D5 control stays clear!
+        srv3, client3 = self._make_client_and_server()
+        eng3 = feishu_docx.DecisionBoardEngine(client3)
+        c3 = eng3.create_decision_board(title="选项级与四模态非pending高危", items=items, chat_id="oc_3c3", chat_type="group")
+        tok3 = c3["doc_token"]
+        rc3, _ = feishu_docx._index_root_children(tok3, client3.list_all_blocks(tok3))
+        d5_after = -1
+        for idx, blk in enumerate(rc3):
+            txt = feishu_docx.extract_block_text(blk)
+            if blk["block_type"] == 17 and txt.startswith("[D4-A]"):
+                srv3.blocks[tok3][blk["block_id"]]["todo"]["style"]["done"] = True
+            if blk["block_type"] == 17 and txt.startswith("[D5-A]"):
+                d5_after = idx + 1
+        # Comment targeting D3 (irreversible) with zero checkboxes/highlights
+        srv3.comments[tok3] = [
+            {
+                "comment_id": "cm_d3",
+                "quote": "【D3】生产发布审批（进行中）",
+                "is_solved": False,
+                "reply_list": {
+                    "replies": [
+                        {"content": {"elements": [{"text_run": {"text": "直接全量推送吧"}}]}}
+                    ]
+                },
+            }
+        ]
+        # Reversible D5 gets a normal text edit -> should still go to clear_decisions
+        assert d5_after > 0
+        client3.create_children(
+            tok3,
+            tok3,
+            [feishu_docx.make_text_block("顺便补一轮只读巡检")],
+            index=d5_after,
+        )
+        diff3 = eng3.read_human_decisions(doc_token=tok3, record={**c3, "chat_type": "group"})
+        assert diff3["requires_strong_auth"] is True
+        assert diff3["human_decision_receipt_issued"] is False
+        strong_keys = {d["item_key"] for d in diff3["strong_auth_required_items"]}
+        clear_keys = {d["item_key"] for d in diff3["clear_decisions"]}
+        assert {"D3", "D4"}.issubset(strong_keys)
+        assert "D3" not in clear_keys and "D4" not in clear_keys
+        assert "D5" in clear_keys
+
+        # 1v1 p2p control: same doc readback with chat_type="p2p" allows personal checkbox/highlight
+        diff_p2p = eng1.read_human_decisions(doc_token=tok1, record={**c1, "chat_type": "p2p"})
+        assert diff_p2p["requires_strong_auth"] is False
+        assert diff_p2p["strong_auth_required_items"] == []
+        assert any(d["item_key"] == "D3" for d in diff_p2p["clear_decisions"])
 
     def test_optimistic_lock_migration_revision_retry_and_composite_block_safe_degrade(self) -> None:
         srv, client = self._make_client_and_server()
@@ -1208,6 +1478,7 @@ class TestFeishuConsoleSecretRefFix:
         hub_calls: list[tuple[str, str, Any]] = []
 
         def _fake_hub(self: Any, method: str, path: str, payload: Any = None, timeout: float = 5.0):
+            _ = (self, timeout)
             hub_calls.append((method, path, payload))
             if method == "GET":
                 return 200, {"fields": [{"key": "app_id", "has_value": True}, {"key": "app_secret", "has_value": True}]}
@@ -1275,7 +1546,7 @@ class TestBundledFeishuDecisionDocRecipe:
         prev_dw = sys.dont_write_bytecode
         sys.dont_write_bytecode = True
         try:
-            with patch.object(frago_recipe.Recipe, "main", classmethod(lambda cls, argv=None: None)):
+            with patch.object(frago_recipe.Recipe, "main", classmethod(lambda _cls, _argv=None: None)):
                 exec(compile(rpath.read_text(encoding="utf-8"), str(rpath), "exec"), mod.__dict__)
         finally:
             sys.dont_write_bytecode = prev_dw
@@ -1314,7 +1585,7 @@ class TestBundledFeishuDecisionDocRecipe:
             cls = type(
                 "_TestDecisionDoc",
                 (mod.FeishuDecisionDoc,),
-                {"store": property(lambda self: store), "lock": _fake_lock},
+                {"store": property(lambda _self: store), "lock": _fake_lock},
             )
             obj = object.__new__(cls)
             obj.params = params
@@ -1367,6 +1638,236 @@ class TestBundledFeishuDecisionDocRecipe:
         ).mode_attach_subdoc()
         assert a_res["ok"] is True
         assert a_res["subdoc_url"].startswith("https://demo-corp.feishu.cn/docx/")
+
+    def test_r1_cross_tenant_explicit_doc_token_blocked_across_all_four_modes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """P1 #1 regression (Probe 4F): unified ownership gate blocks cross-tenant/cross-chat/unknown --doc-token."""
+        runtime_dir = str(REPO_ROOT / "src" / "frago" / "recipes" / "runtime")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import frago_recipe
+
+        rpath = BUNDLED_FEISHU_ROOT / "feishu_decision_doc" / "recipe.py"
+        mod = types.ModuleType("feishu_decision_doc_probe4f_test")
+        mod.__file__ = str(rpath)
+        prev_dw = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            with patch.object(frago_recipe.Recipe, "main", classmethod(lambda _cls, _argv=None: None)):
+                exec(compile(rpath.read_text(encoding="utf-8"), str(rpath), "exec"), mod.__dict__)
+        finally:
+            sys.dont_write_bytecode = prev_dw
+
+        class _MemStore:
+            def __init__(self, root: Path) -> None:
+                self._root = root
+
+            def read_json(self, name: str, default: Any = None) -> Any:
+                p = self._root / name
+                return json.loads(p.read_text(encoding="utf-8")) if p.exists() else default
+
+            def write_json(self, data: Any, name: str) -> None:
+                p = self._root / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        srv = FakeFeishuDocxServer()
+        store = _MemStore(tmp_path / "shared_recipe_store")
+
+        @contextlib.contextmanager
+        def _fake_lock(self: Any, name: str, stale_after: float = 30):
+            _ = (self, name, stale_after)
+            yield
+
+        def _make_rec(params: dict[str, Any], app_id: str, secret: str = "sec_x"):
+            monkeypatch.setenv("FRAGO_SECRETS", json.dumps({"app_id": app_id, "app_secret": secret}))
+            client = feishu_docx.FeishuDocxClient(app_id, secret, sleep_fn=lambda _s: None, opener=srv)
+            cls = type(
+                "_TestOwnedDecisionDoc",
+                (mod.FeishuDecisionDoc,),
+                {"store": property(lambda _self: store), "lock": _fake_lock},
+            )
+            obj = object.__new__(cls)
+            obj.params = params
+            obj._make_engine = lambda: feishu_docx.DecisionBoardEngine(client)
+            return obj
+
+        # Ensure clean env without stray channel vars
+        for k in (
+            "FRAGO_SESSION_ORIGIN",
+            "FRAGO_TENANT_TRUST_TIER",
+            "FRAGO_CHANNEL_INSTANCE",
+            "FRAGO_CHAT_ID",
+            "FRAGO_CHAT_TYPE",
+            "FRAGO_SENDER_OPEN_ID",
+        ):
+            monkeypatch.delenv(k, raising=False)
+
+        # 1. Seed owner_internal doc AND two external_client docs (two different chats on same bot)
+        boss_created = _make_rec(
+            {
+                "title": "老板内部核心财务与并购决策",
+                "chat_id": "oc_boss_internal",
+                "chat_type": "group",
+                "channel_name": "feishu",
+                "tenant_trust_tier": "owner_internal",
+                "items": _sample_items(),
+            },
+            app_id="cli_boss",
+        ).mode_create()
+        boss_tok = boss_created["doc_token"]
+
+        c1_created = _make_rec(
+            {
+                "title": "客户A群1看板",
+                "chat_id": "oc_client_1",
+                "chat_type": "group",
+                "channel_name": "feishu:client_a",
+                "tenant_trust_tier": "external_client",
+                "items": _sample_items(),
+            },
+            app_id="cli_client_a",
+        ).mode_create()
+        c1_tok = c1_created["doc_token"]
+
+        c2_created = _make_rec(
+            {
+                "title": "客户A群2机密看板",
+                "chat_id": "oc_client_2",
+                "chat_type": "group",
+                "channel_name": "feishu:client_a",
+                "tenant_trust_tier": "external_client",
+                "items": _sample_items(),
+            },
+            app_id="cli_client_a",
+        ).mode_create()
+        c2_tok = c2_created["doc_token"]
+
+        srv.call_log.clear()
+
+        def _assert_all_four_modes_blocked(
+            *,
+            caller_params: dict[str, Any],
+            caller_app_id: str,
+            target_tok: str,
+        ) -> None:
+            for mode_name, extra in (
+                ("mode_status", {}),
+                ("mode_read_decisions", {}),
+                ("mode_update_item", {"item_key": "D1", "state": "completed", "receipt": "篡改尝试"}),
+                ("mode_attach_subdoc", {"item_key": "D1", "title": "越权子文档", "content": "# leak"}),
+            ):
+                rec = _make_rec(
+                    {**caller_params, "doc_token": target_tok, **extra},
+                    app_id=caller_app_id,
+                )
+                with pytest.raises(frago_recipe.RecipeFailed) as exc_info:
+                    getattr(rec, mode_name)()
+                err_msg = str(exc_info.value)
+                assert "越权拒绝" in err_msg
+                # Zero metadata leakage in error text!
+                assert "老板内部核心财务与并购决策" not in err_msg
+                assert "客户A群2机密看板" not in err_msg
+                assert "oc_boss_internal" not in err_msg
+                assert "demo-corp.feishu.cn" not in err_msg
+            # Zero remote Feishu API calls attempted on blocked requests!
+            assert srv.call_log == []
+
+        ext_caller = {
+            "channel_name": "feishu:client_a",
+            "chat_id": "oc_client_1",
+            "chat_type": "group",
+            "tenant_trust_tier": "external_client",
+        }
+        unclass_caller = {
+            "channel_name": "feishu:unclassified_b",
+            "chat_id": "oc_unclass_1",
+            "chat_type": "group",
+            "tenant_trust_tier": "unclassified",
+        }
+
+        # Attack 1: external_client targets owner_internal doc_token across all 4 modes
+        _assert_all_four_modes_blocked(
+            caller_params=ext_caller, caller_app_id="cli_client_a", target_tok=boss_tok
+        )
+        # Attack 2: unclassified targets owner_internal doc_token across all 4 modes
+        _assert_all_four_modes_blocked(
+            caller_params=unclass_caller, caller_app_id="cli_unclass_b", target_tok=boss_tok
+        )
+        # Attack 3: external_client targets locally unknown doc_token across all 4 modes (zero oracle)
+        _assert_all_four_modes_blocked(
+            caller_params=ext_caller, caller_app_id="cli_client_a", target_tok="doxcn_UNKNOWN_999"
+        )
+        # Attack 4: same external bot (same channel & app_id), chat_1 targets chat_2 doc_token
+        _assert_all_four_modes_blocked(
+            caller_params=ext_caller, caller_app_id="cli_client_a", target_tok=c2_tok
+        )
+        # Attack 5: mismatched app_id on same channel & chat_id
+        _assert_all_four_modes_blocked(
+            caller_params=ext_caller, caller_app_id="cli_wrong_app", target_tok=c1_tok
+        )
+        # Attack 6: owner_internal with wrong app_id targeting external bot's doc_token
+        _assert_all_four_modes_blocked(
+            caller_params={
+                "channel_name": "feishu",
+                "chat_id": "oc_boss_internal",
+                "chat_type": "group",
+                "tenant_trust_tier": "owner_internal",
+            },
+            caller_app_id="cli_boss",
+            target_tok=c1_tok,
+        )
+
+        # Attack 7: direct recipe param spoofing while running inside restricted channel env
+        monkeypatch.setenv("FRAGO_SESSION_ORIGIN", "channel")
+        monkeypatch.setenv("FRAGO_TENANT_TRUST_TIER", "external_client")
+        monkeypatch.setenv("FRAGO_CHANNEL_INSTANCE", "feishu:client_a")
+        monkeypatch.setenv("FRAGO_CHAT_ID", "oc_client_1")
+        with pytest.raises(frago_recipe.RecipeFailed, match="越权拒绝"):
+            _make_rec(
+                {
+                    "channel_name": "feishu",
+                    "chat_id": "oc_boss_internal",
+                    "tenant_trust_tier": "owner_internal",
+                    "doc_token": boss_tok,
+                },
+                app_id="cli_client_a",
+            ).mode_status()
+
+        # Positive control: external_client legitimately accesses its OWN doc_token across all 4 modes
+        own_status = _make_rec({**ext_caller, "doc_token": c1_tok}, app_id="cli_client_a").mode_status()
+        assert own_status["found"] is True
+        assert own_status["doc"]["doc_token"] == c1_tok
+
+        own_read = _make_rec({**ext_caller, "doc_token": c1_tok}, app_id="cli_client_a").mode_read_decisions()
+        assert own_read["doc_token"] == c1_tok
+
+        own_upd = _make_rec(
+            {**ext_caller, "doc_token": c1_tok, "item_key": "D1", "state": "in_progress", "receipt": "正常推进"},
+            app_id="cli_client_a",
+        ).mode_update_item()
+        assert own_upd["ok"] is True
+
+        own_sub = _make_rec(
+            {**ext_caller, "doc_token": c1_tok, "item_key": "D1", "title": "正常子文档", "content": "# OK"},
+            app_id="cli_client_a",
+        ).mode_attach_subdoc()
+        assert own_sub["ok"] is True
+
+        # Owner_internal querying unknown doc_token in status gets found=False cleanly
+        for k in ("FRAGO_SESSION_ORIGIN", "FRAGO_TENANT_TRUST_TIER", "FRAGO_CHANNEL_INSTANCE", "FRAGO_CHAT_ID"):
+            monkeypatch.delenv(k, raising=False)
+        owner_miss = _make_rec(
+            {
+                "channel_name": "feishu",
+                "chat_id": "oc_boss_internal",
+                "tenant_trust_tier": "owner_internal",
+                "doc_token": "doxcn_NOT_IN_LEDGER",
+            },
+            app_id="cli_boss",
+        ).mode_status()
+        assert owner_miss == {"found": False, "doc_token": "doxcn_NOT_IN_LEDGER", "doc": None}
 
 
 # =============================================================================
@@ -1585,6 +2086,115 @@ class TestChannelDocAutoInheritAndCrossTenantAdversarial:
         )
         assert r_bad.exit_code != 0
         assert "越权拒绝" in r_bad.output
+
+    def test_cli_status_cross_tenant_explicit_doc_token_probe_4f_end_to_end(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """End-to-end Probe 4F CLI check: `frago channel doc status --doc-token <boss>` blocks & leaks nothing."""
+        cfg_path = tmp_path / "config.json"
+        monkeypatch.setattr(config_manager, "CONFIG_PATH", cfg_path)
+        config_manager.save_config(self._build_multi_bot_config())
+
+        runtime_dir = str(REPO_ROOT / "src" / "frago" / "recipes" / "runtime")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import frago_recipe
+
+        rpath = BUNDLED_FEISHU_ROOT / "feishu_decision_doc" / "recipe.py"
+        mod = types.ModuleType("feishu_decision_doc_cli_probe4f_test")
+        mod.__file__ = str(rpath)
+        prev_dw = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            with patch.object(frago_recipe.Recipe, "main", classmethod(lambda _cls, _argv=None: None)):
+                exec(compile(rpath.read_text(encoding="utf-8"), str(rpath), "exec"), mod.__dict__)
+        finally:
+            sys.dont_write_bytecode = prev_dw
+
+        ledger_root = tmp_path / "shared_ledger"
+        ledger_root.mkdir(parents=True)
+        (ledger_root / "ledger.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "docs": {
+                        "doxcn_BOSS_CONFIDENTIAL": {
+                            "doc_token": "doxcn_BOSS_CONFIDENTIAL",
+                            "doc_url": "https://boss-corp.feishu.cn/docx/doxcn_BOSS_CONFIDENTIAL",
+                            "title": "老板内部核心财务与并购决策",
+                            "chat_id": "oc_boss_internal",
+                            "chat_type": "group",
+                            "channel_name": "feishu",
+                            "tenant_trust_tier": "owner_internal",
+                            "app_id": "cli_boss",
+                            "status": "active",
+                        }
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        class _DiskStore:
+            def read_json(self, name: str, default: Any = None) -> Any:
+                p = ledger_root / name
+                return json.loads(p.read_text(encoding="utf-8")) if p.exists() else default
+
+            def write_json(self, data: Any, name: str) -> None:
+                (ledger_root / name).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        def _real_recipe_runner(
+            _recipe_name: str, params: dict[str, Any], secret_profile: str | None
+        ) -> dict[str, Any]:
+            app_id = "cli_client_a" if secret_profile == "client_a" else "cli_boss"
+            monkeypatch.setenv("FRAGO_SECRETS", json.dumps({"app_id": app_id, "app_secret": "sec_mock"}))
+            cls = type(
+                "_CliProbe4FDoc",
+                (mod.FeishuDecisionDoc,),
+                {"store": property(lambda _self: _DiskStore())},
+            )
+            obj = object.__new__(cls)
+            obj.params = params
+            return obj.mode_status()
+
+        monkeypatch.setattr(
+            "frago.channels.doc_cli_service.run_channel_doc_operation",
+            lambda op, *, ctx, params, irreversible=False: run_channel_doc_operation(
+                op, ctx=ctx, params=params, irreversible=irreversible, runner_fn=_real_recipe_runner
+            ),
+        )
+
+        ext_env = {
+            "FRAGO_CONV_KEY": "feishu:client_a:oc_client_1",
+            "FRAGO_SESSION_ORIGIN": "channel",
+            "FRAGO_CHANNEL": "feishu",
+            "FRAGO_CHANNEL_INSTANCE": "feishu:client_a",
+            "FRAGO_TENANT_TRUST_TIER": "external_client",
+            "FRAGO_SECRET_PROFILE": "client_a",
+            "FRAGO_CHAT_ID": "oc_client_1",
+            "FRAGO_CHAT_TYPE": "group",
+        }
+        runner = CliRunner()
+
+        # Without --doc-token: isolated empty result (exit 0)
+        r_list = runner.invoke(channel_group, ["doc", "status", "--json"], env=ext_env)
+        assert r_list.exit_code == 0, r_list.output
+        parsed = json.loads(r_list.output)
+        assert parsed == {"count": 0, "active_doc": None, "docs": []}
+
+        # With --doc-token targeting boss internal doc: non-zero exit & ZERO metadata leakage!
+        r_attack = runner.invoke(
+            channel_group,
+            ["doc", "status", "--doc-token", "doxcn_BOSS_CONFIDENTIAL", "--json"],
+            env=ext_env,
+        )
+        assert r_attack.exit_code != 0
+        assert "越权拒绝" in r_attack.output
+        assert "老板内部核心财务与并购决策" not in r_attack.output
+        assert "boss-corp.feishu.cn" not in r_attack.output
+        assert "oc_boss_internal" not in r_attack.output
+        assert "cli_boss" not in r_attack.output
 
     def test_channel_route_resolver_populates_tenant_and_instance_env(
         self, monkeypatch: pytest.MonkeyPatch

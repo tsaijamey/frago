@@ -1322,21 +1322,30 @@ class FeishuDocxClient:
         """Grant edit/checkbox permissions per Q2=A policy with L1/L2 graceful degradation.
 
         - 1v1 p2p: always grant ``sender_open_id`` ``full_access`` (fallback ``edit``).
-        - group (default): grant ``openchat`` ``edit`` so all group members can check/annotate.
+          If member grant is blocked (or ``sender_open_id`` is missing), NEVER escalate to
+          ``tenant_editable``; strictly degrade to L2 read-only (``editable=False``).
+        - group (default): grant ``openchat`` ``edit`` so all group members can check/annotate;
+          if blocked, fall back to ``tenant_editable`` (L1) -> ``tenant_readable`` (L2).
         - group (``editors`` specified): grant ``openchat`` ``view`` + each editor ``edit``.
-        - Member grant blocked: fallback to ``tenant_editable`` (L1) -> ``tenant_readable`` (L2).
+          If editor grant fails (``editor_ok == 0``), NEVER escalate to ``tenant_editable``;
+          strictly degrade to L2 read-only (``editable=False``) with explicit ``missing_scopes``.
         """
         ctype = str(chat_type or "group").strip().lower()
         clean_editors = [str(e).strip() for e in (editors or []) if str(e).strip()]
         missing_scopes: list[str] = []
         granted: list[dict[str, str]] = []
         errors: list[str] = []
+        allow_tenant_editable_fallback = False
 
         def _collect_err(err: FeishuDocxError) -> None:
             for sc in err.missing_scopes:
                 if sc not in missing_scopes:
                     missing_scopes.append(sc)
             errors.append(f"{err.code}:{err.msg}")
+
+        def _ensure_scope(scope: str) -> None:
+            if scope not in missing_scopes:
+                missing_scopes.append(scope)
 
         if ctype == "p2p":
             target_oid = str(sender_open_id or "").strip()
@@ -1375,6 +1384,8 @@ class FeishuDocxClient:
                         }
                     except FeishuDocxError as err2:
                         _collect_err(err2)
+            # 1v1 p2p MUST NEVER escalate to tenant-wide editable link sharing
+            _ensure_scope("docs:permission.member:create")
         else:
             if clean_editors:
                 chat_view_ok = False
@@ -1412,32 +1423,67 @@ class FeishuDocxClient:
                         "granted": granted,
                         "missing_scopes": missing_scopes,
                     }
-            elif chat_id:
-                try:
-                    self._add_permission_member(
-                        doc_token,
-                        member_type="openchat",
-                        member_id=chat_id,
-                        perm="edit",
-                    )
-                    granted.append({"member_type": "openchat", "member_id": chat_id, "perm": "edit"})
+                # Explicit --editors narrowing failed: NEVER escalate to tenant_editable!
+                _ensure_scope("docs:permission.member:create")
+                if chat_view_ok:
                     return {
-                        "degrade_level": DEGRADE_L1_FULL,
-                        "editable": True,
-                        "permission_mode": "group_default_edit",
+                        "degrade_level": DEGRADE_L2_READONLY,
+                        "editable": False,
+                        "permission_mode": "narrowed_editors_degraded_readonly",
+                        "chat_view_granted": True,
                         "granted": granted,
-                        "missing_scopes": [],
+                        "missing_scopes": missing_scopes,
+                        "errors": errors,
                     }
-                except FeishuDocxError as err:
-                    _collect_err(err)
+            else:
+                allow_tenant_editable_fallback = True
+                if chat_id:
+                    try:
+                        self._add_permission_member(
+                            doc_token,
+                            member_type="openchat",
+                            member_id=chat_id,
+                            perm="edit",
+                        )
+                        granted.append({"member_type": "openchat", "member_id": chat_id, "perm": "edit"})
+                        return {
+                            "degrade_level": DEGRADE_L1_FULL,
+                            "editable": True,
+                            "permission_mode": "group_default_edit",
+                            "granted": granted,
+                            "missing_scopes": [],
+                        }
+                    except FeishuDocxError as err:
+                        _collect_err(err)
 
-        # Fallback: tenant link sharing (tenant_editable -> L1; tenant_readable -> L2)
+        # Fallback: tenant link sharing.
+        # Only default group chats (no explicit --editors, not 1v1 p2p) may fall back to tenant_editable.
+        if allow_tenant_editable_fallback:
+            try:
+                self._patch_public_permission(doc_token, link_share_entity="tenant_editable")
+                return {
+                    "degrade_level": DEGRADE_L1_FULL,
+                    "editable": True,
+                    "permission_mode": "tenant_editable_fallback",
+                    "granted": granted,
+                    "missing_scopes": missing_scopes,
+                    "errors": errors,
+                }
+            except FeishuDocxError as err:
+                _collect_err(err)
+
+        readonly_mode = (
+            "narrowed_editors_degraded_readonly"
+            if (ctype != "p2p" and clean_editors)
+            else ("p2p_degraded_readonly" if ctype == "p2p" else "tenant_readable_degraded")
+        )
         try:
-            self._patch_public_permission(doc_token, link_share_entity="tenant_editable")
+            self._patch_public_permission(doc_token, link_share_entity="tenant_readable")
+            _ensure_scope("docs:permission.member:create")
             return {
-                "degrade_level": DEGRADE_L1_FULL,
-                "editable": True,
-                "permission_mode": "tenant_editable_fallback",
+                "degrade_level": DEGRADE_L2_READONLY,
+                "editable": False,
+                "permission_mode": readonly_mode,
                 "granted": granted,
                 "missing_scopes": missing_scopes,
                 "errors": errors,
@@ -1445,26 +1491,14 @@ class FeishuDocxClient:
         except FeishuDocxError as err:
             _collect_err(err)
 
-        try:
-            self._patch_public_permission(doc_token, link_share_entity="tenant_readable")
-            return {
-                "degrade_level": DEGRADE_L2_READONLY,
-                "editable": False,
-                "permission_mode": "tenant_readable_degraded",
-                "granted": granted,
-                "missing_scopes": missing_scopes or ["docs:permission.member:create"],
-                "errors": errors,
-            }
-        except FeishuDocxError as err:
-            _collect_err(err)
-
+        _ensure_scope("docs:permission.member:create")
+        _ensure_scope("docs:permission.setting:write_only")
         return {
             "degrade_level": DEGRADE_L2_READONLY,
             "editable": False,
             "permission_mode": "permission_grant_blocked",
             "granted": granted,
-            "missing_scopes": missing_scopes
-            or ["docs:permission.member:create", "docs:permission.setting:write_only"],
+            "missing_scopes": missing_scopes,
             "errors": errors,
         }
 
@@ -2095,6 +2129,60 @@ def build_baseline_snapshot(
     }
 
 
+def _is_irreversible_trigger(
+    *,
+    item_irrev: bool,
+    opt_irrev_map: dict[str, bool],
+    checked_list: list[dict[str, Any]],
+    has_custom_instruction: bool,
+) -> bool:
+    if item_irrev:
+        return True
+    sel = [c["option_key"] for c in checked_list if c.get("option_key")]
+    if any(opt_irrev_map.get(k, False) for k in sel):
+        return True
+    # Free-form highlight / added-edited text / comment on an item containing
+    # irreversible options MUST also trigger group strong-auth protection.
+    return bool(any(opt_irrev_map.values()) and has_custom_instruction)
+
+
+def _build_strong_auth_entry(
+    *,
+    item_key: str,
+    title: str,
+    section: str,
+    selected_option: str,
+    checked_options: list[dict[str, Any]],
+    highlights: list[dict[str, Any]],
+    added_or_edited: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    ambiguous: bool = False,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "item_key": item_key,
+        "title": title,
+        "section": section,
+        "selected_option": selected_option,
+        "checked_options": checked_options,
+        "highlights": highlights,
+        "added_or_edited": added_or_edited,
+        "comments": comments,
+        "irreversible": True,
+        "requires_strong_auth": True,
+        "human_decision_receipt_issued": False,
+        "strong_auth_reason": "group_docx_lacks_block_author_identity",
+        "strong_auth_action": (
+            "群聊云文档无法验证复选框、批注、编辑或评论的修改人 open_id，"
+            "任何分区的不可逆高危动作严禁凭云文档直接放行；"
+            "请回群聊文字确认或发起 `frago app ask single-choice ... --assignee <open_id>` 强授权决策卡。"
+        ),
+    }
+    if ambiguous:
+        entry["ambiguous"] = True
+        entry["reason"] = "multiple_options_checked"
+    return entry
+
+
 def diff_human_decisions(
     *,
     doc_token: str,
@@ -2258,71 +2346,138 @@ def diff_human_decisions(
                     )
 
         item_comments = comments_by_item.get(item_key, [])
-        # Classify decision status for pending items (and surface new highlights/comments on active items too)
+        has_custom_instruction = bool(highlights or added_or_edited or item_comments)
+        item_title = meta.get("title") or item_key
+
+        # Classify decision status uniformly across pending AND non-pending (in_progress/blocked/done) sections
         if cluster["section"] == SECTION_PENDING:
             effective_checked = newly_checked if newly_checked else all_checked
-            has_custom_instruction = bool(highlights or added_or_edited or item_comments)
             selected_keys = [c["option_key"] for c in effective_checked if c.get("option_key")]
-            any_opt_irrev = item_irrev or any(opt_irrev_map.get(k, False) for k in selected_keys)
+            any_opt_irrev = _is_irreversible_trigger(
+                item_irrev=item_irrev,
+                opt_irrev_map=opt_irrev_map,
+                checked_list=effective_checked,
+                has_custom_instruction=has_custom_instruction,
+            )
 
             if len(effective_checked) > 1:
+                if is_group and any_opt_irrev:
+                    strong_auth_required_items.append(
+                        _build_strong_auth_entry(
+                            item_key=item_key,
+                            title=item_title,
+                            section=cluster["section"],
+                            selected_option="",
+                            checked_options=effective_checked,
+                            highlights=highlights,
+                            added_or_edited=added_or_edited,
+                            comments=item_comments,
+                            ambiguous=True,
+                        )
+                    )
+                else:
+                    ambiguous_items.append(
+                        {
+                            "item_key": item_key,
+                            "section": cluster["section"],
+                            "reason": "multiple_options_checked",
+                            "checked_options": effective_checked,
+                            "highlights": highlights,
+                            "added_or_edited": added_or_edited,
+                            "comments": item_comments,
+                        }
+                    )
+            elif len(effective_checked) == 1 or has_custom_instruction:
+                if is_group and any_opt_irrev:
+                    strong_auth_required_items.append(
+                        _build_strong_auth_entry(
+                            item_key=item_key,
+                            title=item_title,
+                            section=cluster["section"],
+                            selected_option=selected_keys[0] if selected_keys else "",
+                            checked_options=effective_checked,
+                            highlights=highlights,
+                            added_or_edited=added_or_edited,
+                            comments=item_comments,
+                        )
+                    )
+                else:
+                    clear_decisions.append(
+                        {
+                            "item_key": item_key,
+                            "title": item_title,
+                            "section": cluster["section"],
+                            "selected_option": selected_keys[0] if selected_keys else "",
+                            "checked_options": effective_checked,
+                            "highlights": highlights,
+                            "added_or_edited": added_or_edited,
+                            "comments": item_comments,
+                            "irreversible": any_opt_irrev,
+                            "requires_strong_auth": False,
+                            "human_decision_receipt_issued": False,
+                        }
+                    )
+            else:
+                pending_items.append(
+                    {
+                        "item_key": item_key,
+                        "title": item_title,
+                        "unchecked_changes": newly_unchecked,
+                    }
+                )
+        elif newly_checked or has_custom_instruction:
+            # Non-pending sections (in_progress / blocked / done): enforce the exact same
+            # Q2=A group irreversible strong-auth gate for checkboxes, highlights, edits, and comments.
+            selected_keys = [c["option_key"] for c in newly_checked if c.get("option_key")]
+            any_opt_irrev = _is_irreversible_trigger(
+                item_irrev=item_irrev,
+                opt_irrev_map=opt_irrev_map,
+                checked_list=newly_checked,
+                has_custom_instruction=has_custom_instruction,
+            )
+
+            if is_group and any_opt_irrev:
+                strong_auth_required_items.append(
+                    _build_strong_auth_entry(
+                        item_key=item_key,
+                        title=item_title,
+                        section=cluster["section"],
+                        selected_option=selected_keys[0] if len(selected_keys) == 1 else "",
+                        checked_options=newly_checked,
+                        highlights=highlights,
+                        added_or_edited=added_or_edited,
+                        comments=item_comments,
+                        ambiguous=len(newly_checked) > 1,
+                    )
+                )
+            elif len(newly_checked) > 1:
                 ambiguous_items.append(
                     {
                         "item_key": item_key,
+                        "section": cluster["section"],
                         "reason": "multiple_options_checked",
-                        "checked_options": effective_checked,
+                        "checked_options": newly_checked,
                         "highlights": highlights,
                         "added_or_edited": added_or_edited,
                         "comments": item_comments,
                     }
                 )
-            elif len(effective_checked) == 1 or has_custom_instruction:
-                decision_entry = {
-                    "item_key": item_key,
-                    "title": meta.get("title") or item_key,
-                    "selected_option": selected_keys[0] if selected_keys else "",
-                    "checked_options": effective_checked,
-                    "highlights": highlights,
-                    "added_or_edited": added_or_edited,
-                    "comments": item_comments,
-                    "irreversible": any_opt_irrev,
-                    "requires_strong_auth": bool(is_group and any_opt_irrev),
-                    "human_decision_receipt_issued": False,
-                }
-                if is_group and any_opt_irrev:
-                    decision_entry["strong_auth_reason"] = "group_docx_lacks_block_author_identity"
-                    decision_entry["strong_auth_action"] = (
-                        "群聊云文档无法验证复选框修改人 open_id，不可逆高危动作严禁凭勾选直接放行；"
-                        "请回群聊文字确认或发起 `frago app ask single-choice ... --assignee <open_id>` 强授权决策卡。"
-                    )
-                    strong_auth_required_items.append(decision_entry)
-                else:
-                    clear_decisions.append(decision_entry)
             else:
-                pending_items.append(
+                clear_decisions.append(
                     {
                         "item_key": item_key,
-                        "title": meta.get("title") or item_key,
-                        "unchecked_changes": newly_unchecked,
+                        "title": item_title,
+                        "section": cluster["section"],
+                        "selected_option": selected_keys[0] if len(selected_keys) == 1 else "",
+                        "checked_options": newly_checked,
+                        "highlights": highlights,
+                        "added_or_edited": added_or_edited,
+                        "comments": item_comments,
+                        "irreversible": any_opt_irrev,
+                        "requires_strong_auth": False,
+                        "human_decision_receipt_issued": False,
                     }
                 )
-        elif highlights or added_or_edited or item_comments:
-            # Non-pending items still report newly added human feedback
-            clear_decisions.append(
-                {
-                    "item_key": item_key,
-                    "title": meta.get("title") or item_key,
-                    "section": cluster["section"],
-                    "selected_option": "",
-                    "checked_options": newly_checked,
-                    "highlights": highlights,
-                    "added_or_edited": added_or_edited,
-                    "comments": item_comments,
-                    "irreversible": item_irrev,
-                    "requires_strong_auth": bool(is_group and item_irrev and bool(newly_checked)),
-                    "human_decision_receipt_issued": False,
-                }
-            )
 
     return {
         "doc_token": doc_token,

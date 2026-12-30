@@ -331,12 +331,12 @@ def run_channel_doc_operation(
     contract.check_preconditions(contract_args)
 
     merged_params: dict[str, Any] = {
+        **params,
         "mode": op,
         "channel_name": ctx.channel_name,
         "chat_id": ctx.chat_id,
         "chat_type": ctx.chat_type,
         "tenant_trust_tier": ctx.tenant_trust_tier,
-        **params,
     }
     if ctx.sender_open_id and not merged_params.get("sender_open_id"):
         merged_params["sender_open_id"] = ctx.sender_open_id

@@ -120,6 +120,7 @@ class FeishuDecisionDoc(Recipe):
             "title": str(clean.get("title") or ""),
             "chat_id": str(clean.get("chat_id") or ""),
             "chat_type": str(clean.get("chat_type") or "group"),
+            "sender_open_id": str(clean.get("sender_open_id") or ""),
             "channel_name": str(clean.get("channel_name") or "feishu"),
             "tenant_trust_tier": str(clean.get("tenant_trust_tier") or "unclassified"),
             "app_id": str(clean.get("app_id") or ""),
@@ -138,9 +139,16 @@ class FeishuDecisionDoc(Recipe):
     def _resolve_chat_context(self) -> dict[str, Any]:
         rc = self.params.get("reply_context")
         rc = rc if isinstance(rc, dict) else {}
-        chat_id = str(self.params.get("chat_id") or rc.get("chat_id") or "").strip()
+
+        env_origin = str(os.environ.get("FRAGO_SESSION_ORIGIN") or "").strip().lower()
+        env_tier = str(os.environ.get("FRAGO_TENANT_TRUST_TIER") or "").strip().lower()
+        env_channel = str(os.environ.get("FRAGO_CHANNEL_INSTANCE") or "").strip()
+        env_chat_id = str(os.environ.get("FRAGO_CHAT_ID") or "").strip()
+
+        raw_chat_id = str(self.params.get("chat_id") or rc.get("chat_id") or "").strip()
+        chat_id = raw_chat_id or env_chat_id
         chat_type = str(
-            self.params.get("chat_type") or rc.get("chat_type") or "group"
+            self.params.get("chat_type") or rc.get("chat_type") or os.environ.get("FRAGO_CHAT_TYPE") or "group"
         ).strip().lower()
         if chat_type not in ("p2p", "group"):
             chat_type = "group"
@@ -148,14 +156,44 @@ class FeishuDecisionDoc(Recipe):
             self.params.get("sender_open_id")
             or rc.get("open_id")
             or rc.get("sender_id")
+            or os.environ.get("FRAGO_SENDER_OPEN_ID")
             or ""
         ).strip()
-        channel_name = str(
-            self.params.get("channel_name") or rc.get("channel") or "feishu"
-        ).strip() or "feishu"
-        tenant_trust_tier = str(
-            self.params.get("tenant_trust_tier") or "unclassified"
-        ).strip().lower() or "unclassified"
+        raw_channel = str(self.params.get("channel_name") or rc.get("channel") or "").strip()
+        channel_name = raw_channel or env_channel or "feishu"
+
+        raw_tier = str(self.params.get("tenant_trust_tier") or "").strip().lower()
+        valid_tiers = ("owner_internal", "external_client", "unclassified")
+        norm_env_tier = env_tier if env_tier in valid_tiers else ""
+        norm_raw_tier = raw_tier if raw_tier in valid_tiers else ""
+
+        # Defense-in-depth: if the recipe subprocess runs inside an external/unclassified
+        # channel session, forbid direct-param privilege escalation or cross-channel/chat spoofing.
+        is_restricted_env = (
+            norm_env_tier in ("external_client", "unclassified")
+            or (env_origin == "channel" and norm_env_tier != "owner_internal" and bool(env_channel or env_chat_id))
+        )
+        if is_restricted_env:
+            if norm_raw_tier == "owner_internal":
+                raise self.fail(
+                    "越权拒绝：外部租户或未分类通道会话严禁声明 owner_internal 权限。"
+                )
+            if env_channel and raw_channel and raw_channel != env_channel:
+                raise self.fail(
+                    f"越权拒绝：当前通道会话锁定 {env_channel!r}，严禁跨通道访问 {raw_channel!r}。"
+                )
+            if env_chat_id and raw_chat_id and raw_chat_id != env_chat_id:
+                raise self.fail(
+                    f"越权拒绝：当前通道会话锁定 {env_chat_id!r}，严禁跨会话访问 {raw_chat_id!r}。"
+                )
+            tenant_trust_tier = norm_env_tier or norm_raw_tier or "unclassified"
+            if env_channel:
+                channel_name = env_channel
+            if env_chat_id:
+                chat_id = env_chat_id
+        else:
+            tenant_trust_tier = norm_raw_tier or norm_env_tier or "unclassified"
+
         return {
             "chat_id": chat_id,
             "chat_type": chat_type,
@@ -164,13 +202,77 @@ class FeishuDecisionDoc(Recipe):
             "tenant_trust_tier": tenant_trust_tier,
         }
 
-    def _resolve_doc_token(self, ctx: dict[str, Any]) -> str:
+    def _record_belongs_to_caller(
+        self,
+        rec: dict[str, Any],
+        ctx: dict[str, Any],
+        app_id: str,
+        *,
+        strict_owner_chat: bool = False,
+    ) -> bool:
+        """Unified ownership predicate enforcing channel, chat, app_id, and tenant isolation."""
+        caller_tier = ctx["tenant_trust_tier"]
+        caller_channel = ctx["channel_name"]
+        caller_chat_id = ctx["chat_id"]
+        caller_sender = ctx["sender_open_id"]
+        caller_app_id = str(app_id or "").strip()
+
+        rec_tier = str(rec.get("tenant_trust_tier") or "unclassified").strip().lower() or "unclassified"
+        rec_channel = str(rec.get("channel_name") or "").strip()
+        rec_chat_id = str(rec.get("chat_id") or "").strip()
+        rec_sender = str(rec.get("sender_open_id") or "").strip()
+        rec_app_id = str(rec.get("app_id") or "").strip()
+
+        # Cross-app credential mismatch is always rejected regardless of trust tier.
+        if caller_app_id and rec_app_id and rec_app_id != caller_app_id:
+            return False
+
+        if caller_tier != "owner_internal":
+            if rec_tier == "owner_internal":
+                return False
+            if not rec_channel or rec_channel != caller_channel:
+                return False
+            if caller_app_id and rec_app_id != caller_app_id:
+                return False
+            if rec_chat_id or caller_chat_id:
+                if not rec_chat_id or not caller_chat_id or rec_chat_id != caller_chat_id:
+                    return False
+            else:
+                if not rec_sender or not caller_sender or rec_sender != caller_sender:
+                    return False
+            return True
+
+        # owner_internal: still enforce channel match when both are present,
+        # and chat_id match for implicit listing/resolution.
+        if caller_channel and rec_channel and rec_channel != caller_channel:
+            return False
+        return not (strict_owner_chat and caller_chat_id and rec_chat_id != caller_chat_id)
+
+    def _assert_doc_ownership(
+        self,
+        rec: dict[str, Any] | None,
+        ctx: dict[str, Any],
+        app_id: str,
+        *,
+        allow_missing_for_owner: bool = False,
+    ) -> None:
+        """Physically reject cross-tenant, cross-chat, cross-app, or unknown doc_token access."""
+        caller_tier = ctx["tenant_trust_tier"]
+        if not isinstance(rec, dict):
+            if caller_tier != "owner_internal" or not allow_missing_for_owner:
+                raise self.fail(
+                    "越权拒绝：目标 doc_token 不属于当前飞书通道或会话。"
+                )
+            return
+        if not self._record_belongs_to_caller(rec, ctx, app_id, strict_owner_chat=False):
+            raise self.fail(
+                "越权拒绝：目标 doc_token 不属于当前飞书通道或会话。"
+            )
+
+    def _resolve_doc_token(self, ctx: dict[str, Any], app_id: str) -> str:
         explicit = str(self.params.get("doc_token") or "").strip()
         if explicit:
             return explicit
-        chat_id = ctx.get("chat_id") or ""
-        channel_name = ctx.get("channel_name") or ""
-        app_id = self._peek_app_id()
         ledger = self._read_ledger()
         docs = ledger.get("docs") or {}
         best_tok = ""
@@ -180,11 +282,7 @@ class FeishuDecisionDoc(Recipe):
                 continue
             if str(rec.get("status") or "active") != "active":
                 continue
-            if chat_id and str(rec.get("chat_id") or "") != chat_id:
-                continue
-            if channel_name and rec.get("channel_name") and str(rec.get("channel_name")) != channel_name:
-                continue
-            if app_id and rec.get("app_id") and str(rec.get("app_id")) != app_id:
+            if not self._record_belongs_to_caller(rec, ctx, app_id, strict_owner_chat=True):
                 continue
             ts = str(rec.get("updated_at") or rec.get("created_at") or "")
             if not best_tok or ts >= best_ts:
@@ -205,12 +303,18 @@ class FeishuDecisionDoc(Recipe):
         docs = ledger.get("docs") or {}
         explicit_tok = str(self.params.get("doc_token") or "").strip()
         ctx = self._resolve_chat_context()
-        chat_id = ctx["chat_id"]
-        channel_name = str(self.params.get("channel_name") or "").strip()
         app_id = self._peek_app_id()
 
         if explicit_tok:
             rec = docs.get(explicit_tok)
+            if not isinstance(rec, dict):
+                rec = self._read_doc_record(explicit_tok)
+            self._assert_doc_ownership(
+                rec,
+                ctx,
+                app_id,
+                allow_missing_for_owner=True,
+            )
             return {
                 "found": isinstance(rec, dict),
                 "doc_token": explicit_tok,
@@ -221,11 +325,7 @@ class FeishuDecisionDoc(Recipe):
         for rec in docs.values():
             if not isinstance(rec, dict):
                 continue
-            if chat_id and str(rec.get("chat_id") or "") != chat_id:
-                continue
-            if channel_name and rec.get("channel_name") and str(rec.get("channel_name")) != channel_name:
-                continue
-            if app_id and rec.get("app_id") and str(rec.get("app_id")) != app_id:
+            if not self._record_belongs_to_caller(rec, ctx, app_id, strict_owner_chat=True):
                 continue
             matched.append(rec)
 
@@ -336,8 +436,16 @@ class FeishuDecisionDoc(Recipe):
     def mode_read_decisions(self) -> dict[str, Any]:
         """全量分页并差分回读人类勾选框、高亮批注、新增编辑与主/子文档评论。"""
         ctx = self._resolve_chat_context()
-        doc_token = self._resolve_doc_token(ctx)
+        app_id = self._peek_app_id()
+        doc_token = self._resolve_doc_token(ctx, app_id)
         record = self._read_doc_record(doc_token)
+        ownership_rec = record or (self._read_ledger().get("docs") or {}).get(doc_token)
+        self._assert_doc_ownership(
+            ownership_rec,
+            ctx,
+            app_id,
+            allow_missing_for_owner=True,
+        )
         if record is None:
             record = {
                 "doc_token": doc_token,
@@ -359,7 +467,8 @@ class FeishuDecisionDoc(Recipe):
     def mode_update_item(self) -> dict[str, Any]:
         """加跨平台锁并按乐观锁无损反写执行回执、自动三栏流转。"""
         ctx = self._resolve_chat_context()
-        doc_token = self._resolve_doc_token(ctx)
+        app_id = self._peek_app_id()
+        doc_token = self._resolve_doc_token(ctx, app_id)
         item_key = str(self.params.get("item_key") or "").strip()
         new_state = str(self.params.get("state") or "").strip().lower()
         receipt = str(self.params.get("receipt") or "").strip()
@@ -376,9 +485,19 @@ class FeishuDecisionDoc(Recipe):
         if missing:
             raise self.fail(f"参数不过关（{len(missing)} 处）：\n" + "\n".join(missing))
 
+        # Pre-flight ownership gate before initializing client or acquiring lock
+        pre_rec = self._read_doc_record(doc_token) or (self._read_ledger().get("docs") or {}).get(doc_token)
+        self._assert_doc_ownership(pre_rec, ctx, app_id, allow_missing_for_owner=True)
+
         engine = self._make_engine()
         with self.lock(f"doc_{doc_token}", stale_after=30):
             record = self._read_doc_record(doc_token)
+            self._assert_doc_ownership(
+                record or (self._read_ledger().get("docs") or {}).get(doc_token),
+                ctx,
+                app_id,
+                allow_missing_for_owner=True,
+            )
             if record is None:
                 raise self.fail(f"本地台账未找到文档 {doc_token} 的基线记录，无法执行安全搬移。")
             res = engine.update_item(
@@ -413,7 +532,8 @@ class FeishuDecisionDoc(Recipe):
     def mode_attach_subdoc(self) -> dict[str, Any]:
         """在同受管目录新建专项子文档、继承协作者权限并回插主文档链接。"""
         ctx = self._resolve_chat_context()
-        doc_token = self._resolve_doc_token(ctx)
+        app_id = self._peek_app_id()
+        doc_token = self._resolve_doc_token(ctx, app_id)
         item_key = str(self.params.get("item_key") or "").strip()
         title = str(self.params.get("title") or "").strip()
         content = str(self.params.get("content") or "").strip()
@@ -428,9 +548,19 @@ class FeishuDecisionDoc(Recipe):
         if missing:
             raise self.fail(f"参数不过关（{len(missing)} 处）：\n" + "\n".join(missing))
 
+        # Pre-flight ownership gate before initializing client or acquiring lock
+        pre_rec = self._read_doc_record(doc_token) or (self._read_ledger().get("docs") or {}).get(doc_token)
+        self._assert_doc_ownership(pre_rec, ctx, app_id, allow_missing_for_owner=True)
+
         engine = self._make_engine()
         with self.lock(f"doc_{doc_token}", stale_after=30):
             record = self._read_doc_record(doc_token)
+            self._assert_doc_ownership(
+                record or (self._read_ledger().get("docs") or {}).get(doc_token),
+                ctx,
+                app_id,
+                allow_missing_for_owner=True,
+            )
             if record is None:
                 raise self.fail(f"本地台账未找到文档 {doc_token} 的记录。")
             res = engine.attach_subdoc(
