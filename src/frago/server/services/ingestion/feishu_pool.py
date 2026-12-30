@@ -521,10 +521,14 @@ def _safe_filename(raw: Any, fallback: str) -> str:
 
 
 def _default_load_credentials(ch: ChannelConfig) -> tuple[str, str]:
+    from frago.channel_outbound_guard import resolve_channel_secret_profile
     from frago.server.services.recipe_secrets_service import RecipeSecretsService
 
     all_config = RecipeSecretsService._load_secrets_file()
-    storage_key = RecipeSecretsService._storage_key(ch.poll_recipe, ch.secret_profile)
+    eff_profile, _ = resolve_channel_secret_profile(
+        ch.name, explicit_secret_profile=ch.secret_profile
+    )
+    storage_key = RecipeSecretsService._storage_key(ch.poll_recipe, eff_profile)
     resolved, _, _ = RecipeSecretsService._resolve_ref(all_config, storage_key)
     app_id = str(resolved.get("app_id") or "").strip()
     app_secret = str(resolved.get("app_secret") or "").strip()
@@ -1064,11 +1068,16 @@ class FeishuChannelConnection:
     # ── Card action handling (in-process, sub-10ms) ────────────────────────
 
     async def _handle_card_action_event(self, event: Any) -> Any:
+        from frago.channel_outbound_guard import resolve_channel_secret_profile
+
         self.cards_received += 1
+        eff_profile, _ = resolve_channel_secret_profile(
+            self.channel.name, explicit_secret_profile=self.channel.secret_profile
+        )
         payload = _build_card_action_event(
             event,
             channel_name=self.channel.name,
-            secret_profile=str(self.channel.secret_profile or "").strip(),
+            secret_profile=eff_profile or "",
         )
         try:
             if self._on_card_action is not None:
@@ -1224,7 +1233,12 @@ class FeishuChannelConnection:
         return ""
 
     def _profile_slug(self) -> str:
-        raw = str(self.channel.secret_profile or "").strip()
+        from frago.channel_outbound_guard import resolve_channel_secret_profile
+
+        eff_profile, _ = resolve_channel_secret_profile(
+            self.channel.name, explicit_secret_profile=self.channel.secret_profile
+        )
+        raw = eff_profile or ""
         return re.sub(r"[^a-zA-Z0-9_-]+", "_", raw) if raw else ""
 
     def _directory_filename(self) -> str:
@@ -1604,9 +1618,13 @@ class FeishuChannelConnection:
             "root_id": root_id,
             "thread_id": thread_id,
         }
-        profile_name = str(self.channel.secret_profile or "").strip()
-        if profile_name:
-            reply_context["secret_profile"] = profile_name
+        from frago.channel_outbound_guard import resolve_channel_secret_profile
+
+        eff_profile, _ = resolve_channel_secret_profile(
+            self.channel.name, explicit_secret_profile=self.channel.secret_profile
+        )
+        if eff_profile:
+            reply_context["secret_profile"] = eff_profile
         if bare_mention:
             reply_context["bare_mention"] = True
         if chat_type == "p2p" and sender_id:
@@ -1669,11 +1687,16 @@ class FeishuMultiStreamManager:
 
     @staticmethod
     def _channel_signature(ch: ChannelConfig) -> tuple[str, str, str, str | None]:
+        from frago.channel_outbound_guard import resolve_channel_secret_profile
+
+        eff_profile, _ = resolve_channel_secret_profile(
+            ch.name, explicit_secret_profile=ch.secret_profile
+        )
         return (
             ch.name,
             ch.poll_recipe,
             ch.notify_recipe,
-            (ch.secret_profile or "").strip() or None,
+            eff_profile,
         )
 
     def _make_connection(self, ch: ChannelConfig) -> FeishuChannelConnection:

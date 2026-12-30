@@ -1822,6 +1822,7 @@ class TaskIngestionChannelDTO(BaseModel):
     tenant_trust_tier: str = "unclassified"
     tenant_label: str | None = None
     reply_style: str | None = None
+    effective_reply_style: str | None = None
     bindings: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -1854,7 +1855,9 @@ def get_task_ingestion() -> TaskIngestionGetResponse:
     `available_recipes` powers the poll/notify dropdowns so the client doesn't
     have to know how recipes are discovered.
     """
+    from frago.channel_outbound_guard import resolve_employee_audience
     from frago.init.config_manager import load_config
+    from frago.ontology.runtime import resolve_effective_reply_style
     from frago.recipes.lookup import list_recipe_names
     from frago.server.daemon import is_server_running
 
@@ -1863,11 +1866,20 @@ def get_task_ingestion() -> TaskIngestionGetResponse:
 
     running, _ = is_server_running()
 
+    channel_dtos: list[TaskIngestionChannelDTO] = []
+    for c in ti.channels:
+        data = c.model_dump()
+        emp_aud = resolve_employee_audience(c.default_employee_id)
+        data["effective_reply_style"] = resolve_effective_reply_style(
+            c.reply_style,
+            tenant_trust_tier=c.tenant_trust_tier,
+            employee_audience=emp_aud,
+        )
+        channel_dtos.append(TaskIngestionChannelDTO(**data))
+
     return TaskIngestionGetResponse(
         enabled=ti.enabled,
-        channels=[
-            TaskIngestionChannelDTO(**c.model_dump()) for c in ti.channels
-        ],
+        channels=channel_dtos,
         available_recipes=list_recipe_names(),
         restart_supported=running,
     )
@@ -1913,6 +1925,8 @@ async def put_task_ingestion(
     try:
         for ch in payload.channels:
             data = ch.model_dump()
+            # Computed read-only response field; never persisted into config.json.
+            data.pop("effective_reply_style", None)
             prev = existing_by_name.get(ch.name)
             if prev is not None:
                 prev_data = prev.model_dump()

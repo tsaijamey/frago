@@ -635,3 +635,182 @@ class TestStep2PromptAndHookConflictElimination:
         # 3) Security/secret-leak rules remain intact and untouched
         rules_by_id = {r["id"]: r for r in json.loads(raw_rules)["rules"]}
         assert "builtin-bash-secret-env-dump-deny" in rules_by_id
+
+
+# =============================================================================
+# 5. Round 2 Rework Regression: DEF-03 (Console vs Runtime effective_reply_style)
+# =============================================================================
+
+
+class TestRound2Def03ConsoleVsRuntimeReplyStyleParity:
+    """DEF-03: Backend /api/settings/task-ingestion & feishu_console match runtime 100%."""
+
+    def test_def03_unclassified_with_external_client_employee_consistent_across_api_console_and_runtime(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from frago.recipes.runtime import frago_recipe as frago_recipe_mod
+        from frago.server.routes.settings import (
+            TaskIngestionChannelDTO,
+            TaskIngestionConfigDTO,
+            get_task_ingestion,
+            put_task_ingestion,
+        )
+
+        emp_dir = tmp_path / ".frago" / "employees"
+        monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(emp_dir))
+        save_post(
+            EmployeePostRecord(
+                member_post_id="ext-helper",
+                title="外部客户专员",
+                reporting_profile={"archetype": "external_client_service", "audience": "external_client"},
+            )
+        )
+        save_post(
+            EmployeePostRecord(
+                member_post_id="internal-dev",
+                title="自有内部研发",
+                reporting_profile={"archetype": "engineering_delivery", "audience": "owner"},
+            )
+        )
+
+        cfg_path = tmp_path / ".frago" / "config.json"
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setattr(config_manager, "CONFIG_PATH", cfg_path)
+        monkeypatch.setattr(resolver_mod, "core_installed", lambda _k: True)
+
+        cfg = Config(
+            main_agent_kernel="coreagent",
+            task_ingestion=TaskIngestionConfig(
+                enabled=True,
+                channels=[
+                    TaskIngestionChannel(
+                        name="feishu",
+                        poll_recipe="feishu_stream_messages",
+                        notify_recipe="feishu_send_message",
+                        mode="stream",
+                        tenant_trust_tier="unclassified",
+                        reply_style=None,
+                        default_employee_id="ext-helper",
+                    ),
+                    TaskIngestionChannel(
+                        name="feishu:cli_unclassified_own",
+                        poll_recipe="feishu_stream_messages",
+                        notify_recipe="feishu_send_message",
+                        mode="stream",
+                        secret_profile=None,  # omitted on purpose to also verify DEF-02 in console
+                        tenant_trust_tier="unclassified",
+                        reply_style=None,
+                        default_employee_id="internal-dev",
+                    ),
+                    TaskIngestionChannel(
+                        name="feishu:cli_override_card",
+                        poll_recipe="feishu_stream_messages",
+                        notify_recipe="feishu_send_message",
+                        mode="stream",
+                        secret_profile="cli_override_card",
+                        tenant_trust_tier="unclassified",
+                        reply_style="card",
+                        default_employee_id="ext-helper",
+                    ),
+                ],
+            ),
+        )
+        config_manager.save_config(cfg)
+
+        expected = {
+            "feishu": "chat",
+            "feishu:cli_unclassified_own": "card",
+            "feishu:cli_override_card": "card",
+        }
+
+        # 1) Runtime single source of truth + ChannelRouteResolver
+        resolver = ChannelRouteResolver()
+        for cname, exp_style in expected.items():
+            assert resolve_channel_reply_style(cname, config_path=cfg_path) == exp_style
+            assert resolver.get_channel_bindings(cname)["effective_reply_style"] == exp_style
+
+        # 2) Backend GET /api/settings/task-ingestion authoritative output
+        ing_resp = get_task_ingestion()
+        ing_dump = ing_resp.model_dump()
+        api_by_name = {c["name"]: c for c in ing_dump["channels"]}
+        for cname, exp_style in expected.items():
+            assert api_by_name[cname]["effective_reply_style"] == exp_style
+
+        # 3) Load bundled feishu_console into tmp_path (zero __pycache__ pollution)
+        tmp_recipe = tmp_path / "feishu_console_def03_test.py"
+        tmp_recipe.write_text(FEISHU_CONSOLE_RECIPE.read_text(encoding="utf-8"), encoding="utf-8")
+        monkeypatch.setitem(sys.modules, "frago_recipe", frago_recipe_mod)
+        monkeypatch.setattr(
+            frago_recipe_mod.Recipe, "main", classmethod(lambda cls, argv=None: None)
+        )
+        spec = importlib.util.spec_from_file_location("feishu_console_def03_mod", tmp_recipe)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        fake_store = SimpleNamespace(
+            read_json=lambda *_a, **_k: {},
+            write_json=lambda *_a, **_k: None,
+            path=lambda name: tmp_path / name,
+        )
+        _TestConsole = type(
+            "_TestConsole",
+            (mod.FeishuConsole,),
+            {"store": property(lambda self: fake_store)},
+        )
+        console = object.__new__(_TestConsole)
+        console.params = {}
+        console.warnings = []
+
+        # 3a) Online mode: feishu_console consumes backend GET /api/settings/task-ingestion directly
+        def _hub_online(method: str, path: str, payload: dict[str, Any] | None = None, **_k: Any) -> tuple[int, Any]:
+            if path == "/api/settings/task-ingestion" and method == "GET":
+                return 200, json.loads(json.dumps(ing_dump))
+            if path == "/api/settings/profiles":
+                return 200, {"profiles": []}
+            if path.startswith("/api/settings/recipe-secrets/"):
+                return 200, {"fields": [{"key": "app_id", "has_value": True}, {"key": "app_secret", "has_value": True}]}
+            return 200, {}
+
+        console._hub_request = _hub_online
+        console._fetch_hub_json = lambda path, **_k: _hub_online("GET", path)[1]
+        bots_online = {b["channel_name"]: b for b in console._list_feishu_bots()}
+        for cname, exp_style in expected.items():
+            assert bots_online[cname]["effective_reply_style"] == exp_style
+        # Also verify DEF-02 implicit profile derivation in console
+        assert bots_online["feishu:cli_unclassified_own"]["secret_profile"] == "cli_unclassified_own"
+
+        # 3b) Offline/stripped-payload fallback mode (no `effective_reply_style` in hub response):
+        #     console MUST reuse the same audience-aware resolver, NOT a hardcoded tier-only copy!
+        stripped_ing = json.loads(json.dumps(ing_dump))
+        for c in stripped_ing["channels"]:
+            c.pop("effective_reply_style", None)
+
+        def _hub_stripped(method: str, path: str, payload: dict[str, Any] | None = None, **_k: Any) -> tuple[int, Any]:
+            if path == "/api/settings/task-ingestion" and method == "GET":
+                return 200, json.loads(json.dumps(stripped_ing))
+            if path == "/api/settings/profiles":
+                return 200, {"profiles": []}
+            if path.startswith("/api/settings/recipe-secrets/"):
+                return 200, {"fields": [{"key": "app_id", "has_value": True}, {"key": "app_secret", "has_value": True}]}
+            return 200, {}
+
+        console._hub_request = _hub_stripped
+        console._fetch_hub_json = lambda path, **_k: _hub_stripped("GET", path)[1]
+        bots_offline = {b["channel_name"]: b for b in console._list_feishu_bots()}
+        for cname, exp_style in expected.items():
+            assert bots_offline[cname]["effective_reply_style"] == exp_style
+
+        # 4) PUT /api/settings/task-ingestion strips computed `effective_reply_style` so config.json stays clean
+        with patch("frago.recipes.lookup.validate_recipe_exists", return_value=None):
+            put_payload = TaskIngestionConfigDTO(
+                enabled=True,
+                channels=[TaskIngestionChannelDTO(**c) for c in ing_dump["channels"]],
+            )
+            put_res = asyncio.run(put_task_ingestion(put_payload))
+            assert put_res.status == "ok"
+        persisted_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for ch_raw in persisted_raw["task_ingestion"]["channels"]:
+            assert "effective_reply_style" not in ch_raw

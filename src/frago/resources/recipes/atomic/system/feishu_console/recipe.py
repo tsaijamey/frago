@@ -337,6 +337,56 @@ class FeishuConsole(Recipe):
             "messages": messages,
         }
 
+    @staticmethod
+    def _resolve_channel_secret_profile(cname: str, ch: dict[str, Any]) -> str:
+        """统一复用后端唯一真源通道槽位推导函数（DEF-02）。"""
+        try:
+            from frago.channel_outbound_guard import resolve_channel_secret_profile
+
+            prof, _allow_default = resolve_channel_secret_profile(cname, ch)
+            return prof or ""
+        except Exception:
+            prof = str(ch.get("secret_profile") or "").strip()
+            if not prof and ":" in cname:
+                suffix = cname.split(":", 1)[1].strip()
+                if suffix and suffix.lower() not in ("p2p", "group", "private", "direct", "topic", "ref"):
+                    prof = suffix
+            return prof
+
+    def _resolve_channel_effective_reply_style(self, ch: dict[str, Any]) -> str:
+        """统一消费后端唯一真源 effective_reply_style；离线/缺省时复用同一套受众感知函数（DEF-03）。"""
+        backend_style = str(ch.get("effective_reply_style") or "").strip().lower()
+        if backend_style in VALID_REPLY_STYLES:
+            return backend_style
+        raw_style = ch.get("reply_style")
+        raw_tier = ch.get("tenant_trust_tier")
+        emp_id = str(ch.get("default_employee_id") or "").strip() or None
+        try:
+            from frago.channel_outbound_guard import resolve_employee_audience
+            from frago.ontology.runtime import resolve_effective_reply_style
+
+            emp_aud = resolve_employee_audience(emp_id)
+            return resolve_effective_reply_style(
+                raw_style,
+                tenant_trust_tier=raw_tier,
+                employee_audience=emp_aud,
+            )
+        except Exception:
+            cname = str(ch.get("name") or "").strip()
+            if cname:
+                from urllib.parse import quote as _url_quote
+
+                bdata = self._fetch_hub_json(f"/api/channels/{_url_quote(cname, safe='')}/bindings")
+                if isinstance(bdata, dict):
+                    bstyle = str(bdata.get("effective_reply_style") or "").strip().lower()
+                    if bstyle in VALID_REPLY_STYLES:
+                        return bstyle
+            explicit = str(raw_style or "").strip().lower()
+            if explicit in VALID_REPLY_STYLES:
+                return explicit
+            tier = str(raw_tier or "unclassified").strip().lower()
+            return "chat" if tier == "external_client" else "card"
+
     def _list_feishu_bots(self) -> list[dict[str, Any]]:
         """列出底座全部飞书鉴权通道实例（默认 feishu + 多实例 feishu:<slug>），绝不含明文密钥。"""
         ingestion = self._fetch_hub_json("/api/settings/task-ingestion")
@@ -356,9 +406,7 @@ class FeishuConsole(Recipe):
                 or ch.get("poll_recipe") == FEISHU_STREAM_RECIPE
             ):
                 continue
-            prof = str(ch.get("secret_profile") or "").strip()
-            if not prof and cname.startswith("feishu:"):
-                prof = cname.split(":", 1)[1].strip()
+            prof = self._resolve_channel_secret_profile(cname, ch)
             cred = self._read_credentials_status(profile=prof or None)
             raw_pid = str(ch.get("default_profile_id") or "").strip()
             bmeta = bot_meta_map.get(cname) if isinstance(bot_meta_map, dict) else None
@@ -368,7 +416,7 @@ class FeishuConsole(Recipe):
                 raw_tier = "unclassified"
             raw_style = str(ch.get("reply_style") or "").strip().lower()
             explicit_style = raw_style if raw_style in VALID_REPLY_STYLES else ""
-            effective_style = explicit_style or ("chat" if raw_tier == "external_client" else "card")
+            effective_style = self._resolve_channel_effective_reply_style(ch)
             bots.append({
                 "channel_name": cname,
                 "display_name": dname,
@@ -578,7 +626,11 @@ class FeishuConsole(Recipe):
         if not (200 <= code < 300) or not isinstance(current, dict):
             return False, True
 
-        channels = [dict(c) for c in (current.get("channels") or []) if isinstance(c, dict)]
+        channels = [
+            {k: v for k, v in c.items() if k != "effective_reply_style"}
+            for c in (current.get("channels") or [])
+            if isinstance(c, dict)
+        ]
         feishu_idx = next((i for i, c in enumerate(channels) if c.get("name") == "feishu"), None)
 
         if feishu_idx is None:
@@ -1004,7 +1056,11 @@ class FeishuConsole(Recipe):
         if not (200 <= code < 300) or not isinstance(current, dict):
             raise self.fail(f"读取底座 task-ingestion 失败（HTTP {code}）")
 
-        channels = [dict(c) for c in (current.get("channels") or []) if isinstance(c, dict)]
+        channels = [
+            {k: v for k, v in c.items() if k != "effective_reply_style"}
+            for c in (current.get("channels") or [])
+            if isinstance(c, dict)
+        ]
         existing_names = {str(c.get("name") or "") for c in channels}
 
         explicit_channel = str(self.params.get("channel_name") or "").strip()
@@ -1148,7 +1204,7 @@ class FeishuConsole(Recipe):
             raise self.fail(f"读取底座 task-ingestion 失败（HTTP {code}）")
 
         channels = [
-            dict(c)
+            {k: v for k, v in c.items() if k != "effective_reply_style"}
             for c in (current.get("channels") or [])
             if isinstance(c, dict) and c.get("name") != channel_name
         ]

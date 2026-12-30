@@ -468,17 +468,19 @@ def resolve_pinned_doc_binding(
         title = str(source.get("pinned_doc_title") or "").strip()
         if not (token or url or overflow_target == "pinned_doc"):
             return None
+        from frago.channel_outbound_guard import resolve_channel_secret_profile
+
+        eff_prof, _ = resolve_channel_secret_profile(
+            str(matched_channel.get("name") or ""),
+            matched_channel,
+            explicit_secret_profile=str(source.get("secret_profile") or "").strip() or None,
+        )
         return {
             "pinned_doc_token": token,
             "pinned_doc_url": url,
             "pinned_doc_title": title,
             "overflow_target": overflow_target or ("pinned_doc" if (token or url) else "attachment"),
-            "secret_profile": str(
-                source.get("secret_profile")
-                or matched_channel.get("secret_profile")
-                or ""
-            ).strip()
-            or None,
+            "secret_profile": eff_prof,
         }
 
     bindings = matched_channel.get("bindings") or []

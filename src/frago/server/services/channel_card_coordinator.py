@@ -569,11 +569,13 @@ async def patch_card_for_item(
         if not notify_recipe:
             return None
 
+        from frago.channel_outbound_guard import resolve_channel_secret_profile
+
         rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
-        secret_profile = (
-            str(rc.get("secret_profile") or "").strip()
-            or (cfg_secret_profile or "").strip()
-            or None
+        explicit_prof = str(rc.get("secret_profile") or "").strip() or (cfg_secret_profile or "").strip() or None
+        secret_profile, allow_default_slot = resolve_channel_secret_profile(
+            channel,
+            explicit_secret_profile=explicit_prof,
         )
 
         effective_card_json = card_json
@@ -601,6 +603,7 @@ async def patch_card_for_item(
             notify_recipe,
             params=params,
             secret_profile=secret_profile,
+            allow_default_secret_profile=allow_default_slot,
         )
     except Exception:
         logger.warning(

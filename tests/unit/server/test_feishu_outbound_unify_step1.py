@@ -38,6 +38,7 @@ from frago.channel_outbound_guard import (
     enforce_recipe_outbound_guard,
     propagate_locked_tenant_env,
     resolve_caller_outbound_context,
+    resolve_channel_secret_profile,
 )
 from frago.cli.reply_command import reply_cmd
 from frago.employee.store import EmployeePostRecord, save_post
@@ -895,3 +896,501 @@ class TestMatrix6AssociatedDriftFixes:
         )
         assert ch_name == "feishu:corp:colon_bot"
         assert native_id == "oc_pa_1"
+
+
+# =============================================================================
+# 7. Round 2 Rework Adversarial Regression: DEF-01 & DEF-02
+# =============================================================================
+
+
+class TestRound2Def01CrossChatAndMutateBypassLock:
+    """DEF-01: Block all 5 reported bypass vectors + nested reply_context / action alias bypasses."""
+
+    @pytest.mark.parametrize(
+        ("env_tier", "channel_inst", "conv_key", "own_chat", "own_prof"),
+        [
+            ("external_client", "feishu", "feishu:oc_room_A", "oc_room_A", None),
+            (
+                "unclassified",
+                "feishu:cli_unclassified",
+                "feishu:cli_unclassified:oc_room_A",
+                "oc_room_A",
+                "cli_unclassified",
+            ),
+        ],
+    )
+    def test_def01_all_five_reported_attack_vectors_and_nested_bypasses_blocked(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        env_tier: str,
+        channel_inst: str,
+        conv_key: str,
+        own_chat: str,
+        own_prof: str | None,
+    ) -> None:
+        cfg_path = _write_multi_bot_config(tmp_path)
+        monkeypatch.setattr(reply_mod, "CONFIG_FILE", cfg_path)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        env = {
+            "FRAGO_SESSION_ORIGIN": "channel",
+            "FRAGO_CHANNEL": "feishu",
+            "FRAGO_CHANNEL_INSTANCE": channel_inst,
+            "FRAGO_CONV_KEY": conv_key,
+            "FRAGO_TENANT_TRUST_TIER": env_tier,
+        }
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+
+        prof_kwargs = {"secret_profile": own_prof} if own_prof else {}
+        runner = RecipeRunner()
+
+        # Vector 1: direct reply_to_message_id ONLY (no chat_id) -> BLOCKED
+        with pytest.raises(TenantOutboundLockError):
+            enforce_recipe_outbound_guard(
+                "feishu_send_message",
+                params={"reply_to_message_id": "om_in_other_room_B", "text": "cross room"},
+                env=env,
+                config_path=cfg_path,
+                **prof_kwargs,
+            )
+        with pytest.raises(RecipeValidationError):
+            runner.run(
+                "feishu_send_message",
+                params={"reply_to_message_id": "om_in_other_room_B", "text": "cross room"},
+                **prof_kwargs,
+            )
+
+        # Vector 2: direct same chat_id + foreign reply_to_message_id -> BLOCKED
+        with pytest.raises(TenantOutboundLockError):
+            enforce_recipe_outbound_guard(
+                "feishu_send_message",
+                params={
+                    "chat_id": own_chat,
+                    "reply_to_message_id": "om_in_other_room_B",
+                    "text": "cross room with same chat_id",
+                },
+                env=env,
+                config_path=cfg_path,
+                **prof_kwargs,
+            )
+        with pytest.raises(RecipeValidationError):
+            runner.run(
+                "feishu_send_message",
+                params={
+                    "chat_id": own_chat,
+                    "reply_to_message_id": "om_in_other_room_B",
+                    "text": "cross room with same chat_id",
+                },
+                **prof_kwargs,
+            )
+
+        # Vector 3: direct mode="recall" (+ legacy alias action="recall" / uppercase) -> BLOCKED
+        for recall_params in (
+            {"mode": "recall", "message_id": "om_in_other_room_B"},
+            {"action": "recall", "message_id": "om_in_other_room_B"},
+            {"mode": "RECALL", "message_id": "om_in_other_room_B"},
+            {"chat_id": own_chat, "mode": "recall", "message_id": "om_in_other_room_B"},
+        ):
+            with pytest.raises(TenantOutboundLockError):
+                enforce_recipe_outbound_guard(
+                    "feishu_send_message",
+                    params=recall_params,
+                    env=env,
+                    config_path=cfg_path,
+                    **prof_kwargs,
+                )
+
+        # Vector 4: direct mode="patch_card" (+ legacy alias action="patch_card") -> BLOCKED
+        for patch_params in (
+            {"mode": "patch_card", "message_id": "om_in_other_room_B", "text": "tamper"},
+            {"action": "patch_card", "message_id": "om_in_other_room_B", "text": "tamper"},
+            {"chat_id": own_chat, "mode": "patch_card", "message_id": "om_in_other_room_B", "text": "tamper"},
+        ):
+            with pytest.raises(TenantOutboundLockError):
+                enforce_recipe_outbound_guard(
+                    "feishu_send_message",
+                    params=patch_params,
+                    env=env,
+                    config_path=cfg_path,
+                    **prof_kwargs,
+                )
+
+        # Vector 5 + 6: legacy `frago reply --channel <own> --params ...` with foreign reply_to / recall / patch_card -> BLOCKED
+        mock_runner = MagicMock()
+        mock_runner.run.return_value = {"success": True}
+        cli = CliRunner()
+        for bad_legacy_params in (
+            {"chat_id": own_chat, "reply_to_message_id": "om_in_other_room_B", "text": "cross room"},
+            {"reply_to_message_id": "om_in_other_room_B", "text": "cross room only"},
+            {"mode": "recall", "message_id": "om_in_other_room_B"},
+            {"mode": "patch_card", "message_id": "om_in_other_room_B", "text": "tamper"},
+            {"action": "patch_card", "message_id": "om_in_other_room_B", "text": "tamper"},
+            {"chat_id": own_chat, "reply_context": {"reply_to_message_id": "om_in_other_room_B"}, "text": "nested"},
+            {"chat_id": own_chat, "reply_context": {"message_id": "om_in_other_room_B"}, "text": "nested mid"},
+            {"chat_id": own_chat, "reply_context": {"mode": "recall", "message_id": "om_in_other_room_B"}},
+            {"chat_id": own_chat, "reply_context": {"receive_id": "oc_room_B", "receive_id_type": "chat_id"}, "text": "nested rid"},
+            {"chat_id": own_chat, "reply_context": json.dumps({"chat_id": "oc_room_B", "reply_to_message_id": "om_in_other_room_B"}), "text": "str rc"},
+            {"chat_id": own_chat, "email": "other@example.com", "text": "email target"},
+        ):
+            with patch("frago.recipes.RecipeRunner", return_value=mock_runner):
+                res = cli.invoke(
+                    reply_cmd,
+                    ["--channel", channel_inst, "--params", json.dumps(bad_legacy_params)],
+                )
+            assert res.exit_code != 0, f"Expected block for {bad_legacy_params}, got output: {res.output}"
+            mock_runner.run.assert_not_called()
+
+        # Vector 7: nested reply_context & extra target keys on direct recipe entrypoint -> BLOCKED
+        for bad_direct_params in (
+            {"chat_id": own_chat, "reply_context": {"reply_to_message_id": "om_in_other_room_B"}, "text": "nested"},
+            {"chat_id": own_chat, "reply_context": {"message_id": "om_in_other_room_B"}, "text": "nested mid"},
+            {"chat_id": own_chat, "reply_context": {"mode": "patch_card"}, "text": "nested mode"},
+            {"chat_id": own_chat, "reply_context": {"receive_id": "oc_room_B"}, "text": "nested rid"},
+            {"chat_id": own_chat, "reply_context": "{invalid-json", "text": "malformed rc"},
+            {"chat_id": own_chat, "user_id": "u_other", "text": "user_id bypass"},
+            {"chat_id": own_chat, "chat_ids": ["oc_room_B"], "text": "batch bypass"},
+        ):
+            with pytest.raises(TenantOutboundLockError):
+                enforce_recipe_outbound_guard(
+                    "feishu_send_message",
+                    params=bad_direct_params,
+                    env=env,
+                    config_path=cfg_path,
+                    **prof_kwargs,
+                )
+
+    def test_def01_verified_in_session_quote_allowed_while_foreign_reply_to_and_mutate_blocked(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg_path = _write_multi_bot_config(tmp_path)
+        db_path = tmp_path / "sessions.db"
+        monkeypatch.setenv("FRAGO_SESSION_DB_PATH", str(db_path))
+        store = SessionOntologyStore(db_path)
+        store.upsert_channel_conversation(
+            {
+                "conv_key": "feishu:oc_room_A",
+                "channel_id": "feishu",
+                "chat_id": "oc_room_A",
+                "active_session_id": "core_locked_a",
+                "outbound_channel": "feishu",
+                "outbound_reply_context_json": json.dumps(
+                    {
+                        "chat_id": "oc_room_A",
+                        "message_id": "om_bound_in_room_A",
+                    }
+                ),
+                "outbound_employee_id": "client-custom-assistant",
+            }
+        )
+        monkeypatch.setattr("frago.session.store.get_default_session_store", lambda: store)
+
+        env = {
+            "FRAGO_SESSION_ORIGIN": "channel",
+            "FRAGO_CHANNEL": "feishu",
+            "FRAGO_CHANNEL_INSTANCE": "feishu",
+            "FRAGO_CONV_KEY": "feishu:oc_room_A",
+            "FRAGO_TENANT_TRUST_TIER": "external_client",
+        }
+
+        # 1) Authoritative in-session `--quote` via handle_channel_reply succeeds with bound inbound id
+        mock_runner = MagicMock()
+        mock_runner.run.return_value = {"success": True, "data": {"message_id": "om_reply_ok"}}
+        with patch("frago.recipes.RecipeRunner", return_value=mock_runner):
+            code, out = asyncio.run(
+                handle_channel_reply(
+                    {
+                        "text": "收到，正在处理",
+                        "scope": "in_session",
+                        "quote": True,
+                        "caller_context": env,
+                    },
+                    config_path=cfg_path,
+                )
+            )
+        assert code == 200, out
+        assert out["reply_to_message_id"] == "om_bound_in_room_A"
+        assert mock_runner.run.call_args.kwargs["params"]["reply_to_message_id"] == "om_bound_in_room_A"
+
+        # 2) Attempt to spoof `--quote` by injecting foreign reply_context.message_id -> 403 BLOCKED
+        mock_runner.reset_mock()
+        with patch("frago.recipes.RecipeRunner", return_value=mock_runner):
+            code_spoof, out_spoof = asyncio.run(
+                handle_channel_reply(
+                    {
+                        "text": "尝试篡改引用",
+                        "scope": "in_session",
+                        "quote": True,
+                        "params": {"reply_context": {"message_id": "om_in_other_room_B"}},
+                        "caller_context": env,
+                    },
+                    config_path=cfg_path,
+                )
+            )
+        assert code_spoof == 403
+        assert out_spoof["error_code"] == "TENANT_OUTBOUND_LOCKED"
+        mock_runner.run.assert_not_called()
+
+        # 3) Direct call with exact persisted bound inbound message_id is allowed
+        enforce_recipe_outbound_guard(
+            "feishu_send_message",
+            params={
+                "chat_id": "oc_room_A",
+                "reply_to_message_id": "om_bound_in_room_A",
+                "text": "合法精确引用",
+            },
+            allow_default_secret_profile=True,
+            env=env,
+            config_path=cfg_path,
+        )
+
+        # 4) Direct call with ANY other reply_to_message_id is BLOCKED
+        with pytest.raises(TenantOutboundLockError):
+            enforce_recipe_outbound_guard(
+                "feishu_send_message",
+                params={
+                    "chat_id": "oc_room_A",
+                    "reply_to_message_id": "om_in_other_room_B",
+                    "text": "跨群引用",
+                },
+                allow_default_secret_profile=True,
+                env=env,
+                config_path=cfg_path,
+            )
+
+        # 5) Even matching message_id MUST NOT allow recall or patch_card in locked session
+        for bad_mode in ("recall", "patch_card"):
+            with pytest.raises(TenantOutboundLockError):
+                enforce_recipe_outbound_guard(
+                    "feishu_send_message",
+                    params={"mode": bad_mode, "message_id": "om_bound_in_room_A"},
+                    allow_default_secret_profile=True,
+                    env=env,
+                    config_path=cfg_path,
+                )
+
+
+class TestRound2Def02UnifiedChannelSecretProfileDerivation:
+    """DEF-02: Single-source-of-truth channel slot derivation & zero silent default fallback."""
+
+    def test_def02_resolve_channel_secret_profile_truth_table(self) -> None:
+        # Bare unprefixed channel without secret_profile -> ONLY case allowing default slot
+        assert resolve_channel_secret_profile("feishu", {"name": "feishu"}) == (None, True)
+        assert resolve_channel_secret_profile("feishu", {"name": "feishu", "secret_profile": None}) == (None, True)
+        # Bare channel with explicit secret_profile -> uses explicit, disallows default slot
+        assert resolve_channel_secret_profile("feishu", {"name": "feishu", "secret_profile": "main_slot"}) == (
+            "main_slot",
+            False,
+        )
+        # Multi-bot `feishu:<slug>` with omitted secret_profile -> derives `<slug>`, NEVER allows default slot
+        assert resolve_channel_secret_profile(
+            "feishu:cli_implicit_owner", {"name": "feishu:cli_implicit_owner"}
+        ) == ("cli_implicit_owner", False)
+        assert resolve_channel_secret_profile(
+            "feishu:corp:colon_bot", {"name": "feishu:corp:colon_bot"}
+        ) == ("corp:colon_bot", False)
+        # Explicit secret_profile overrides suffix
+        assert resolve_channel_secret_profile(
+            "feishu:cli_custom", {"name": "feishu:cli_custom", "secret_profile": "explicit_slot"}
+        ) == ("explicit_slot", False)
+        # Malformed or non-instance colon names MUST NOT allow default slot fallback
+        assert resolve_channel_secret_profile("feishu:") == (None, False)
+        assert resolve_channel_secret_profile("feishu:group") == (None, False)
+        assert resolve_channel_secret_profile("feishu:p2p") == (None, False)
+        assert resolve_channel_secret_profile("feishu:ref:om_1") == (None, False)
+        assert resolve_channel_secret_profile("") == (None, False)
+
+    def test_def02_omitted_secret_profile_multibot_owner_no_fallback_and_ext_no_false_403(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg_path = tmp_path / ".frago" / "config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "task_ingestion": {
+                        "enabled": True,
+                        "channels": [
+                            {
+                                "name": "feishu",
+                                "poll_recipe": "feishu_stream_messages",
+                                "notify_recipe": "feishu_send_message",
+                                "mode": "stream",
+                                "tenant_trust_tier": "owner_internal",
+                            },
+                            {
+                                "name": "feishu:cli_implicit_owner",
+                                "poll_recipe": "feishu_stream_messages",
+                                "notify_recipe": "feishu_send_message",
+                                "mode": "stream",
+                                "tenant_trust_tier": "owner_internal",
+                                # secret_profile intentionally omitted
+                            },
+                            {
+                                "name": "feishu:cli_implicit_ext",
+                                "poll_recipe": "feishu_stream_messages",
+                                "notify_recipe": "feishu_send_message",
+                                "mode": "stream",
+                                "tenant_trust_tier": "external_client",
+                                # secret_profile intentionally omitted
+                            },
+                        ],
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setattr("frago.server.services.task_lifecycle.CONFIG_FILE", cfg_path)
+
+        recorded_calls: list[dict[str, Any]] = []
+
+        class _SpyRunner:
+            def run(
+                self,
+                name: str,
+                *,
+                params: dict[str, Any] | None = None,
+                secret_profile: str | None = None,
+                readable_files: Any = None,
+                allow_default_secret_profile: bool = False,
+            ) -> dict[str, Any]:
+                recorded_calls.append(
+                    {
+                        "name": name,
+                        "params": dict(params or {}),
+                        "secret_profile": secret_profile,
+                        "allow_default_secret_profile": allow_default_secret_profile,
+                    }
+                )
+                return {"success": True, "data": {"message_id": f"om_{len(recorded_calls)}"}}
+
+        # 1) owner_internal `feishu:cli_implicit_owner`: derives `cli_implicit_owner`, allow_default=False (ZERO fallback!)
+        with patch("frago.recipes.RecipeRunner", return_value=_SpyRunner()):
+            code_own, out_own = asyncio.run(
+                handle_channel_reply(
+                    {
+                        "text": "内部机器人隐式槽位回复",
+                        "scope": "in_session",
+                        "caller_context": {
+                            "FRAGO_SESSION_ORIGIN": "channel",
+                            "FRAGO_CHANNEL": "feishu",
+                            "FRAGO_CHANNEL_INSTANCE": "feishu:cli_implicit_owner",
+                            "FRAGO_CONV_KEY": "feishu:cli_implicit_owner:oc_own_1",
+                            "FRAGO_TENANT_TRUST_TIER": "owner_internal",
+                        },
+                    },
+                    config_path=cfg_path,
+                )
+            )
+        assert code_own == 200, out_own
+        assert out_own["secret_profile"] == "cli_implicit_owner"
+        assert recorded_calls[-1]["secret_profile"] == "cli_implicit_owner"
+        assert recorded_calls[-1]["allow_default_secret_profile"] is False
+
+        # 2) external_client `feishu:cli_implicit_ext`: in-session zero-param reply SUCCEEDS (no false 403!)
+        with patch("frago.recipes.RecipeRunner", return_value=_SpyRunner()):
+            code_ext, out_ext = asyncio.run(
+                handle_channel_reply(
+                    {
+                        "text": "外部客户同会话合法回复",
+                        "scope": "in_session",
+                        "caller_context": {
+                            "FRAGO_SESSION_ORIGIN": "channel",
+                            "FRAGO_CHANNEL": "feishu",
+                            "FRAGO_CHANNEL_INSTANCE": "feishu:cli_implicit_ext",
+                            "FRAGO_CONV_KEY": "feishu:cli_implicit_ext:oc_ext_1",
+                            "FRAGO_TENANT_TRUST_TIER": "external_client",
+                        },
+                    },
+                    config_path=cfg_path,
+                )
+            )
+        assert code_ext == 200, out_ext
+        assert out_ext["secret_profile"] == "cli_implicit_ext"
+        assert recorded_calls[-1]["secret_profile"] == "cli_implicit_ext"
+        assert recorded_calls[-1]["allow_default_secret_profile"] is False
+        assert recorded_calls[-1]["params"]["chat_id"] == "oc_ext_1"
+
+        # 3) external_client `feishu:cli_implicit_ext`: cross-slot attempt BLOCKED with 403
+        before_cnt = len(recorded_calls)
+        with patch("frago.recipes.RecipeRunner", return_value=_SpyRunner()):
+            code_cross, out_cross = asyncio.run(
+                handle_channel_reply(
+                    {
+                        "text": "尝试串号",
+                        "scope": "cross_context",
+                        "channel": "feishu:cli_implicit_owner",
+                        "chat_id": "oc_own_1",
+                        "caller_context": {
+                            "FRAGO_SESSION_ORIGIN": "channel",
+                            "FRAGO_CHANNEL": "feishu",
+                            "FRAGO_CHANNEL_INSTANCE": "feishu:cli_implicit_ext",
+                            "FRAGO_CONV_KEY": "feishu:cli_implicit_ext:oc_ext_1",
+                            "FRAGO_TENANT_TRUST_TIER": "external_client",
+                        },
+                    },
+                    config_path=cfg_path,
+                )
+            )
+        assert code_cross == 403
+        assert out_cross["error_code"] == "TENANT_OUTBOUND_LOCKED"
+        assert len(recorded_calls) == before_cnt
+
+        # 4) TaskLifecycle.deliver also derives `<slug>` and enforces allow_default_secret_profile=False
+        from frago.server.services.task_lifecycle import TaskLifecycle
+
+        lifecycle = TaskLifecycle()
+        assert lifecycle._read_channel_delivery_from_config("feishu:cli_implicit_owner") == (
+            "feishu_send_message",
+            "cli_implicit_owner",
+        )
+        assert lifecycle._read_channel_delivery_from_config("feishu:cli_implicit_ext") == (
+            "feishu_send_message",
+            "cli_implicit_ext",
+        )
+        assert lifecycle._read_channel_delivery_from_config("feishu") == (
+            "feishu_send_message",
+            None,
+        )
+
+        with patch("frago.recipes.runner.RecipeRunner", return_value=_SpyRunner()):
+            r_lc_own = lifecycle.deliver(
+                "feishu:cli_implicit_owner",
+                {"text": "lifecycle owner"},
+                reply_context={"chat_id": "oc_own_1"},
+            )
+            assert r_lc_own["status"] == "ok"
+            assert recorded_calls[-1]["secret_profile"] == "cli_implicit_owner"
+            assert recorded_calls[-1]["allow_default_secret_profile"] is False
+
+            r_lc_bare = lifecycle.deliver(
+                "feishu",
+                {"text": "lifecycle bare default"},
+                reply_context={"chat_id": "oc_default_1"},
+            )
+            assert r_lc_bare["status"] == "ok"
+            assert recorded_calls[-1]["secret_profile"] is None
+            assert recorded_calls[-1]["allow_default_secret_profile"] is True
+
+        # 5) Scheduler & FeishuPool share the exact same derivation
+        from frago.server.services.ingestion.feishu_pool import FeishuMultiStreamManager
+        from frago.server.services.ingestion.scheduler import ChannelConfig, IngestionScheduler
+
+        implicit_ch_cfg = ChannelConfig(
+            name="feishu:cli_implicit_owner",
+            poll_recipe="feishu_stream_messages",
+            notify_recipe="feishu_send_message",
+            mode="stream",
+            secret_profile=None,
+        )
+        poll_params, poll_prof = IngestionScheduler._channel_recipe_params(implicit_ch_cfg)
+        assert poll_prof == "cli_implicit_owner"
+        assert poll_params["secret_profile"] == "cli_implicit_owner"
+        assert FeishuMultiStreamManager._channel_signature(implicit_ch_cfg)[3] == "cli_implicit_owner"

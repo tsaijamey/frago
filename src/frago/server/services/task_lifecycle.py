@@ -205,7 +205,9 @@ class TaskLifecycle:
         channels = (raw.get("task_ingestion") or {}).get("channels") or []
         for ch in channels:
             if ch.get("name") == channel:
-                prof = (ch.get("secret_profile") or "").strip() or None
+                from frago.channel_outbound_guard import resolve_channel_secret_profile
+
+                prof, _allow_default = resolve_channel_secret_profile(channel, ch)
                 return ch.get("notify_recipe"), prof
         return None, None
 
@@ -242,8 +244,8 @@ class TaskLifecycle:
                 kwargs["secret_profile"] = secret_profile
             if readable_files and (has_varkw or "readable_files" in sig.parameters):
                 kwargs["readable_files"] = list(readable_files)
-            if allow_default_secret_profile and "allow_default_secret_profile" in sig.parameters:
-                kwargs["allow_default_secret_profile"] = True
+            if "allow_default_secret_profile" in sig.parameters:
+                kwargs["allow_default_secret_profile"] = bool(allow_default_secret_profile)
         except (TypeError, ValueError):
             kwargs["secret_profile"] = secret_profile
             if readable_files:
@@ -351,9 +353,15 @@ class TaskLifecycle:
                     "sent_attachments": [],
                     "failed_attachments": [],
                 }
-            # Authoritative channel delivery resolved `channel` from config.json:
-            # only permit unprefixed default secret slot when this configured channel explicitly uses it.
-            allow_default_slot = secret_profile is None
+            # Authoritative channel slot resolution (DEF-02 single source of truth):
+            # multi-instance `feishu:<slug>` MUST derive `<slug>` and NEVER allow default-slot fallback;
+            # only bare unprefixed channels without `:` (e.g. `feishu`) and without secret_profile allow default slot.
+            from frago.channel_outbound_guard import resolve_channel_secret_profile
+
+            secret_profile, allow_default_slot = resolve_channel_secret_profile(
+                channel,
+                explicit_secret_profile=secret_profile,
+            )
 
             from frago.recipes.attachment_security import validate_controlled_file_path
             from frago.recipes.exceptions import RecipeValidationError

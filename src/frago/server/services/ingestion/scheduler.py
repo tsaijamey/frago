@@ -266,7 +266,12 @@ class IngestionScheduler:
                     continue
                 if ch.poll_recipe != target and ch.notify_recipe != target:
                     continue
-                ch_profile = (ch.secret_profile or "").strip()
+                from frago.channel_outbound_guard import resolve_channel_secret_profile
+
+                resolved_ch_profile, _ = resolve_channel_secret_profile(
+                    ch.name, explicit_secret_profile=ch.secret_profile
+                )
+                ch_profile = resolved_ch_profile or ""
                 if target_profile is not None and ch_profile != target_profile:
                     continue
                 if self._uses_feishu_pool(ch) and self._feishu_pool is not None:
@@ -321,8 +326,12 @@ class IngestionScheduler:
     @staticmethod
     def _channel_recipe_params(ch: ChannelConfig) -> tuple[dict[str, Any], str | None]:
         """Build recipe params and normalized secret_profile for a channel instance."""
+        from frago.channel_outbound_guard import resolve_channel_secret_profile
+
         params: dict[str, Any] = {"notify_recipe": ch.notify_recipe}
-        profile = (ch.secret_profile or "").strip() or None
+        profile, _allow_default = resolve_channel_secret_profile(
+            ch.name, explicit_secret_profile=ch.secret_profile
+        )
         if profile:
             params["secret_profile"] = profile
         return params, profile
@@ -398,9 +407,14 @@ class IngestionScheduler:
             classify as thread_classify,
         )
 
+        from frago.channel_outbound_guard import resolve_channel_secret_profile
+
         reply_ctx = dict(msg.get("reply_context") or {})
-        if getattr(ch, "secret_profile", None) and not reply_ctx.get("secret_profile"):
-            reply_ctx["secret_profile"] = str(ch.secret_profile).strip()
+        eff_profile, _ = resolve_channel_secret_profile(
+            ch.name, explicit_secret_profile=getattr(ch, "secret_profile", None)
+        )
+        if eff_profile and not reply_ctx.get("secret_profile"):
+            reply_ctx["secret_profile"] = eff_profile
         sender = reply_ctx.get("sender_id") or reply_ctx.get("sender") or ""
         classify_result = thread_classify(
             channel=ch.name,

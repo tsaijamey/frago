@@ -209,6 +209,49 @@ def _extract_channel_secret_profile(ch_dict: Mapping[str, Any] | None) -> str | 
     return prof or None
 
 
+def resolve_channel_secret_profile(
+    channel_name: str | None,
+    ch_dict: Mapping[str, Any] | None = None,
+    *,
+    explicit_secret_profile: str | None = None,
+) -> tuple[str | None, bool]:
+    """Single source of truth for channel ``(secret_profile, allow_default_slot)`` resolution.
+
+    Rules (PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1 / DEF-02):
+    1. Explicit ``secret_profile`` (via argument or ``ch_dict['secret_profile']``) always wins,
+       and ``allow_default_slot`` is ``False``.
+    2. For multi-instance channel names carrying a ``:`` suffix (e.g. ``feishu:<slug>`` or
+       ``feishu:corp:bot``), omit-field derivation deterministically extracts ``<slug>`` (excluding
+       non-instance literals like ``group`` / ``p2p`` / ``ref``), and ``allow_default_slot`` is
+       ALWAYS ``False`` — NEVER silently fall back to the unprefixed default slot.
+    3. ``allow_default_slot`` is ``True`` ONLY when ``channel_name`` is a non-empty bare channel
+       name without ``:`` (e.g. ``"feishu"``) AND no ``secret_profile`` is configured.
+    """
+    clean_name = str(
+        channel_name
+        or (ch_dict.get("name") if isinstance(ch_dict, Mapping) else "")
+        or ""
+    ).strip()
+    explicit = str(explicit_secret_profile or "").strip()
+    if not explicit:
+        explicit = _extract_channel_secret_profile(ch_dict) or ""
+    if explicit:
+        return explicit, False
+
+    if not clean_name:
+        return None, False
+
+    if ":" in clean_name:
+        suffix = clean_name.split(":", 1)[1].strip()
+        low = suffix.lower()
+        if suffix and low not in _EXPLICIT_CHAT_TYPES and low != "ref" and not low.startswith("ref:"):
+            return suffix, False
+        # Multi-instance syntax without a derivable profile MUST NOT fall back to default slot.
+        return None, False
+
+    return None, True
+
+
 @dataclass(frozen=True)
 class CallerOutboundContext:
     """Resolved outbound security & routing snapshot for the current caller."""
@@ -229,6 +272,7 @@ class CallerOutboundContext:
     source_sender_id: str
     source_employee_id: str | None
     persisted_reply_context: dict[str, Any]
+    source_message_id: str = ""
 
 
 def resolve_caller_outbound_context(
@@ -355,27 +399,24 @@ def resolve_caller_outbound_context(
         effective_tier = "owner_internal"
         is_locked = False
 
-    # Resolve source secret_profile
-    source_secret_profile: str | None = None
-    if matched_ch is not None:
-        source_secret_profile = _extract_channel_secret_profile(matched_ch)
+    # Resolve source secret_profile via single-source-of-truth channel slot resolver
+    source_secret_profile, _allow_default_slot = resolve_channel_secret_profile(
+        source_channel,
+        matched_ch,
+    )
     if source_secret_profile is None:
         p_prof = str(persisted_ctx.get("secret_profile") or "").strip()
         if p_prof:
             source_secret_profile = p_prof
-    if source_secret_profile is None and ":" in source_channel:
-        # Multi-bot channel name `feishu:<profile>` when config wasn't loaded
-        suffix = source_channel.split(":", 1)[1].strip()
-        if suffix and suffix.lower() not in _EXPLICIT_CHAT_TYPES:
-            source_secret_profile = suffix
 
-    # Resolve bound source target identifiers
+    # Resolve bound source target identifiers (strictly from authoritative persisted/conv context)
     source_chat_id = str(persisted_ctx.get("chat_id") or "").strip()
     source_open_id = str(persisted_ctx.get("open_id") or "").strip()
     source_channel_id = str(persisted_ctx.get("channel_id") or "").strip()
     source_sender_id = str(
         persisted_ctx.get("sender_id") or persisted_ctx.get("sender") or ""
     ).strip()
+    source_message_id = str(persisted_ctx.get("message_id") or "").strip()
 
     if derived_target:
         if channel_family in {"feishu", "wechat", ""}:
@@ -407,6 +448,7 @@ def resolve_caller_outbound_context(
         source_sender_id=source_sender_id,
         source_employee_id=eff_emp_id,
         persisted_reply_context=persisted_ctx,
+        source_message_id=source_message_id,
     )
 
 
@@ -499,25 +541,71 @@ def is_multi_bot_environment_for_recipe(
     return False
 
 
+def _parse_nested_reply_context(
+    params: Mapping[str, Any] | None,
+    *,
+    strict: bool = False,
+) -> Mapping[str, Any]:
+    if not isinstance(params, Mapping):
+        return {}
+    raw_rc = params.get("reply_context")
+    if raw_rc is None:
+        return {}
+    if isinstance(raw_rc, Mapping):
+        return raw_rc
+    if isinstance(raw_rc, str):
+        text = raw_rc.strip()
+        if not text:
+            return {}
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise TenantOutboundLockError(
+                    "受限会话禁止传入不可解析的 reply_context 字符串，已按 Fail-Closed 拦截。"
+                ) from exc
+            return {}
+        if isinstance(decoded, Mapping):
+            return decoded
+        if strict:
+            raise TenantOutboundLockError(
+                "受限会话的 reply_context 必须为 JSON 对象，已按 Fail-Closed 拦截。"
+            )
+        return {}
+    if strict:
+        raise TenantOutboundLockError(
+            "受限会话的 reply_context 类型非法，已按 Fail-Closed 拦截。"
+        )
+    return {}
+
+
 def _extract_requested_profiles(
     *,
     secret_profile: str | None = None,
     params: Mapping[str, Any] | None = None,
 ) -> list[str]:
+    rc = _parse_nested_reply_context(params, strict=False)
     vals: list[str] = []
     for raw in (
         secret_profile,
         (params or {}).get("secret_profile") if isinstance(params, Mapping) else None,
-        (
-            ((params or {}).get("reply_context") or {}).get("secret_profile")
-            if isinstance(params, Mapping) and isinstance(params.get("reply_context"), Mapping)
-            else None
-        ),
+        rc.get("secret_profile"),
     ):
         s = str(raw or "").strip()
         if s and s not in vals:
             vals.append(s)
     return vals
+
+
+_LOCKED_DISALLOWED_EXTRA_TARGET_KEYS: tuple[str, ...] = (
+    "email",
+    "user_id",
+    "union_id",
+    "chat_ids",
+    "open_ids",
+    "receive_ids",
+    "targets",
+)
 
 
 def _validate_locked_targets(
@@ -526,9 +614,14 @@ def _validate_locked_targets(
     *,
     explicit_chat_id: str | None = None,
     allow_empty_target: bool = False,
+    authoritative_message_id: str | None = None,
+    is_send_operation: bool = True,
 ) -> None:
     p = params if isinstance(params, Mapping) else {}
-    rc = p.get("reply_context") if isinstance(p.get("reply_context"), Mapping) else {}
+    rc = _parse_nested_reply_context(p, strict=True)
+    effective_auth_msg_id = str(
+        authoritative_message_id or ctx.source_message_id or ""
+    ).strip()
 
     has_any_source_target = bool(
         ctx.source_chat_id
@@ -541,6 +634,50 @@ def _validate_locked_targets(
             f"租户信任分级为 '{ctx.effective_tier}'（仅允许回复当前来源会话），"
             "但当前上下文无法唯一解析来源会话目标，按 Fail-Closed 拒绝外发。"
         )
+
+    # DEF-01: Physically block non-send modes/actions (recall, patch_card, etc.) in locked sessions.
+    # Both `mode` and its legacy alias `action` (plus nested reply_context variants) are inspected.
+    if is_send_operation:
+        for field_name, raw_val in (
+            ("mode", p.get("mode")),
+            ("action", p.get("action")),
+            ("reply_context.mode", rc.get("mode")),
+            ("reply_context.action", rc.get("action")),
+        ):
+            val = str(raw_val or "").strip().lower()
+            if val and val != "send":
+                raise TenantOutboundLockError(
+                    f"租户信任分级为 '{ctx.effective_tier}'（仅允许回复当前来源会话），"
+                    f"物理禁止通过 {field_name}={val!r} 执行撤回/篡改卡片或非发送操作。"
+                )
+
+        # DEF-01: Block unverified `reply_to_message_id` (Feishu message.reply ignores chat_id and
+        # delivers directly to the target message's room!) across top-level & nested reply_context.
+        for field_name, raw_rtm in (
+            ("reply_to_message_id", p.get("reply_to_message_id")),
+            ("reply_context.reply_to_message_id", rc.get("reply_to_message_id")),
+        ):
+            rtm = str(raw_rtm or "").strip()
+            if rtm:
+                if not effective_auth_msg_id or rtm != effective_auth_msg_id:
+                    raise TenantOutboundLockError(
+                        f"租户信任分级为 '{ctx.effective_tier}'（仅允许回复当前来源会话），"
+                        f"禁止传入未经当前权威来源信封核验的 {field_name}={rtm!r}；"
+                        "如需引用当前入站消息，请使用 `frago reply --quote`。"
+                    )
+
+        # DEF-01: Block unverified `message_id` (used by recall/patch_card or reply_context quote spoofing).
+        for field_name, raw_mid in (
+            ("message_id", p.get("message_id")),
+            ("reply_context.message_id", rc.get("message_id")),
+        ):
+            mid = str(raw_mid or "").strip()
+            if mid:
+                if not effective_auth_msg_id or mid != effective_auth_msg_id:
+                    raise TenantOutboundLockError(
+                        f"租户信任分级为 '{ctx.effective_tier}'（仅允许回复当前来源会话），"
+                        f"禁止传入未经当前权威来源信封核验的 {field_name}={mid!r}。"
+                    )
 
     # Check chat_id targets
     for raw_cid in (explicit_chat_id, p.get("chat_id"), rc.get("chat_id")):
@@ -563,24 +700,25 @@ def _validate_locked_targets(
                     f"禁止向跨用户目标 open_id={oid!r} 发信。"
                 )
 
-    # Check receive_id / receive_id_type
-    raw_rid = str(p.get("receive_id") or "").strip()
-    if raw_rid:
-        rid_type = str(p.get("receive_id_type") or "chat_id").strip().lower()
-        if rid_type == "chat_id":
-            if not ctx.source_chat_id or raw_rid != ctx.source_chat_id:
+    # Check receive_id / receive_id_type (top-level AND nested reply_context)
+    for container_name, container in (("params", p), ("reply_context", rc)):
+        raw_rid = str(container.get("receive_id") or "").strip()
+        if raw_rid:
+            rid_type = str(container.get("receive_id_type") or p.get("receive_id_type") or "chat_id").strip().lower()
+            if rid_type == "chat_id":
+                if not ctx.source_chat_id or raw_rid != ctx.source_chat_id:
+                    raise TenantOutboundLockError(
+                        f"租户信任分级为 '{ctx.effective_tier}'，禁止向跨会话目标 {container_name}.receive_id={raw_rid!r} 发信。"
+                    )
+            elif rid_type == "open_id":
+                if not ctx.source_open_id or raw_rid != ctx.source_open_id:
+                    raise TenantOutboundLockError(
+                        f"租户信任分级为 '{ctx.effective_tier}'，禁止向跨用户目标 {container_name}.receive_id={raw_rid!r} 发信。"
+                    )
+            else:
                 raise TenantOutboundLockError(
-                    f"租户信任分级为 '{ctx.effective_tier}'，禁止向跨会话目标 receive_id={raw_rid!r} 发信。"
+                    f"租户信任分级为 '{ctx.effective_tier}'，禁止使用跨目标类型 receive_id_type={rid_type!r} 发信。"
                 )
-        elif rid_type == "open_id":
-            if not ctx.source_open_id or raw_rid != ctx.source_open_id:
-                raise TenantOutboundLockError(
-                    f"租户信任分级为 '{ctx.effective_tier}'，禁止向跨用户目标 receive_id={raw_rid!r} 发信。"
-                )
-        else:
-            raise TenantOutboundLockError(
-                f"租户信任分级为 '{ctx.effective_tier}'，禁止使用跨目标类型 receive_id_type={rid_type!r} 发信。"
-            )
 
     # Check Slack channel_id / Email sender_id
     for raw_sc in (p.get("channel_id"), rc.get("channel_id")):
@@ -596,6 +734,16 @@ def _validate_locked_targets(
                 f"租户信任分级为 '{ctx.effective_tier}'，禁止向跨发件人目标 sender_id={sd!r} 发信。"
             )
 
+    # Block extra cross-user/batch target fields (email, user_id, union_id, chat_ids, etc.)
+    for extra_key in _LOCKED_DISALLOWED_EXTRA_TARGET_KEYS:
+        for container_name, container in (("params", p), ("reply_context", rc)):
+            extra_val = container.get(extra_key)
+            if extra_val is not None and str(extra_val).strip() and extra_val != []:
+                raise TenantOutboundLockError(
+                    f"租户信任分级为 '{ctx.effective_tier}'（仅允许回复当前来源会话），"
+                    f"禁止通过 {container_name}.{extra_key} 指定外部或批量目标。"
+                )
+
 
 def enforce_channel_reply_guard(
     ctx: CallerOutboundContext,
@@ -607,6 +755,7 @@ def enforce_channel_reply_guard(
     params: Mapping[str, Any] | None = None,
     explicit_chat_id: str | None = None,
     allow_default_secret_profile: bool = False,
+    authoritative_message_id: str | None = None,
     config_path: Path | None = None,
     secrets_path: Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -658,8 +807,14 @@ def enforce_channel_reply_guard(
                 f"与当前来源槽位 {src_prof or '<default>'} 不一致，已拦截。"
             )
 
-        # Target chat/user MUST match bound source target
-        _validate_locked_targets(ctx, params, explicit_chat_id=explicit_chat_id)
+        # Target chat/user/message_id/reply_to_message_id/mode MUST match bound source
+        _validate_locked_targets(
+            ctx,
+            params,
+            explicit_chat_id=explicit_chat_id,
+            authoritative_message_id=authoritative_message_id,
+            is_send_operation=True,
+        )
 
     # Even in non-locked (owner_internal / local) mode, reject conflicting secret_profile
     clean_target_prof = (target_secret_profile or "").strip() or None
@@ -749,12 +904,22 @@ def enforce_recipe_outbound_guard(
             )
 
         if is_send:
-            _validate_locked_targets(ctx, params, allow_empty_target=False)
+            _validate_locked_targets(
+                ctx,
+                params,
+                allow_empty_target=False,
+                is_send_operation=True,
+            )
         elif is_read:
             # For read recipes like feishu_stream_messages, if chat_id is specified it must match source
             p = params if isinstance(params, Mapping) else {}
-            if p.get("chat_id") or p.get("open_id"):
-                _validate_locked_targets(ctx, params, allow_empty_target=True)
+            if p.get("chat_id") or p.get("open_id") or p.get("reply_context"):
+                _validate_locked_targets(
+                    ctx,
+                    params,
+                    allow_empty_target=True,
+                    is_send_operation=False,
+                )
 
     # Multi-bot environment MUST NOT silently fall back to unprefixed default slot
     if is_send and effective_profile is None and not allow_default_secret_profile and multi_bot:

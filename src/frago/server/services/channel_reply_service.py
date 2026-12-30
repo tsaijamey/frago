@@ -31,6 +31,7 @@ from frago.channel_outbound_guard import (
     find_channel_dict,
     load_channels_from_config,
     resolve_caller_outbound_context,
+    resolve_channel_secret_profile,
     strip_generation_suffix,
 )
 from frago.server.services.channel_policy import get_channel_policy
@@ -124,8 +125,8 @@ def _invoke_recipe_runner(
             )
             if has_varkw or "secret_profile" in sig.parameters:
                 kwargs["secret_profile"] = secret_profile
-        if allow_default_secret_profile and "allow_default_secret_profile" in sig.parameters:
-            kwargs["allow_default_secret_profile"] = True
+        if "allow_default_secret_profile" in sig.parameters:
+            kwargs["allow_default_secret_profile"] = bool(allow_default_secret_profile)
     except (TypeError, ValueError):
         if secret_profile is not None:
             kwargs["secret_profile"] = secret_profile
@@ -270,8 +271,15 @@ async def handle_channel_reply(
             "error": f"Channel '{target_channel}' has no notify_recipe configured",
         }
 
-    configured_secret_profile = str(matched_ch.get("secret_profile") or "").strip() or None
-    allow_default_slot = configured_secret_profile is None
+    configured_secret_profile, allow_default_slot = resolve_channel_secret_profile(
+        target_channel, matched_ch
+    )
+    authoritative_inbound_msg_id = str(
+        auth_reply_context.get("message_id")
+        or live_route.get("inbound_msg_id")
+        or live_route.get("msg_id")
+        or ""
+    ).strip()
 
     # Enforce cross-tenant lock & multi-bot anti-fallback guard
     try:
@@ -284,6 +292,7 @@ async def handle_channel_reply(
             params=raw_params,
             explicit_chat_id=explicit_chat_id or None,
             allow_default_secret_profile=allow_default_slot,
+            authoritative_message_id=authoritative_inbound_msg_id or None,
             config_path=cfg_file,
             env=caller_env,
         )
@@ -351,12 +360,19 @@ async def handle_channel_reply(
         send_params = dict(raw_params)
         send_params["text"] = sanitized_text
 
-        # Build reply_context for target
+        # Build reply_context for target (in locked sessions, caller params MUST NOT overwrite
+        # authoritative routing fields such as chat_id, open_id, secret_profile, or message_id).
         merged_rc: dict[str, Any] = {}
-        if scope == "in_session" or target_channel == ctx.source_channel:
-            merged_rc.update(auth_reply_context)
-        if isinstance(raw_params.get("reply_context"), Mapping):
-            merged_rc.update(raw_params["reply_context"])
+        if ctx.is_locked:
+            if isinstance(raw_params.get("reply_context"), Mapping):
+                merged_rc.update(raw_params["reply_context"])
+            if scope == "in_session" or target_channel == ctx.source_channel:
+                merged_rc.update(auth_reply_context)
+        else:
+            if scope == "in_session" or target_channel == ctx.source_channel:
+                merged_rc.update(auth_reply_context)
+            if isinstance(raw_params.get("reply_context"), Mapping):
+                merged_rc.update(raw_params["reply_context"])
         if explicit_chat_id:
             merged_rc["chat_id"] = explicit_chat_id
             send_params["chat_id"] = explicit_chat_id
@@ -379,12 +395,14 @@ async def handle_channel_reply(
             send_params["render_mode"] = render_mode
 
         if quote:
-            inbound_mid = str(
-                merged_rc.get("message_id")
-                or live_route.get("inbound_msg_id")
-                or live_route.get("msg_id")
-                or ""
-            ).strip()
+            inbound_mid = (
+                authoritative_inbound_msg_id
+                if ctx.is_locked
+                else (
+                    authoritative_inbound_msg_id
+                    or str(merged_rc.get("message_id") or "").strip()
+                )
+            )
             if inbound_mid:
                 send_params["reply_to_message_id"] = inbound_mid
 
