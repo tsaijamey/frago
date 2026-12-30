@@ -106,6 +106,7 @@ import {
   RECONCILE_MAX_BATCH_SESSIONS,
   RUNTIME_QUOTA_SIGNAL_KINDS,
   SESSION_LAUNCH_FAILURE_CODES,
+  SESSION_LAUNCH_HUMAN_ACTION_CODES,
   SESSION_LAUNCH_PROJECTION_FIELDS,
   SESSION_LAUNCH_REALTIME_EVENTS,
   SESSION_LAUNCH_STAGES,
@@ -124,10 +125,13 @@ import {
   getIntentLifecycleState,
   getNextOptimisticProjectionExpiryMs,
   hasOptimisticRunningProjection,
+  inferFailedStepStageFromCode,
   isHarnessDisabled,
   isHarnessOfficiallySubscribed,
   isQuotaGroupLow,
   isQueueCircuitBreakerBlockReason,
+  isSessionLaunchFailureCode,
+  isSessionLaunchHumanActionCode,
   matchesEmployeeSourceCountsFilter,
   matchesTaskSourceFilter,
   mergeHarnessSubscriptionItems,
@@ -212,10 +216,11 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.9.0 轻投影增量声明：+R 严格锁定 3 个不新增，14 项只读表面投影登记表全量通过自省与零密钥剥离验证', () => {
+  it('v2.9.0 轻投影增量声明：+R 严格锁定 3 个不新增，14 项只读表面投影登记表与后端 frago.json v1.9.0 对齐并通过全部自省与零密钥剥离验证', () => {
     expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.9.0');
+    expect(CLIENT_ONTOLOGY_SCHEMA.authority_ontology_version).toBe('1.9.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
-      'PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2 / PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1 / PM-RELEASE-20261229-TOP2-SECURITY-GATE-1',
+      'PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2 / PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1 / PM-RELEASE-20261229-TOP2-SECURITY-GATE-1 / PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1',
     );
     expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('dispatch_rev');
     expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('sync_rev');
@@ -684,18 +689,60 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       (p) => p.projection_id === 'SessionLaunchStageProjection',
     ) as
       | {
+          authority_ontology_version?: string;
+          release_ref?: string;
           allowed_stages?: string[];
           allowed_failure_codes?: string[];
+          human_action_required_codes?: string[];
           projection_fields?: string[];
           realtime_events?: string[];
         }
       | undefined;
+    expect(launchProj?.authority_ontology_version).toBe('1.9.0');
+    expect(launchProj?.release_ref).toBe('PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1');
     expect(launchProj?.allowed_stages).toEqual([...SESSION_LAUNCH_STAGES]);
     expect(launchProj?.allowed_failure_codes).toEqual([...SESSION_LAUNCH_FAILURE_CODES]);
+    expect(launchProj?.human_action_required_codes).toEqual([...SESSION_LAUNCH_HUMAN_ACTION_CODES]);
     expect(launchProj?.projection_fields).toEqual([...SESSION_LAUNCH_PROJECTION_FIELDS]);
     expect(launchProj?.projection_fields).toHaveLength(17);
-    expect(launchProj?.allowed_failure_codes).toHaveLength(11);
+    expect(launchProj?.allowed_failure_codes).toHaveLength(17);
+    expect(launchProj?.human_action_required_codes).toHaveLength(6);
     expect(launchProj?.realtime_events).toEqual([...SESSION_LAUNCH_REALTIME_EVENTS]);
+    for (const humanCode of SESSION_LAUNCH_HUMAN_ACTION_CODES) {
+      expect(isSessionLaunchFailureCode(humanCode)).toBe(true);
+      expect(isSessionLaunchHumanActionCode(humanCode)).toBe(true);
+    }
+    expect(isSessionLaunchHumanActionCode('startup_process_exited')).toBe(false);
+    expect(isSessionLaunchHumanActionCode('startup_session_missing')).toBe(false);
+    expect(isSessionLaunchHumanActionCode('kernel_unavailable')).toBe(false);
+
+    // PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1：新增 6 码受控投影与 launching 阶段映射
+    const addedSixCodes = [
+      'startup_onboarding_required',
+      'startup_modal_blocked',
+      'startup_single_writer_locked',
+      'startup_process_exited',
+      'startup_session_missing',
+      'startup_quota_or_billing_blocked',
+    ] as const;
+    for (const code of addedSixCodes) {
+      expect(isSessionLaunchFailureCode(code)).toBe(true);
+      expect(inferFailedStepStageFromCode(code)).toBe('launching');
+      const proj = normalizeSessionLaunchProjection({
+        handle: `webui-${code}`,
+        stage: 'failed',
+        error: '启动受阻',
+        error_code: code,
+      });
+      expect(proj?.error_code).toBe(code);
+      expect(projectLaunchStepStates('failed', null, code)).toMatchObject({
+        step1: 'failed',
+        step2: 'waiting',
+        step3: 'waiting',
+        line12: 'failed',
+        activeStepIndex: 1,
+      });
+    }
 
     // 严格只读投影：原样采信服务端 stage 与 error_code，绝不靠正则从 error 文本猜 error_code
     const normalized = normalizeSessionLaunchProjection({

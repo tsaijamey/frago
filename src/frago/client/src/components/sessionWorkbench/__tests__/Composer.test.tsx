@@ -1485,4 +1485,67 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
     );
     unknownBlockRender.unmount();
   });
+
+  it('PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1：409 新增启动诊断 reason_code 精细展示双语受控文案且草稿完好不泄露内部字段', async () => {
+    const startupReadinessCases = [
+      {
+        errorKind: 'startup_auth_or_trust_blocked',
+        reasonCode: 'startup_onboarding_required',
+        rawDetail: 'RAW_AGY_ONBOARDING_LEAK',
+        draft: '首启引导保留草稿',
+        expectedCopy: '代理首次启动停留在初始化引导屏，已保留输入内容；请先在终端运行一次完成初始设置后再试',
+      },
+      {
+        errorKind: 'startup_modal_blocked',
+        reasonCode: 'startup_modal_blocked',
+        rawDetail: 'RAW_MODAL_LEAK',
+        draft: '交互弹窗保留草稿',
+        expectedCopy: '代理启动时停留在交互确认弹窗，已保留输入内容；请查看终端状态或工具配置后再试',
+      },
+      {
+        errorKind: 'startup_auth_or_trust_blocked',
+        reasonCode: 'startup_single_writer_locked',
+        rawDetail: 'RAW_LOCKED_LEAK',
+        draft: '单写者锁保留草稿',
+        expectedCopy: '该会话正在其他终端窗口中打开，已保留输入内容；请先关闭外部窗口后再从此工作台发送',
+      },
+      {
+        errorKind: 'startup_quota_or_billing_blocked',
+        reasonCode: 'startup_quota_or_billing_blocked',
+        rawDetail: 'RAW_QUOTA_LEAK',
+        draft: '额度受限保留草稿',
+        expectedCopy: '当前账号额度不足或订阅已失效，已保留输入内容；请检查套餐额度或切换可用模型连接后再试',
+      },
+    ] as const;
+
+    for (const tc of startupReadinessCases) {
+      useSessionLedgerStore.getState().reset();
+      fetchMock.mockImplementationOnce(
+        async () =>
+          ({
+            ok: false,
+            status: 409,
+            json: async () => ({
+              detail: tc.rawDetail,
+              block_reason: null,
+              error_kind: tc.errorKind,
+              reason_code: tc.reasonCode,
+            }),
+          }) as unknown as Response
+      );
+      const rendered = render(<Composer sessionId={SID} family="agy" onSent={NOOP} />);
+      fireEvent.change(screen.getByTestId('composer-input'), { target: { value: tc.draft } });
+      fireEvent.click(screen.getByTestId('composer-send'));
+
+      await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+      const errText = screen.getByTestId('composer-error').textContent ?? '';
+      expect(errText).toContain(tc.expectedCopy);
+      expect(errText).not.toContain(tc.rawDetail);
+      expect(errText).not.toContain(tc.reasonCode);
+      expect(errText).not.toContain(tc.errorKind);
+      expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+      expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe(tc.draft);
+      rendered.unmount();
+    }
+  });
 });

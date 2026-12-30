@@ -77,7 +77,7 @@ export function resolveLaunchStageText(
   return map[stage] || launch.stageLabel || t('osV2.launch.stageLaunching');
 }
 
-/** 生成面向普通用户的失败说明（直接优先展示服务端已清洗文案，并用受控 11 码补充明确恢复指引）。 */
+/** 生成面向普通用户的失败说明（直接优先展示服务端已清洗文案，并用受控 17 码补充明确恢复指引）。 */
 export function resolveLaunchFailureDescription(
   launch: Pick<SessionLaunch, 'error' | 'errorCode'>,
   t: TFunction
@@ -94,6 +94,12 @@ export function resolveLaunchFailureDescription(
     upstream_stream_error: t('osV2.launch.codeHint.upstream_stream_error'),
     kernel_unavailable: t('osV2.launch.codeHint.kernel_unavailable'),
     launch_failed: t('osV2.launch.codeHint.launch_failed'),
+    startup_onboarding_required: t('osV2.launch.codeHint.startup_onboarding_required'),
+    startup_modal_blocked: t('osV2.launch.codeHint.startup_modal_blocked'),
+    startup_single_writer_locked: t('osV2.launch.codeHint.startup_single_writer_locked'),
+    startup_process_exited: t('osV2.launch.codeHint.startup_process_exited'),
+    startup_session_missing: t('osV2.launch.codeHint.startup_session_missing'),
+    startup_quota_or_billing_blocked: t('osV2.launch.codeHint.startup_quota_or_billing_blocked'),
   };
 
   const hint = launch.errorCode

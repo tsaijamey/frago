@@ -3,7 +3,7 @@
  *
  * 严格遵循 PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1 与前端轻本体只读投影红线：
  * - 多槽位按 `handle` 独立索引（`launches`），同时向后兼容保留单一主视角 `launch`；
- * - 完整消费后端 `SessionLaunchStage` 17 字段契约（5 阶段 + 11 受控错误码 + 活体保活闸门），
+ * - 完整消费后端 `SessionLaunchStage` 17 字段契约（5 阶段 + 17 受控错误码 + 活体保活闸门），
  *   严禁前端重算 `stage` 或通过正则匹配 `error` 文本猜测 `error_code`；
  * - WebSocket 实时事件（`session_launch_stage` / `session_launch_resolved`）与 HTTP 轮询
  *   （`GET /api/workbench/sessions/pending/{handle}`）共享同一套只读投影归约函数；
@@ -101,7 +101,7 @@ export interface SessionLaunch {
   livenessGuardActive?: boolean;
   /** 没起来的原因，照抄服务端清洗后的中文文案。 */
   error: string | null;
-  /** 受控闭集失败原因码（11 码之一）。 */
+  /** 受控闭集失败原因码（17 码之一）。 */
   errorCode?: SessionLaunchFailureCode | null;
   /** 后台首轮是否已结束。 */
   finished?: boolean;

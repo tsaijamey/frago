@@ -2,7 +2,8 @@
   "ontology_id": "frago-client-session-ledger",
   "ontology_version": "2.9.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
-  "projection_release_ref": "PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2 / PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1 / PM-RELEASE-20261229-TOP2-SECURITY-GATE-1",
+  "authority_ontology_version": "1.9.0",
+  "projection_release_ref": "PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2 / PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1 / PM-RELEASE-20261229-TOP2-SECURITY-GATE-1 / PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -247,7 +248,8 @@
     {
       "projection_id": "SessionLaunchStageProjection",
       "authority_source": "src/frago/ontology/frago.json#SessionLaunchStage",
-      "release_ref": "PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1",
+      "authority_ontology_version": "1.9.0",
+      "release_ref": "PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1",
       "mode": "read_only_snapshot",
       "allowed_stages": [
         "launching",
@@ -267,7 +269,21 @@
         "process_terminated_mid_turn",
         "upstream_stream_error",
         "kernel_unavailable",
-        "launch_failed"
+        "launch_failed",
+        "startup_onboarding_required",
+        "startup_modal_blocked",
+        "startup_single_writer_locked",
+        "startup_process_exited",
+        "startup_session_missing",
+        "startup_quota_or_billing_blocked"
+      ],
+      "human_action_required_codes": [
+        "startup_onboarding_required",
+        "startup_auth_required",
+        "startup_trust_required",
+        "startup_quota_or_billing_blocked",
+        "startup_single_writer_locked",
+        "startup_modal_blocked"
       ],
       "projection_fields": [
         "handle",

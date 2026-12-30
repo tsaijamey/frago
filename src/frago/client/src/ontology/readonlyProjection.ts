@@ -968,9 +968,9 @@ export function projectModelRoutingLamp(
 }
 
 /* ============================================================================
- * SessionLaunchStageProjection (v2.3.0 · PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1)
+ * SessionLaunchStageProjection (v2.9.0 · PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1)
  *
- * 只读投影后端权威本体 `SessionLaunchStage`（5 阶段 + 11 受控错误码 + 17 标准投影字段）：
+ * 只读投影后端权威本体 `SessionLaunchStage`（5 阶段 + 17 受控错误码 + 6 人工介入码 + 17 标准投影字段）：
  * - 严禁重算服务端 `stage` 或通过正则匹配 `error` 文本猜 `error_code`；
  * - 严禁硬编码面向用户的中/英文提示文案，只输出受控状态枚举、步进态与结构化投影。
  * ============================================================================ */
@@ -996,8 +996,24 @@ export const SESSION_LAUNCH_FAILURE_CODES = [
   'upstream_stream_error',
   'kernel_unavailable',
   'launch_failed',
+  'startup_onboarding_required',
+  'startup_modal_blocked',
+  'startup_single_writer_locked',
+  'startup_process_exited',
+  'startup_session_missing',
+  'startup_quota_or_billing_blocked',
 ] as const;
 export type SessionLaunchFailureCode = (typeof SESSION_LAUNCH_FAILURE_CODES)[number];
+
+export const SESSION_LAUNCH_HUMAN_ACTION_CODES = [
+  'startup_onboarding_required',
+  'startup_auth_required',
+  'startup_trust_required',
+  'startup_quota_or_billing_blocked',
+  'startup_single_writer_locked',
+  'startup_modal_blocked',
+] as const satisfies readonly SessionLaunchFailureCode[];
+export type SessionLaunchHumanActionCode = (typeof SESSION_LAUNCH_HUMAN_ACTION_CODES)[number];
 
 export const SESSION_LAUNCH_PROJECTION_FIELDS = [
   'handle',
@@ -1031,6 +1047,9 @@ const SESSION_LAUNCH_STAGE_SET: ReadonlySet<string> = new Set(SESSION_LAUNCH_STA
 const SESSION_LAUNCH_FAILURE_CODE_SET: ReadonlySet<string> = new Set(
   SESSION_LAUNCH_FAILURE_CODES
 );
+const SESSION_LAUNCH_HUMAN_ACTION_CODE_SET: ReadonlySet<string> = new Set(
+  SESSION_LAUNCH_HUMAN_ACTION_CODES
+);
 
 export function isSessionLaunchStage(value: unknown): value is SessionLaunchStage {
   return typeof value === 'string' && SESSION_LAUNCH_STAGE_SET.has(value);
@@ -1038,6 +1057,12 @@ export function isSessionLaunchStage(value: unknown): value is SessionLaunchStag
 
 export function isSessionLaunchFailureCode(value: unknown): value is SessionLaunchFailureCode {
   return typeof value === 'string' && SESSION_LAUNCH_FAILURE_CODE_SET.has(value);
+}
+
+export function isSessionLaunchHumanActionCode(
+  value: unknown
+): value is SessionLaunchHumanActionCode {
+  return typeof value === 'string' && SESSION_LAUNCH_HUMAN_ACTION_CODE_SET.has(value);
 }
 
 export function isLaunchProgressStage(value: unknown): value is LaunchProgressStage {
@@ -1102,7 +1127,7 @@ function asNonNegativeNumberOrNull(value: unknown): number | null {
  * 严格按服务端权威契约归一 17 字段启动投影（WebSocket 实时事件与 HTTP 轮询共用）：
  * - 当服务端显式下发合法 `stage` 时 100% 原样采信，严禁前端重新推断或覆盖；
  * - 仅在旧版服务端缺省 `stage` 字段时，按 `error != null -> failed` / `session_id != null -> ready` / `claiming` 做最简向后兼容；
- * - 严格按受控 11 码闭集校验 `error_code`，严禁对 `error` 文本跑正则猜错误码。
+ * - 严格按受控 17 码闭集校验 `error_code`，严禁对 `error` 文本跑正则猜错误码。
  */
 export function normalizeSessionLaunchProjection(
   raw: SessionLaunchPayloadLike | null | undefined
@@ -1152,6 +1177,12 @@ export function inferFailedStepStageFromCode(
     case 'startup_not_ready':
     case 'startup_auth_required':
     case 'startup_trust_required':
+    case 'startup_onboarding_required':
+    case 'startup_modal_blocked':
+    case 'startup_single_writer_locked':
+    case 'startup_quota_or_billing_blocked':
+    case 'startup_process_exited':
+    case 'startup_session_missing':
     case 'kernel_unavailable':
       return 'launching';
     case 'submit_view_drifted':

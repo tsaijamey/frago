@@ -320,6 +320,148 @@ describe('Rev.3 · L2 sessionCommands 与 inFlightRegistry 存活锁网关', () 
     expect(classifyHttpErrorCode(400, 'decision_answer')).toBe('decision_submit_failed');
   });
 
+  it('PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1：409 优先消费后端权威 reason_code 并兼容 error_kind/双入口，零 detail 透传', async () => {
+    // 1. 静态 classifyHttpErrorCode 覆盖新增 6 码 + startup_not_ready / kernel_unavailable
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'startup_auth_or_trust_blocked',
+        reasonCode: 'startup_onboarding_required',
+      })
+    ).toBe('startup_onboarding_required');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'startup_modal_blocked',
+        reasonCode: 'startup_modal_blocked',
+      })
+    ).toBe('startup_modal_blocked');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'startup_auth_or_trust_blocked',
+        reasonCode: 'startup_single_writer_locked',
+      })
+    ).toBe('startup_single_writer_locked');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'startup_auth_or_trust_blocked',
+        reasonCode: 'startup_quota_or_billing_blocked',
+      })
+    ).toBe('startup_quota_or_billing_blocked');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'other',
+        reasonCode: 'startup_session_missing',
+      })
+    ).toBe('session_record_missing');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'other',
+        reasonCode: 'startup_process_exited',
+      })
+    ).toBe('startup_process_exited');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'startup_not_ready',
+        reasonCode: 'startup_not_ready',
+      })
+    ).toBe('startup_not_ready');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'kernel_unavailable',
+        reasonCode: 'kernel_unavailable',
+      })
+    ).toBe('kernel_unavailable');
+
+    // 2. /send 与 /interrupt-send 双入口实测 409 reason_code 映射
+    const cases: Array<{
+      name: string;
+      body: Record<string, unknown>;
+      expectedCode: string;
+    }> = [
+      {
+        name: 'onboarding_via_reason_code',
+        body: {
+          detail: 'RAW_ONBOARDING_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'startup_auth_or_trust_blocked',
+          reason_code: 'startup_onboarding_required',
+        },
+        expectedCode: 'startup_onboarding_required',
+      },
+      {
+        name: 'modal_blocked',
+        body: {
+          detail: 'RAW_MODAL_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'startup_modal_blocked',
+          reason_code: 'startup_modal_blocked',
+        },
+        expectedCode: 'startup_modal_blocked',
+      },
+      {
+        name: 'single_writer_locked',
+        body: {
+          detail: 'RAW_LOCK_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'startup_auth_or_trust_blocked',
+          reason_code: 'startup_single_writer_locked',
+        },
+        expectedCode: 'startup_single_writer_locked',
+      },
+      {
+        name: 'quota_or_billing_blocked',
+        body: {
+          detail: 'RAW_QUOTA_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'startup_quota_or_billing_blocked',
+          reason_code: 'startup_quota_or_billing_blocked',
+        },
+        expectedCode: 'startup_quota_or_billing_blocked',
+      },
+      {
+        name: 'session_missing_with_reason_code',
+        body: {
+          detail: 'RAW_MISSING_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'session_record_missing',
+          reason_code: 'startup_session_missing',
+        },
+        expectedCode: 'session_record_missing',
+      },
+      {
+        name: 'process_exited_with_reason_code',
+        body: {
+          detail: 'RAW_EXITED_SHOULD_NOT_LEAK',
+          block_reason: null,
+          error_kind: 'startup_process_exited',
+          reason_code: 'startup_process_exited',
+        },
+        expectedCode: 'startup_process_exited',
+      },
+    ];
+
+    for (const tc of cases) {
+      useSessionLedgerStore.getState().reset();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response(JSON.stringify(tc.body), { status: 409 }))
+      );
+
+      const sendRes = await sendSessionMessage({
+        sessionId: `sid-sr-send-${tc.name}`,
+        text: '测试启动诊断409',
+      });
+      expect(sendRes.outcome).toBe('failed');
+      expect(sendRes.errorCode).toBe(tc.expectedCode);
+
+      const intRes = await interruptSendSessionMessage({
+        sessionId: `sid-sr-int-${tc.name}`,
+        text: '测试打断启动诊断409',
+      });
+      expect(intRes.ok).toBe(false);
+      expect(intRes.errorCode).toBe(tc.expectedCode);
+    }
+  });
+
   it('PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1：/send 与 /interrupt-send 对 409 结构化 error_kind/block_reason 双入口映射且向下兼容旧响应', async () => {
     const cases: Array<{
       name: string;
