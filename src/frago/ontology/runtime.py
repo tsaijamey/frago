@@ -890,6 +890,10 @@ _STARTUP_AUTH_RE = re.compile(
     r"invalid\s+api\s+key"
     r"|api\s+key[^\n]{0,40}(?:invalid|expired|revoked)"
     r"|not\s+logged\s+in"
+    r"|not\s+signed\s+in"
+    r"|select\s+login\s+method\s*:"
+    r"|sign\s+in\s+with\s+(?:chatgpt|device\s+code)"
+    r"|provide\s+your\s+own\s+api\s+key"
     r"|authentication\s+failed"
     r"|unauthorized"
     r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in(?:\s+to\s+continue)?)"
@@ -954,6 +958,24 @@ def is_human_action_startup_failure(reason_code: str | None) -> bool:
     """Return True iff `reason_code` belongs to Tier D human-action startup blocks (CLI exit 2)."""
     code = str(reason_code or "").strip()
     return bool(code) and code in SESSION_LAUNCH_HUMAN_ACTION_CODES
+
+
+def classify_turn_error_reason(error_text: str | None) -> str | None:
+    """Classify an explicit turn-level error payload into human-action reason codes, or None.
+
+    Strictly restricted to explicit turn-error exits (`isApiErrorMessage` / `turn.error`).
+    Never invoke on normal assistant prose, tool output, or user messages.
+    """
+    cleaned = str(error_text or "").strip()
+    if not cleaned:
+        return None
+    if _STARTUP_SINGLE_WRITER_RE.search(cleaned):
+        return "startup_single_writer_locked"
+    if _STARTUP_QUOTA_BILLING_RE.search(cleaned):
+        return "startup_quota_or_billing_blocked"
+    if _STARTUP_AUTH_RE.search(cleaned):
+        return "startup_auth_required"
+    return None
 
 
 def _normalize_notice_surface(surface: str | None) -> str:

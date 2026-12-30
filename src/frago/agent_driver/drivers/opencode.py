@@ -780,11 +780,15 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             turn.final_message_id,
             turn.error,
         )
+        from frago.agent_driver.startup_readiness import classify_turn_error_verdict
+
+        v_status, v_reason = classify_turn_error_verdict("opencode", turn.error)
         return CompletionVerdict(
             done=True,
             text=turn.error,
             marker=turn.final_message_id,
-            status="error",
+            status=v_status,
+            reason_code=v_reason,
         )
     if not turn.done:
         return CompletionVerdict(done=False, text=None, marker=turn.final_message_id)

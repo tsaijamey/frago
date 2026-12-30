@@ -17,8 +17,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -533,6 +535,25 @@ def _run_tmux_driver(
         )
 
     launcher = SessionLauncher()
+    prev_sigterm = None
+    sigterm_installed = False
+    if (
+        own_session
+        and hasattr(signal, "SIGTERM")
+        and threading.current_thread() is threading.main_thread()
+    ):
+        sig_state = {"closing": False}
+
+        def _handle_sigterm(signum: int, _frame: Any) -> None:
+            if sig_state["closing"]:
+                return
+            sig_state["closing"] = True
+            raise SystemExit(128 + int(signum))
+
+        with contextlib.suppress(ValueError, OSError):
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            sigterm_installed = True
     try:
         result = launcher.run(
             prompt_text,
@@ -677,6 +698,9 @@ def _run_tmux_driver(
         )
         return
     finally:
+        if sigterm_installed and prev_sigterm is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
         # launcher.run 无论正常返回还是抛错，会话都已在它的 finally 里关掉；此刻把名册里
         # 临时登记的那条抹掉，别让 `ls` 留下死条目。Shell 被 SIGKILL 时这一步不会执行，
         # 名册条目得以保留——孤儿因此仍可被 `stop` 收走。
@@ -760,17 +784,27 @@ def _run_tmux_driver(
         "timeout": f"[!] Turn timed out after {timeout}s",
         "error": "[!] Agent driver reported an error",
     }
+    result_reason = getattr(result, "reason_code", None)
+    if result.status == "needs_input" and result_reason:
+        from frago.ontology import render_startup_failure_notice
+
+        delivery_surface = "headless_worker" if default_origin == "worker" else "native_terminal"
+        notice = render_startup_failure_notice(result_reason, surface=delivery_surface)
+        human_note = f"[!] ({result_reason}) {notice}"
+    else:
+        human_note = notes.get(result.status)
     _emit_and_exit(
         status=result.status,
         text=emitted_text,
         session_id=sid,
         tmux_name=tmux_name,
         duration_ms=result.duration_ms,
-        human_note=notes.get(result.status),
+        human_note=human_note,
         json_out=json_out,
         report_file=report.report_file,
         total_chars=report.total_chars,
         truncated=report.truncated,
+        error_code=result_reason,
     )
 
 
@@ -1088,7 +1122,19 @@ def _run_worker_turn_sync(
             agent_type, sid, native_session_id=native_flag
         )
     )
-    return real_sid, str(res.status or "ok"), str(res.text or "").strip()
+    res_status = str(res.status or "ok")
+    res_reason = getattr(res, "reason_code", None)
+    res_text = str(res.text or "").strip()
+    if res_status == "needs_input" and res_reason:
+        from frago.ontology import (
+            is_human_action_startup_failure,
+            render_startup_failure_notice,
+        )
+
+        if is_human_action_startup_failure(res_reason):
+            notice = render_startup_failure_notice(res_reason, surface="headless_worker")
+            return real_sid, "needs_input", f"({res_reason}) {notice}"
+    return real_sid, res_status, res_text
 
 
 def check_ccr_auth() -> tuple[bool, dict | None]:

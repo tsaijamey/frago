@@ -1124,11 +1124,15 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             marker,
             err_text,
         )
+        from frago.agent_driver.startup_readiness import classify_turn_error_verdict
+
+        v_status, v_reason = classify_turn_error_verdict("claude", err_text)
         return CompletionVerdict(
             done=True,
             text=err_text,
             marker=marker,
-            status="error",
+            status=v_status,
+            reason_code=v_reason,
         )
     if not completion.done:
         return CompletionVerdict(

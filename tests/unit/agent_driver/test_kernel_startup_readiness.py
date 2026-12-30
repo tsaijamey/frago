@@ -1391,3 +1391,589 @@ class TestContainerQaDefectFixes:
         assert core_ready["blocking_reasons"] == ["kernel_unavailable"]
         assert core_ready["auto_prepare_actions"] == []
         assert self._tree(empty_home) == []
+
+
+class TestReal4CliDefects345:
+    """基于 4-CLI 隔绝容器真机屏面与错误原文的 DEFECT-3 / DEFECT-4 / DEFECT-5 专项回归。"""
+
+    AGY_166_NOT_SIGNED_IN_PANE = (
+        "     ▄▀▀▄\n"
+        "    ▀▀▀▀▀▀\n"
+        "   ▀▀▀▀▀▀▀▀\n"
+        "  ▄▀▀    ▀▀▄\n"
+        " ▄▀▀      ▀▀▄\n"
+        " Welcome to the Antigravity CLI. You are currently not signed in.\n"
+        " Select login method:\n"
+        " > 1. Continue with Google\n"
+        "   2. Use enterprise SSO\n"
+        "   ↑/↓ Navigate · enter Select\n"
+    )
+
+    CODEX_01551_LOADING_BANNER = (
+        "╭──────────────────────────────────────────────────────────╮\n"
+        "│ >_ OpenAI Codex (v0.155.1)                               │\n"
+        "│ model:       loading   /model to change                  │\n"
+        "│ directory:   /tmp/qa-at123-jplaydl_/c1-codex-flags/work  │\n"
+        "│ permissions: YOLO mode                                   │\n"
+        "╰──────────────────────────────────────────────────────────╯\n"
+        "› Ask Codex to do anything\n"
+        "  ? for shortcuts\n"
+    )
+
+    CODEX_01551_LOGIN_MENU = (
+        "Welcome to Codex, OpenAI's command-line coding agent\n"
+        "Sign in with ChatGPT to use Codex as part of your paid plan\n"
+        "or connect an API key for usage-based billing\n"
+        "> 1. Sign in with ChatGPT\n"
+        "  2. Sign in with Device Code\n"
+        "  3. Provide your own API key\n"
+        "Press enter to continue\n"
+    )
+
+    def test_defect3_agy_166_unsigned_screen_fails_fast_exit_2_without_false_positive(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path / "agy"))
+        agy_drv = load_driver("agy")
+
+        # 正常已登录屏绝不误杀
+        logged_in_pane = (
+            "  agy v1.6.6\n"
+            "> \n"
+            "────────────────────────\n"
+            "? for shortcuts\n"
+        )
+        assert agy_drv.ready_signal.matches(logged_in_pane) is True
+        assert agy_drv.needs_input_signal is not None
+        assert agy_drv.needs_input_signal.matches(logged_in_pane) is False
+        assert agy_drv.needs_input_signal.matches(self.AGY_166_NOT_SIGNED_IN_PANE) is True
+        assert agy_drv.ready_signal.matches(self.AGY_166_NOT_SIGNED_IN_PANE) is False
+
+        # open() ≤ 5s 秒级拦截并清理 tmux
+        clock = _VirtualClock()
+        fake = _FakeTmuxRunner([self.AGY_166_NOT_SIGNED_IN_PANE])
+        sess = TmuxAgentSession(
+            "defect3-agy",
+            agy_drv,
+            cwd=str(tmp_path),
+            runner=fake,
+            clock=clock,
+            sleep=clock.sleep,
+            poll_interval_s=0.3,
+        )
+        with pytest.raises(TmuxStartupError) as exc_info:
+            sess.open(ready_timeout_s=30.0)
+
+        assert exc_info.value.reason_code == "startup_auth_required"
+        assert exc_info.value.blocker_name == "agy-auth-wall"
+        assert clock.now <= 5.0
+        assert fake.killed is True
+        assert sess.status == "dead"
+
+        # CLI 返 needs_input / 退出码 2 / error_code=startup_auth_required
+        captured_exc = exc_info.value
+
+        class _FailLauncher:
+            def run(self, *_a: Any, **_kw: Any) -> Any:
+                raise captured_exc
+
+        monkeypatch.setattr("frago.agent_driver.SessionLauncher", _FailLauncher)
+        monkeypatch.setattr(agent_command, "_start_cli_turn", lambda *a, **kw: 1)
+        monkeypatch.setattr(agent_command, "_closeout_cli_turn", lambda *a, **kw: None)
+        monkeypatch.setattr("frago.cli.drive_command.register_transient_worker", lambda **kw: None)
+        monkeypatch.setattr("frago.cli.drive_command.deregister_transient_worker", lambda _n: None)
+
+        with pytest.raises(SystemExit) as sys_exc:
+            agent_command._run_tmux_driver(
+                "ping",
+                agent_type="agy",
+                session_id="defect3-cli",
+                cwd=str(tmp_path),
+                timeout=0,
+                quiet=True,
+                dry_run=False,
+                json_out=True,
+                no_persist=True,
+                source="terminal",
+                native_session_id=False,
+                env={},
+                model=None,
+                tmux_target=None,
+            )
+        assert sys_exc.value.code == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "needs_input"
+        assert payload["exit_code"] == 2
+        assert payload["error_code"] == "startup_auth_required"
+
+    def test_defect4_codex_01551_blocks_loading_banner_intercepts_login_and_cleans_tmux(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from frago.agent_driver.drivers import codex as codex_driver
+
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+        codex_drv = load_driver("codex")
+
+        # 1) 过渡帧 model: loading 绝不抢跑判就绪；已加载模型或有真实页脚仍正常就绪
+        assert codex_drv.ready_signal.matches(self.CODEX_01551_LOADING_BANNER) is False
+        assert codex_driver.awaiting_input(self.CODEX_01551_LOADING_BANNER) is False
+        loaded_banner = self.CODEX_01551_LOADING_BANNER.replace(
+            "model:       loading   /model to change",
+            "model:       gpt-5.4 high   /model to change",
+        )
+        assert codex_drv.ready_signal.matches(loaded_banner) is True
+        footer_over_loading = (
+            self.CODEX_01551_LOADING_BANNER
+            + "  gpt-5.4 high · /tmp/work\n"
+        )
+        assert codex_drv.ready_signal.matches(footer_over_loading) is True
+        assert codex_drv.needs_input_signal is not None
+        assert codex_drv.needs_input_signal.matches(self.CODEX_01551_LOGIN_MENU) is True
+
+        # 2) 先渲染 model: loading 过渡帧（t=0~1.2s），随后切登录菜单（t=2.7s）→ open() ≤ 5s 秒级拦截并清理 tmux
+        clock = _VirtualClock()
+        panes = [
+            self.CODEX_01551_LOADING_BANNER,
+            self.CODEX_01551_LOADING_BANNER,
+            self.CODEX_01551_LOADING_BANNER,
+            self.CODEX_01551_LOADING_BANNER,
+            self.CODEX_01551_LOGIN_MENU,
+            self.CODEX_01551_LOGIN_MENU,
+        ]
+        fake = _FakeTmuxRunner(panes)
+        sess = TmuxAgentSession(
+            "defect4-codex",
+            codex_drv,
+            cwd=str(tmp_path),
+            runner=fake,
+            clock=clock,
+            sleep=clock.sleep,
+            poll_interval_s=0.3,
+        )
+        with pytest.raises(TmuxStartupError) as exc_info:
+            sess.open(ready_timeout_s=30.0)
+
+        assert exc_info.value.reason_code == "startup_auth_required"
+        assert exc_info.value.blocker_name == "codex-auth-wall"
+        assert clock.now <= 5.0
+        assert fake.killed is True
+        assert sess.status == "dead"
+
+        # 3) CLI 返 needs_input / 退出码 2 / error_code=startup_auth_required
+        captured_exc = exc_info.value
+
+        class _FailLauncher:
+            def run(self, *_a: Any, **_kw: Any) -> Any:
+                raise captured_exc
+
+        monkeypatch.setattr("frago.agent_driver.SessionLauncher", _FailLauncher)
+        monkeypatch.setattr(agent_command, "_start_cli_turn", lambda *a, **kw: 1)
+        monkeypatch.setattr(agent_command, "_closeout_cli_turn", lambda *a, **kw: None)
+        monkeypatch.setattr("frago.cli.drive_command.register_transient_worker", lambda **kw: None)
+        monkeypatch.setattr("frago.cli.drive_command.deregister_transient_worker", lambda _n: None)
+
+        with pytest.raises(SystemExit) as sys_exc:
+            agent_command._run_tmux_driver(
+                "ping",
+                agent_type="codex",
+                session_id="defect4-cli",
+                cwd=str(tmp_path),
+                timeout=0,
+                quiet=True,
+                dry_run=False,
+                json_out=True,
+                no_persist=True,
+                source="terminal",
+                native_session_id=False,
+                env={},
+                model=None,
+                tmux_target=None,
+            )
+        assert sys_exc.value.code == 2
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "needs_input"
+        assert payload["exit_code"] == 2
+        assert payload["error_code"] == "startup_auth_required"
+
+    def test_defect4_open_cleans_owned_tmux_on_unexpected_base_exception(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """若 open() 在拉起自有 tmux 后遭 BaseException（如 SIGTERM 转 SystemExit），必须 100% 清理会话。"""
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+        codex_drv = load_driver("codex")
+        fake = _FakeTmuxRunner([self.CODEX_01551_LOADING_BANNER])
+
+        def _raise_sigterm(_s: float) -> None:
+            raise SystemExit(143)
+
+        sess = TmuxAgentSession(
+            "defect4-sigterm",
+            codex_drv,
+            cwd=str(tmp_path),
+            runner=fake,
+            sleep=_raise_sigterm,
+            poll_interval_s=0.3,
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            sess.open(ready_timeout_s=30.0)
+        assert exc_info.value.code == 143
+        assert fake.killed is True
+        assert sess.status == "dead"
+
+    def test_defect4_cli_sigterm_unwinds_and_closes_owned_tmux_session(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CLI _run_tmux_driver 收到 SIGTERM 时须通过 SystemExit(143) 触发 launcher.run finally 清理 tmux。"""
+        import signal
+
+        closed: list[str] = []
+        deregistered: list[str] = []
+
+        class _SigtermLauncher:
+            def run(self, *_a: Any, **_kw: Any) -> Any:
+                try:
+                    signal.raise_signal(signal.SIGTERM)
+                finally:
+                    closed.append("tmux-killed")
+
+        monkeypatch.setattr("frago.agent_driver.SessionLauncher", _SigtermLauncher)
+        monkeypatch.setattr(agent_command, "_start_cli_turn", lambda *a, **kw: 1)
+        monkeypatch.setattr(agent_command, "_closeout_cli_turn", lambda *a, **kw: None)
+        monkeypatch.setattr("frago.cli.drive_command.register_transient_worker", lambda **kw: None)
+        monkeypatch.setattr(
+            "frago.cli.drive_command.deregister_transient_worker",
+            lambda sid: deregistered.append(sid),
+        )
+
+        with pytest.raises(SystemExit) as sys_exc:
+            agent_command._run_tmux_driver(
+                "ping",
+                agent_type="codex",
+                session_id="defect4-cli-sigterm",
+                cwd=str(tmp_path),
+                timeout=0,
+                quiet=True,
+                dry_run=False,
+                json_out=True,
+                no_persist=True,
+                source="terminal",
+                native_session_id=False,
+                env={},
+                model=None,
+                tmux_target=None,
+            )
+        assert sys_exc.value.code == 143
+        assert closed == ["tmux-killed"]
+        assert deregistered == ["defect4-cli-sigterm"]
+
+    def test_defect5_claude_turn_auth_error_propagates_needs_input_exit_2_across_all_surfaces(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import asyncio
+        from types import SimpleNamespace
+
+        from frago.agent_driver.drivers import claude as claude_driver
+        from frago.agent_driver.drivers import codex as codex_driver
+        from frago.agent_driver.tmux_session import TurnResult
+        from frago.ontology import classify_turn_error_reason
+        from frago.server.routes import workbench as workbench_route
+        from frago.server.services.primary import dispatcher as pa_dispatcher
+        from frago.server.services.ui_session_runner import UiSessionRunner
+        from frago.session import transcript_completion as tc
+        from frago.session.monitor import encode_project_path
+
+        # 1) 本体回合错误分类：精准识别明确鉴权/配额/写锁，普通系统与限流报错返回 None
+        assert classify_turn_error_reason("Not logged in · Please run /login") == "startup_auth_required"
+        assert classify_turn_error_reason("Credit balance is too low") == "startup_quota_or_billing_blocked"
+        assert classify_turn_error_reason("API Error: 500 Internal Server Error") is None
+        assert classify_turn_error_reason("API Error: 429 rate_limit") is None
+        assert classify_turn_error_reason("SyntaxError: invalid syntax in foo.py") is None
+
+        # 2) claude 转录真实报错原文 → CompletionVerdict(needs_input, startup_auth_required)
+        #    同时验证正常助手讨论 "Not logged in" 仍判 ok，绝不误杀
+        monkeypatch.setattr(tc, "CLAUDE_PROJECTS_DIR", tmp_path)
+        cwd = str(tmp_path)
+        auth_sid = claude_driver.claude_session_uuid("defect5-auth")
+        proj = tmp_path / encode_project_path(cwd)
+        proj.mkdir(parents=True)
+        (proj / f"{auth_sid}.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "isApiErrorMessage": True,
+                    "uuid": "u-auth-1",
+                    "requestId": "req-auth-1",
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "Not logged in · Please run /login"}],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        auth_sess = TmuxAgentSession(
+            session_id="defect5-auth",
+            driver=load_driver("claude"),
+            cwd=cwd,
+            runner=_FakeTmuxRunner(["❯ \n"]),
+            sleep=lambda _s: None,
+        )
+        verdict_auth = claude_driver._completion_probe(auth_sess)
+        assert verdict_auth is not None
+        assert verdict_auth.status == "needs_input"
+        assert verdict_auth.reason_code == "startup_auth_required"
+        assert "Not logged in" in (verdict_auth.text or "")
+
+        prose_sid = claude_driver.claude_session_uuid("defect5-prose")
+        (proj / f"{prose_sid}.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "uuid": "u-prose-1",
+                    "requestId": "req-prose-1",
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "排查文档：遇到 Not logged in · Please run /login 时先执行登录。",
+                            }
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        prose_sess = TmuxAgentSession(
+            session_id="defect5-prose",
+            driver=load_driver("claude"),
+            cwd=cwd,
+            runner=_FakeTmuxRunner(["❯ \n"]),
+            sleep=lambda _s: None,
+        )
+        verdict_prose = claude_driver._completion_probe(prose_sess)
+        assert verdict_prose is not None
+        assert verdict_prose.status == "ok"
+        assert verdict_prose.reason_code is None
+
+        # 3) 同类内核 codex / opencode / agy 的 turn.error 亦经同一本体入口归类
+        from frago.agent_driver.drivers import agy as agy_driver
+        from frago.agent_driver.drivers import opencode as opencode_driver
+        from frago.session.codex_store import CodexTurn
+
+        monkeypatch.setattr(codex_driver, "_bound_session_id", lambda _s: "codex-auth-1")
+        monkeypatch.setattr(
+            codex_driver.codex_store,
+            "latest_turn",
+            lambda _sid: CodexTurn(
+                done=True, turn_id="tc1", text="", error="You are not logged in", stop_reason="end_turn"
+            ),
+        )
+        codex_verdict = codex_driver._completion_probe(
+            SimpleNamespace(capture_pane=lambda: "")  # type: ignore[arg-type]
+        )
+        assert codex_verdict is not None
+        assert codex_verdict.status == "needs_input"
+        assert codex_verdict.reason_code == "startup_auth_required"
+
+        monkeypatch.setattr(opencode_driver, "_bound_session_id", lambda _s: "ses_auth_1")
+        monkeypatch.setattr(
+            opencode_driver.opencode_store,
+            "latest_turn",
+            lambda _sid: SimpleNamespace(
+                done=True,
+                parent_id="p1",
+                final_message_id="m1",
+                text="",
+                error="Invalid API key",
+            ),
+        )
+        oc_verdict = opencode_driver._completion_probe(
+            SimpleNamespace(capture_pane=lambda: "")  # type: ignore[arg-type]
+        )
+        assert oc_verdict is not None
+        assert oc_verdict.status == "needs_input"
+        assert oc_verdict.reason_code == "startup_auth_required"
+
+        monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: "agy-auth-1")
+        monkeypatch.setattr(
+            "frago.session.adapters.kernel_adapters.get_kernel_session_adapter",
+            lambda _k: SimpleNamespace(
+                probe_turn_completion=lambda *_a, **_kw: SimpleNamespace(
+                    unknown=False,
+                    done=True,
+                    stale_bg_converged=False,
+                    canceled=False,
+                    turn_outcome="error",
+                    turn_id="ta1",
+                    error="You are currently not signed in.",
+                    final_text="",
+                )
+            ),
+        )
+        agy_verdict = agy_driver._completion_probe(
+            SimpleNamespace(capture_pane=lambda: "", session_id="agy-auth-1")  # type: ignore[arg-type]
+        )
+        assert agy_verdict is not None
+        assert agy_verdict.status == "needs_input"
+        assert agy_verdict.reason_code == "startup_auth_required"
+
+        # 4) CLI _run_tmux_driver 透传 TurnResult.reason_code → exit 2 + error_code
+        turn_result = TurnResult(
+            text="Not logged in · Please run /login",
+            raw_delta="Not logged in · Please run /login",
+            status="needs_input",
+            duration_ms=1200,
+            canonical_session_id="defect5-cli",
+            tmux_name="frago-agent-defect5-cli",
+            reason_code="startup_auth_required",
+        )
+
+        class _AuthTurnLauncher:
+            def run(self, *_a: Any, **_kw: Any) -> TurnResult:
+                return turn_result
+
+        monkeypatch.setattr("frago.agent_driver.SessionLauncher", _AuthTurnLauncher)
+        monkeypatch.setattr(agent_command, "_start_cli_turn", lambda *a, **kw: 1)
+        monkeypatch.setattr(agent_command, "_closeout_cli_turn", lambda *a, **kw: None)
+        monkeypatch.setattr("frago.cli.drive_command.register_transient_worker", lambda **kw: None)
+        monkeypatch.setattr("frago.cli.drive_command.deregister_transient_worker", lambda _n: None)
+
+        with pytest.raises(SystemExit) as sys_exc:
+            agent_command._run_tmux_driver(
+                "ping",
+                agent_type="claude",
+                session_id="defect5-cli",
+                cwd=cwd,
+                timeout=0,
+                quiet=True,
+                dry_run=False,
+                json_out=True,
+                no_persist=True,
+                source="terminal",
+                native_session_id=False,
+                env={},
+                model=None,
+                tmux_target=None,
+            )
+        assert sys_exc.value.code == 2
+        cli_payload = json.loads(capsys.readouterr().out)
+        assert cli_payload["status"] == "needs_input"
+        assert cli_payload["exit_code"] == 2
+        assert cli_payload["error_code"] == "startup_auth_required"
+
+        # 5) _run_worker_turn_sync 同样透传结构化原因码与提示
+        _, w_status, w_text = agent_command._run_worker_turn_sync(
+            "ping",
+            agent_type="claude",
+            session_id="defect5-worker",
+            native_session_id=False,
+            cwd=cwd,
+            timeout=0,
+        )
+        assert w_status == "needs_input"
+        assert "(startup_auth_required)" in w_text
+
+        # 6) WebUI UiSessionRunner → TmuxSendError → workbench HTTP 409 一致语义（无内核名泄漏）
+        class _FakePool:
+            def has(self, _sid: str) -> bool:
+                return True
+
+            def peek(self, _sid: str) -> Any:
+                return None
+
+            def run(self, *_a: Any, **_kw: Any) -> TurnResult:
+                return turn_result
+
+        ui_runner = UiSessionRunner(pool=_FakePool(), agent_type="claude")  # type: ignore[arg-type]
+        with pytest.raises(TmuxSendError) as ui_exc:
+            ui_runner.send("defect5-ui", "ping", agent_type="claude", cwd=cwd)
+        assert ui_exc.value.error_kind == "startup_auth_or_trust_blocked"
+        assert ui_exc.value.reason_code == "startup_auth_required"
+
+        with pytest.raises(workbench_route.StructuredHTTPException) as http_exc:
+            workbench_route._raise_tmux_send_http_error(
+                ui_exc.value, sid="defect5-ui", route_label="send"
+            )
+        assert http_exc.value.status_code == 409
+        assert http_exc.value.payload["reason_code"] == "startup_auth_required"
+        assert "登录或鉴权" in http_exc.value.payload["detail"]
+        assert "claude" not in http_exc.value.payload["detail"].lower()
+
+        # 7) 飞书/外部渠道 dispatcher → 发送本体统一中文诊断而非裸 "Not logged in"
+        async def _check_feishu() -> None:
+            svc = PrimaryAgentService.__new__(PrimaryAgentService)
+            svc.__init__()
+            svc._build_bootstrap_prompt = lambda **kw: ("BOOT", "route")  # type: ignore[method-assign]
+            svc._wait_until_truly_idle = AsyncMock(return_value=None)  # type: ignore[method-assign]
+            svc._should_rotate = lambda tid=None: False  # type: ignore[method-assign]
+            notices: list[str] = []
+            raw_needs_input: list[str] = []
+
+            async def _spy_deliver(text: str, _route: dict[str, Any]) -> dict[str, Any]:
+                notices.append(text)
+                return {"status": "ok", "advance_marker": True}
+
+            async def _spy_raw_needs_input(
+                _tid: Any, _group: Any, raw_delta: str
+            ) -> None:
+                raw_needs_input.append(raw_delta)
+
+            svc.deliver = _spy_deliver  # type: ignore[method-assign]
+            svc._deliver_needs_input = _spy_raw_needs_input  # type: ignore[method-assign]
+            monkeypatch.setattr(pa_dispatcher.asyncio, "sleep", AsyncMock(return_value=None))
+            monkeypatch.setattr("frago.telemetry.trace.trace_entry", lambda **kw: None)
+            svc._pa_tmux_runner = SimpleNamespace(
+                session=lambda _k: None,
+                evict=lambda _k: True,
+                run=lambda *_a, **_kw: turn_result,
+            )
+            fake_resolver = SimpleNamespace(
+                resolve=lambda *a, **kw: SimpleNamespace(
+                    agent_kernel="claude",
+                    cwd=cwd,
+                    env={},
+                    model=None,
+                    profile_id="",
+                    kernel_profile_id="",
+                    employee_id=None,
+                    fingerprint="fp-d5",
+                    skills=[],
+                    business_context_block="",
+                )
+            )
+            tid = "feishu:oc_test_defect5"
+            group = [
+                {
+                    "type": "user_message",
+                    "msg_id": "om_d5",
+                    "channel": "feishu",
+                    "conv_key": tid,
+                    "prompt": "ping",
+                    "reply_context": {"chat_id": "oc_d5", "message_id": "om_d5"},
+                }
+            ]
+            with patch(
+                "frago.server.services.routing.channel_route_resolver.get_channel_route_resolver",
+                return_value=fake_resolver,
+            ):
+                await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+
+            assert raw_needs_input == []
+            assert len(notices) == 1
+            assert "登录" in notices[0]
+            assert "服务启动异常" not in notices[0]
+            assert "Not logged in" not in notices[0]
+
+        asyncio.run(_check_feishu())

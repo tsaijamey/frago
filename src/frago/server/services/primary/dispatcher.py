@@ -1452,6 +1452,46 @@ async def dispatch_group_tmux(
 
         # Phase 1: 撞上阻断门（认证墙 / agent 自抛的选择菜单）。
         if result.status == "needs_input":
+            turn_reason = getattr(result, "reason_code", None)
+            if turn_reason:
+                from frago.agent_driver.startup_readiness import diagnose_harness_startup_block
+                from frago.ontology import (
+                    is_human_action_startup_failure,
+                    render_startup_failure_notice,
+                )
+
+                if is_human_action_startup_failure(turn_reason):
+                    diag_reason = str(turn_reason)
+                    diag_notice = render_startup_failure_notice(
+                        diag_reason, surface="external_channel"
+                    )
+                    with contextlib.suppress(Exception):
+                        diag = diagnose_harness_startup_block(
+                            agent_kernel_id=resolved.agent_kernel,
+                            delivery_surface="external_channel",
+                            pane_tail=str(result.text or result.raw_delta or ""),
+                            explicit_reason_code=diag_reason,
+                        )
+                        diag_reason = str(diag.get("reason_code") or diag_reason)
+                        diag_notice = str(diag.get("notice") or diag_notice)
+                    logger.warning(
+                        "PA turn blocked by human-action diagnostic "
+                        "(thread=%s, kernel=%s, reason_code=%s)",
+                        tid,
+                        resolved.agent_kernel,
+                        diag_reason,
+                    )
+                    failures_map.pop(session_key, None)
+                    _writeback_schedules_for(svc, group, status="failed")
+                    await _send_failure_notice_once(
+                        svc,
+                        tid,
+                        group,
+                        turn_snapshot=active_snapshot,
+                        reason=diag_reason,
+                        notice_text=diag_notice,
+                    )
+                    return
             logger.info(
                 "Queue consumer [tmux]: PA needs_input at blocking gate (thread=%s)", tid
             )

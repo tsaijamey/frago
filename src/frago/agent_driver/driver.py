@@ -127,6 +127,7 @@ class CompletionVerdict:
     text: str | None = None
     marker: str | None = None
     status: Literal["ok", "needs_input", "error"] = "ok"
+    reason_code: str | None = None
 
 
 @dataclass(frozen=True)

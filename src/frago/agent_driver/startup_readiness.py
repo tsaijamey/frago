@@ -27,7 +27,7 @@ import platform
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from frago.agent_driver.driver import (
     AgentDriver,
@@ -44,8 +44,10 @@ from frago.ontology import (
     build_diagnose_harness_startup_block_contract,
     build_prepare_kernel_startup_readiness_contract,
     classify_launch_failure_reason,
+    classify_turn_error_reason,
     derive_delivery_surface_state,
     get_agent_kernel_metadata,
+    is_human_action_startup_failure,
     normalize_kernel_id,
     ontological_action,
     project_kernel_startup_readiness_dict,
@@ -480,6 +482,34 @@ def diagnose_harness_startup_block(
     if notice_kernel_label is not None:
         raw_diag["notice_kernel_label"] = notice_kernel_label
     return project_startup_diagnosis_dict(raw_diag).to_public_dict()
+
+
+def classify_turn_error_verdict(
+    agent_kernel_id: str,
+    error_text: str | None,
+    *,
+    delivery_surface: str = "native_terminal",
+) -> tuple[Literal["needs_input", "error"], str | None]:
+    """经本体统一诊断入口归类显式回合级错误载荷（严禁用于普通正文或工具输出）。
+
+    命中明确人工介入鉴权/配额/单写者锁错误时返回 ``("needs_input", reason_code)``，
+    其余系统/瞬态错误（如 500、429 rate_limit、普通异常）保持 ``("error", None)``。
+    """
+    reason = classify_turn_error_reason(error_text)
+    if reason is None:
+        return "error", None
+    resolved_reason = reason
+    needs_human = is_human_action_startup_failure(reason)
+    with contextlib.suppress(Exception):
+        diag = diagnose_harness_startup_block(
+            agent_kernel_id=agent_kernel_id,
+            delivery_surface=delivery_surface,
+            pane_tail=str(error_text or ""),
+            explicit_reason_code=reason,
+        )
+        resolved_reason = str(diag.get("reason_code") or reason)
+        needs_human = bool(diag.get("needs_human_action", needs_human))
+    return ("needs_input" if needs_human else "error"), resolved_reason
 
 
 def probe_all_kernels_readiness(

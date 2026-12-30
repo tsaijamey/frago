@@ -394,6 +394,7 @@ _RUNTIME_EXPORTS = (
     "channel_auto_supersedes_decision_cards",
     "classify_employee_work_source",
     "classify_launch_failure_reason",
+    "classify_turn_error_reason",
     "compute_callback_wait_disposition",
     "compute_desktop_content_id",
     "compute_l0_concurrency_limit",

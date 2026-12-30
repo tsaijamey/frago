@@ -126,20 +126,29 @@ _LOCK_SCREEN = (
     r"|this\s+conversation\s+is\s+open\s+in\s+another\s+app"
 )
 _FATAL_STARTUP = re.compile(rf"(?i){_LOCK_SCREEN}")
+# codex-cli 0.155.1 启动后 ~1.2s 先渲染含 ``model: loading`` 的过渡横幅（此时无页脚），
+# 约 2.8s 才切入登录菜单或真正就绪态。若无稳定页脚，绝不能在该过渡帧上抢跑判就绪。
+_MODEL_LOADING = re.compile(
+    r"(?mi)^\s*│?\s*model:\s+loading(?:\s+/model\b|\s*│|\s*$)"
+)
 
 
 class _CodexReady:
-    """就绪 = 结构信号在 **且** 屏上没有致命的启动失败。鸭子兼容 ``PaneMatcher``。
+    """就绪 = 结构信号在 **且** 屏上没有致命的启动失败 **且** 不停留在 ``model: loading`` 过渡帧。
 
-    多加的那半句判据是全部要点：只看结构信号的话，一屏"横幅在、会话已经起不来"会被
-    判成就绪，用户那句话就被打进了 shell。判不出就绪时 ``open()`` 会带着末屏抛启动失败，
-    那份末屏里就写着 codex 自己报的原因——比空等十分钟强得多。
+    多加的那半句判据是全部要点：只看结构信号的话，一屏"横幅在、会话已经起不来"或
+    ``codex 0.155.1`` 的 ``model: loading`` 过渡帧会被判成就绪；若底部已出现真实状态页脚
+    ``<model> · <dir>``（极少数版本顶栏不重绘的场景），则放行不误拦。
     """
 
     name = "codex-ready"
 
     def matches(self, text: str) -> bool:
-        return _READY_SIGNAL.matches(text) and _FATAL_STARTUP.search(text) is None
+        if _FATAL_STARTUP.search(text) is not None:
+            return False
+        if _MODEL_LOADING.search(text) is not None:
+            return _DONE_FOOTER.matches(text)
+        return _READY_SIGNAL.matches(text)
 
 
 _READY = _CodexReady()
@@ -199,6 +208,8 @@ def awaiting_input(pane_ansi: str) -> bool:
         return False
     if _NEEDS_INPUT.matches(plain):
         return False
+    if _MODEL_LOADING.search(plain) is not None and not _DONE_FOOTER.matches(plain):
+        return False
     if re.search(r"codex\s+-c\s+check_for_update_on_startup", plain):
         return False
     return _READY.matches(plain) or (_PROMPT_LINE_RE.search(plain) is not None)
@@ -257,7 +268,8 @@ _NEEDS_INPUT = _CodexNeedsInput(
     name="codex-needs-input",
     pattern=(
         r"(?i:invalid api key|api key.*(?:invalid|expired)"
-        r"|not\s+logged\s+in|unauthorized|authentication\s+failed"
+        r"|not\s+logged\s+in|not\s+signed\s+in|unauthorized|authentication\s+failed"
+        r"|sign\s+in\s+with\s+(?:chatgpt|device\s+code)|provide\s+your\s+own\s+api\s+key"
         r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
         r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)"
         r"|choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
@@ -505,6 +517,9 @@ _CODEX_COLD_START_SPEC = ColdStartSpec(
         r"invalid\s+api\s+key",
         r"api\s+key[^\n]{0,40}(?:invalid|expired)",
         r"not\s+logged\s+in",
+        r"not\s+signed\s+in",
+        r"sign\s+in\s+with\s+(?:chatgpt|device\s+code)",
+        r"provide\s+your\s+own\s+api\s+key",
         r"authentication\s+failed",
         r"please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)",
         _LOCK_SCREEN,
@@ -1096,11 +1111,15 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             turn.turn_id,
             turn.error,
         )
+        from frago.agent_driver.startup_readiness import classify_turn_error_verdict
+
+        v_status, v_reason = classify_turn_error_verdict("codex", turn.error)
         return CompletionVerdict(
             done=True,
             text=f"{_TURN_ERROR_NOTE}{turn.error}",
             marker=turn.turn_id,
-            status="error",
+            status=v_status,
+            reason_code=v_reason,
         )
     if turn.stop_reason == "request_user_input":
         return CompletionVerdict(
@@ -1411,7 +1430,9 @@ _CODEX_STARTUP_READINESS_SPEC = StartupReadinessSpec(
             name="codex-auth-wall",
             reason_code="startup_auth_required",
             pattern=(
-                r"not\s+logged\s+in|invalid\s+api\s+key|api\s+key[^\n]{0,40}(?:invalid|expired)"
+                r"not\s+logged\s+in|not\s+signed\s+in|invalid\s+api\s+key"
+                r"|api\s+key[^\n]{0,40}(?:invalid|expired)"
+                r"|sign\s+in\s+with\s+(?:chatgpt|device\s+code)|provide\s+your\s+own\s+api\s+key"
                 r"|authentication\s+failed|please\s+(?:run\s*/?login|log\s*in|sign\s+in)"
             ),
             streak_required=2,

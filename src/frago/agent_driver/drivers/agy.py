@@ -272,6 +272,8 @@ _NEEDS_INPUT_PATTERN = re.compile(
     r"(?i:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
     r"|invalid\s+api\s+key|api\s+key[^\n]{0,40}(?:invalid|expired)"
     r"|not\s+logged\s+in"
+    r"|not\s+signed\s+in"
+    r"|select\s+login\s+method\s*:"
     r"|(?:(?:http|api|status|error|code)[\s:(-]*401\b"
     r"|\b401\s+(?:unauthorized|unauthenticated)\b"
     r"|(?:api\s+error|error|fatal)(?:\s*\([^)]*\))?\s*[:：\-]\s*(?:unauthorized|unauthenticated)\b)"
@@ -292,7 +294,7 @@ _NEEDS_INPUT_STRUCTURED_LINE = re.compile(
     r"(?:error|api\s+error|authentication|warning|fatal)(?:\s*\([^)]*\))?\s*[:：\-]"
     r"|(?:http\s*)?(?:401|403|429)\b"
     r"|(?:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
-    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|authentication\s+failed"
+    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|not\s+signed\s+in|select\s+login\s+method\s*:|authentication\s+failed"
     r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
     r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
     r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
@@ -738,7 +740,8 @@ _AGY_STARTUP_READINESS_SPEC = StartupReadinessSpec(
             name="agy-auth-wall",
             reason_code="startup_auth_required",
             pattern=(
-                r"not\s+logged\s+in|authentication\s+failed|invalid\s+api\s+key"
+                r"not\s+logged\s+in|not\s+signed\s+in|select\s+login\s+method\s*:"
+                r"|authentication\s+failed|invalid\s+api\s+key"
                 r"|api\s+key[^\n]{0,40}(?:invalid|expired)"
                 r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in)"
             ),
@@ -902,6 +905,8 @@ _AGY_COLD_START_SPEC = ColdStartSpec(
         r"invalid\s+api\s+key",
         r"api\s+key[^\n]{0,40}(?:invalid|expired)",
         r"not\s+logged\s+in",
+        r"not\s+signed\s+in",
+        r"select\s+login\s+method\s*:",
         r"authentication\s+failed",
         r"please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)",
     ),
@@ -1863,11 +1868,15 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             or (_is_fatal_system_error(turn.error) and not _has_live_spinner(pane_now))
         ):
             _reset_idle_streak(session)
+            from frago.agent_driver.startup_readiness import classify_turn_error_verdict
+
+            v_status, v_reason = classify_turn_error_verdict("agy", turn.error)
             return CompletionVerdict(
                 done=True,
                 text=turn.error,
                 marker=turn.turn_id,
-                status="error",
+                status=v_status,
+                reason_code=v_reason,
             )
         fatal_banner = _extract_fatal_pane_banner(pane_now)
         if fatal_banner:
@@ -1963,11 +1972,15 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             turn.turn_id,
             turn.error,
         )
+        from frago.agent_driver.startup_readiness import classify_turn_error_verdict
+
+        v_status, v_reason = classify_turn_error_verdict("agy", turn.error)
         return CompletionVerdict(
             done=True,
             text=turn.error,
             marker=turn.turn_id,
-            status="error",
+            status=v_status,
+            reason_code=v_reason,
         )
     if not turn.final_text.strip():
         if pane_now and _NEEDS_INPUT.matches(pane_now):
