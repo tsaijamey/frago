@@ -43,6 +43,9 @@ from frago.agent_driver.driver import (
     ExceptionHandler,
     LaunchCtx,
     PaneMatcher,
+    PreReadyModalHandler,
+    StartupBlockerRule,
+    StartupReadinessSpec,
     register_driver,
 )
 from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
@@ -1038,21 +1041,24 @@ def _with_version_segment(url: str) -> str:
 
 
 def _base_config() -> dict[str, Any]:
-    """注入配置的基线：只有权限放行。"""
-    return {"permission": dict(_PERMISSION_ALLOW)}
+    """注入配置的基线：权限放行 + 从源头关闭更新检查弹窗（D3 Tier A，零改动全局配置）。"""
+    return {"permission": dict(_PERMISSION_ALLOW), "autoupdate": False}
 
 
 def _session_env(ctx: LaunchCtx) -> dict[str, str]:
-    """opencode 起会话的基线环境变量：权限放行 + 原生模型覆盖（若 ctx.model 非空）。
+    """opencode 起会话的基线环境变量：权限放行 + 源头关闭更新弹窗 + 原生模型覆盖（若 ctx.model 非空）。
 
     ``profile_env`` 产出同一个变量，由调用方注入后天然覆盖这份基线，故那边 MUST
-    自己也带上权限放行，NEVER 依赖合并。
+    自己也带上权限放行与更新静音，NEVER 依赖合并。
     """
     config = _base_config()
     model = (ctx.model or "").strip()
     if model and "OPENCODE_CONFIG_CONTENT" not in (ctx.env or {}):
         config["model"] = model
-    return {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
+    return {
+        "OPENCODE_CONFIG_CONTENT": json.dumps(config),
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    }
 
 
 def _standalone_flag() -> str:
@@ -1180,12 +1186,15 @@ def _profile_env(profile: APIProfile) -> dict[str, str]:
     只影响 frago 起的这一个 tmux 会话，用户的 ``~/.config/opencode/opencode.json``
     一个字不改；要改那份常驻配置是"激活"，走 ``_profile_apply``。
 
-    权限放行必须自带：本函数的产出会覆盖 ``session_env`` 的同名变量。
+    权限放行与更新静音必须自带：本函数的产出会覆盖 ``session_env`` 的同名变量。
     """
     config = _base_config()
     config["provider"] = {_FRAGO_PROVIDER: _provider_definition(profile)}
     config.update(_model_selection(profile))
-    return {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
+    return {
+        "OPENCODE_CONFIG_CONTENT": json.dumps(config),
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    }
 
 
 def _config_path() -> Path:
@@ -1373,6 +1382,108 @@ def _extract(delta: str) -> str:
     return "\n".join(ln.strip() for ln in lines).strip()
 
 
+def _probe_readiness(_ctx: LaunchCtx) -> dict[str, Any]:
+    """100% 纯只读探测 OpenCode 启动前置就绪态（零磁盘写入、零网络请求）。"""
+    located = find_agent_cli("opencode")
+    installed = bool(located)
+
+    prerequisites: list[dict[str, Any]] = [
+        {
+            "kind": "binary_installed",
+            "satisfied": installed,
+            "tier": "fail_fast_human_required",
+            "detail": "已检测到 opencode CLI" if installed else "未检测到 opencode CLI",
+            **({} if installed else {"reason_code": "kernel_unavailable"}),
+        },
+        {
+            "kind": "permission_mode_bypassed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "会话级 OPENCODE_CONFIG_CONTENT 放行 edit/bash/webfetch/external_directory",
+        },
+        {
+            "kind": "update_modal_suppressed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "会话级 OPENCODE_DISABLE_AUTOUPDATE=1 + autoupdate=false 从源头静音更新弹窗（并保就绪前 Esc 兜底）",
+        },
+    ]
+
+    return {
+        "kernel": "opencode",
+        "display_name": "opencode",
+        "status": "ready" if installed else "kernel_missing",
+        "installed": installed,
+        "binary_path": located,
+        "prerequisites": prerequisites,
+        "blocking_reasons": [] if installed else ["kernel_unavailable"],
+        "auto_prepare_actions": [],
+        "telemetry_enabled": False,
+    }
+
+
+_OPENCODE_STARTUP_READINESS_SPEC = StartupReadinessSpec(
+    probe_readiness=_probe_readiness,
+    prepare_env_and_flags=lambda _ctx: {"OPENCODE_DISABLE_AUTOUPDATE": "1"},
+    prepare_config_seed=None,
+    pre_ready_modal_handlers=(
+        PreReadyModalHandler(
+            name="dismiss-update-modal",
+            trigger=_UPDATE_MODAL,
+            action=_dismiss_update_modal,
+            max_attempts=2,
+        ),
+    ),
+    startup_blocker_rules=(
+        StartupBlockerRule(
+            name="opencode-session-missing",
+            reason_code="startup_session_missing",
+            pattern=r"Session\s+not\s+found",
+            streak_required=1,
+            remediation_hint="原会话记录不存在，请新建会话继续。",
+        ),
+        StartupBlockerRule(
+            name="opencode-permission-modal",
+            reason_code="startup_modal_blocked",
+            pattern=_PERMISSION_TITLE,
+            streak_required=2,
+            remediation_hint="请查看终端权限确认提示或检查 OpenCode 权限配置后重试。",
+        ),
+        StartupBlockerRule(
+            name="opencode-provider-onboarding",
+            reason_code="startup_onboarding_required",
+            pattern=r"Select\s+(?:a\s+)?provider|Connect\s+a\s+provider|No\s+providers?\s+configured",
+            streak_required=2,
+            remediation_hint="当前未配置可用模型或 Provider，请先完成模型配置后重试。",
+        ),
+        StartupBlockerRule(
+            name="opencode-model-unavailable",
+            reason_code="startup_onboarding_required",
+            pattern=r"Model\s+unavailable",
+            streak_required=6,
+            remediation_hint="当前未配置可用模型或 Provider，请先完成模型配置后重试。",
+        ),
+        StartupBlockerRule(
+            name="opencode-quota-billing",
+            reason_code="startup_quota_or_billing_blocked",
+            pattern=r"credit\s+balance\s+is\s+too\s+low|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded",
+            streak_required=2,
+            remediation_hint="请检查套餐额度或切换可用模型连接后重试。",
+        ),
+        StartupBlockerRule(
+            name="opencode-auth-wall",
+            reason_code="startup_auth_required",
+            pattern=(
+                r"not\s+logged\s+in|invalid\s+api\s+key|api\s+key[^\n]{0,40}(?:invalid|expired)"
+                r"|authentication\s+failed|please\s+(?:run\s*/?login|log\s*in|sign\s+in)"
+            ),
+            streak_required=2,
+            remediation_hint="请先完成 OpenCode 鉴权配置或检查连接凭据后重试。",
+        ),
+    ),
+)
+
+
 register_driver(
     AgentDriver(
         agent_type="opencode",
@@ -1404,6 +1515,7 @@ register_driver(
         read_native_model=_read_native_model,
         profile_mode="file_and_env",
         cold_start_spec=_OPENCODE_COLD_START_SPEC,
+        startup_readiness=_OPENCODE_STARTUP_READINESS_SPEC,
         exception_handlers=[
             ExceptionHandler(
                 name="dismiss-update-modal",

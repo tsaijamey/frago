@@ -222,10 +222,10 @@ class TestColdStartOntologyAlignment:
         assert "cold_start_scrollback_error_probe" in probe["probes"]
         assert "transcript_baseline_advancement_probe" in probe["probes"]
 
-        # 闭集零改动守恒
+        # 阶段闭集 5 项守恒；失败码原 11 项全量保留 + v1.9.0 新增 6 项启动诊断码共 17 项
         assert len(SESSION_LAUNCH_STAGES) == 5
         assert "submitting" in SESSION_LAUNCH_STAGES
-        assert len(SESSION_LAUNCH_FAILURE_CODES) == 11
+        assert len(SESSION_LAUNCH_FAILURE_CODES) == 17
 
         lifecycle = introspector.get_domain_class("SessionLifecycleState")
         assert lifecycle is not None

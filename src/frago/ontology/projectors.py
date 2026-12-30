@@ -67,15 +67,25 @@ from frago.ontology.runtime import (
     KERNEL_MODE_PINNED,
     KERNEL_NO_CONNECTION,
     KERNEL_NOT_INSTALLED,
+    KERNEL_STARTUP_POLICY_VERSION,
+    KERNEL_STARTUP_PREREQUISITE_KINDS,
+    KERNEL_STARTUP_READINESS_STATES,
+    KERNEL_STARTUP_REMEDIATION_TIERS,
     KERNEL_UNKNOWN,
     ROLE_MAIN,
     ROLE_WORKER,
+    SESSION_LAUNCH_FAILURE_CODES,
+    SESSION_VALID_DELIVERY_SURFACES,
     SESSION_VALID_KERNELS,
     AgentFivePartDecomposition,
+    classify_launch_failure_reason,
     decompose_agent_session,
+    is_human_action_startup_failure,
+    normalize_kernel_id,
     normalize_reporting_profile,
     normalize_session_lifecycle_state,
     normalize_session_origin,
+    render_startup_failure_notice,
 )
 
 CAPABILITY_NATIVE: str = "native"
@@ -93,6 +103,7 @@ AGENT_ORTHOGONAL_FACETS: tuple[str, ...] = (
     "context_watermark",
     "hook_injection",
     "subscription_probe",
+    "startup_readiness",
 )
 
 AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
@@ -106,6 +117,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_NATIVE,
         "hook_injection": CAPABILITY_NATIVE,
         "subscription_probe": CAPABILITY_NATIVE,
+        "startup_readiness": CAPABILITY_ADAPTED,
     },
     "agy": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -117,6 +129,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
         "subscription_probe": CAPABILITY_NATIVE,
+        "startup_readiness": CAPABILITY_ADAPTED,
     },
     "opencode": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -128,6 +141,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
         "subscription_probe": CAPABILITY_ADAPTED,
+        "startup_readiness": CAPABILITY_ADAPTED,
     },
     "codex": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -139,6 +153,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
         "subscription_probe": CAPABILITY_ADAPTED,
+        "startup_readiness": CAPABILITY_ADAPTED,
     },
     "coreagent": {
         "identity_probe": CAPABILITY_NATIVE,
@@ -150,6 +165,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_NATIVE,
         "hook_injection": CAPABILITY_NATIVE,
         "subscription_probe": CAPABILITY_UNSUPPORTED,
+        "startup_readiness": CAPABILITY_NATIVE,
     },
 }
 
@@ -3383,6 +3399,28 @@ class FivePillarShadowProjector:
             graph=self._graph,
         )
 
+    def project_kernel_startup_readiness(
+        self,
+        raw_readiness: Mapping[str, Any],
+    ) -> KernelStartupReadinessProjection:
+        """Project a `KernelStartupReadinessState` (~R) onto `self.graph`."""
+        return project_kernel_startup_readiness_dict(
+            raw_readiness,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+    def project_startup_diagnosis(
+        self,
+        raw_diagnosis: Mapping[str, Any],
+    ) -> StartupDiagnosisProjection:
+        """Project a harness startup diagnosis onto `self.graph`."""
+        return project_startup_diagnosis_dict(
+            raw_diagnosis,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Top-1 (PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1):
@@ -3921,4 +3959,324 @@ def project_record_guard_block(
     }
 
 
+# ============================================================================
+# Kernel Startup Readiness & Diagnosis Shadow Projectors (v1.9.0 Gate 2)
+# ============================================================================
+
+KERNEL_STARTUP_READINESS_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "oauth_token",
+        "access_token",
+        "refresh_token",
+        "private_key",
+        "secret",
+        "password",
+        "credential",
+        "credentials",
+    }
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class KernelStartupReadinessProjection:
+    """Shadow projection of `AgentKernel` (+R) exhibiting `KernelStartupReadinessState` (~R)."""
+
+    kernel: str
+    display_name: str
+    status: str
+    capability_level: str
+    policy_version: str
+    installed: bool
+    binary_path: str | None
+    cwd_hash: str
+    machine_fingerprint: str
+    prerequisites: tuple[dict[str, Any], ...]
+    blocking_reasons: tuple[str, ...]
+    auto_prepare_actions: tuple[str, ...]
+    telemetry_enabled: bool
+    kernel_entity: Actor
+    readiness_state: QualityState
+    policy: RulePolicy
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize strictly without secrets or raw credentials for doctor / API diagnostics."""
+        return {
+            "kernel": self.kernel,
+            "display_name": self.display_name,
+            "status": self.status,
+            "capability_level": self.capability_level,
+            "policy_version": self.policy_version,
+            "installed": self.installed,
+            "binary_path": self.binary_path,
+            "cwd_hash": self.cwd_hash,
+            "machine_fingerprint": self.machine_fingerprint,
+            "prerequisites": [dict(item) for item in self.prerequisites],
+            "blocking_reasons": list(self.blocking_reasons),
+            "auto_prepare_actions": list(self.auto_prepare_actions),
+            "telemetry_enabled": False,
+        }
+
+
+def _assert_no_forbidden_readiness_keys(obj: Any) -> None:
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if str(k).strip().lower() in KERNEL_STARTUP_READINESS_FORBIDDEN_FIELDS:
+                raise ProjectionValidationError(
+                    f"KernelStartupReadinessState forbids projecting secret field '{k}'."
+                )
+            _assert_no_forbidden_readiness_keys(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _assert_no_forbidden_readiness_keys(item)
+
+
+def project_kernel_startup_readiness_dict(
+    raw_readiness: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> KernelStartupReadinessProjection:
+    """Project a kernel startup readiness snapshot dict into `OntologyGraph` (zero secrets, zero telemetry)."""
+    _assert_no_forbidden_readiness_keys(raw_readiness)
+    if raw_readiness.get("telemetry_enabled") is True:
+        raise ProjectionValidationError(
+            "KernelStartupPolicy forbids setting telemetry_enabled=True."
+        )
+
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    kernel = normalize_kernel_id(str(raw_readiness.get("kernel") or ""))
+    if kernel not in SESSION_VALID_KERNELS:
+        raise ProjectionValidationError(
+            f"Unknown kernel '{raw_readiness.get('kernel')}' for KernelStartupReadinessState; "
+            f"allowed: {list(SESSION_VALID_KERNELS)}."
+        )
+
+    status = str(raw_readiness.get("status") or "").strip().lower()
+    if status not in KERNEL_STARTUP_READINESS_STATES:
+        raise ProjectionValidationError(
+            f"Invalid KernelStartupReadinessState status '{status}'; "
+            f"allowed: {list(KERNEL_STARTUP_READINESS_STATES)}."
+        )
+
+    raw_prereqs = raw_readiness.get("prerequisites") or ()
+    if not isinstance(raw_prereqs, Sequence) or isinstance(raw_prereqs, (str, bytes)):
+        raise ProjectionValidationError(
+            "KernelStartupReadinessState 'prerequisites' must be a sequence of mappings."
+        )
+    normalized_prereqs: list[dict[str, Any]] = []
+    for item in raw_prereqs:
+        if not isinstance(item, Mapping):
+            raise ProjectionValidationError(
+                "Each prerequisite entry in KernelStartupReadinessState must be a mapping."
+            )
+        kind = str(item.get("kind") or "").strip()
+        if kind not in KERNEL_STARTUP_PREREQUISITE_KINDS:
+            raise ProjectionValidationError(
+                f"Invalid prerequisite kind '{kind}'; allowed: {list(KERNEL_STARTUP_PREREQUISITE_KINDS)}."
+            )
+        tier = str(item.get("tier") or "source_env_or_flag").strip()
+        if tier not in KERNEL_STARTUP_REMEDIATION_TIERS:
+            raise ProjectionValidationError(
+                f"Invalid remediation tier '{tier}'; allowed: {list(KERNEL_STARTUP_REMEDIATION_TIERS)}."
+            )
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "satisfied": bool(item.get("satisfied", False)),
+            "tier": tier,
+            "detail": str(item.get("detail") or "").strip(),
+        }
+        if item.get("reason_code"):
+            rc = str(item["reason_code"]).strip()
+            if rc not in SESSION_LAUNCH_FAILURE_CODES:
+                raise ProjectionValidationError(
+                    f"Invalid prerequisite reason_code '{rc}'; allowed: {list(SESSION_LAUNCH_FAILURE_CODES)}."
+                )
+            entry["reason_code"] = rc
+        normalized_prereqs.append(entry)
+
+    blocking_reasons = tuple(
+        str(x).strip()
+        for x in (raw_readiness.get("blocking_reasons") or ())
+        if str(x).strip()
+    )
+    for br in blocking_reasons:
+        if br not in SESSION_LAUNCH_FAILURE_CODES:
+            raise ProjectionValidationError(
+                f"Invalid blocking_reason '{br}'; allowed: {list(SESSION_LAUNCH_FAILURE_CODES)}."
+            )
+
+    auto_prepare_actions = tuple(
+        str(x).strip()
+        for x in (raw_readiness.get("auto_prepare_actions") or ())
+        if str(x).strip()
+    )
+
+    meta = get_agent_kernel_metadata(kernel)
+    display_name = str(raw_readiness.get("display_name") or meta.get("display_name") or kernel).strip()
+    capability_level = get_agent_capability_level(kernel, "startup_readiness")
+    policy_version = str(raw_readiness.get("policy_version") or KERNEL_STARTUP_POLICY_VERSION).strip()
+    machine_fp = str(raw_readiness.get("machine_fingerprint") or "local").strip() or "local"
+    cwd_hash = str(raw_readiness.get("cwd_hash") or "default").strip() or "default"
+    installed = bool(raw_readiness.get("installed", status != "kernel_missing"))
+    binary_path = _opt_clean_str(raw_readiness.get("binary_path"))
+
+    kernel_entity = registry.create("AgentKernel", uid=f"kernel:{kernel}")
+    assert isinstance(kernel_entity, Actor)
+    readiness_state = registry.create(
+        "KernelStartupReadinessState",
+        bearer_id=kernel_entity.ontological_id(),
+        context_id=f"{machine_fp}:{cwd_hash}:startup_readiness",
+        value=status,
+    )
+    assert isinstance(readiness_state, QualityState)
+    g.link(kernel_entity, "exhibits_state", readiness_state, replace_functional=True)
+
+    policy = registry.create(
+        "KernelStartupPolicy",
+        norm_id="norm:kernel_startup:default_v1",
+        semantic_version=policy_version,
+    )
+    assert isinstance(policy, RulePolicy)
+    g.register_entity(policy)
+
+    return KernelStartupReadinessProjection(
+        kernel=kernel,
+        display_name=display_name,
+        status=status,
+        capability_level=capability_level,
+        policy_version=policy_version,
+        installed=installed,
+        binary_path=binary_path,
+        cwd_hash=cwd_hash,
+        machine_fingerprint=machine_fp,
+        prerequisites=tuple(normalized_prereqs),
+        blocking_reasons=blocking_reasons,
+        auto_prepare_actions=auto_prepare_actions,
+        telemetry_enabled=False,
+        kernel_entity=kernel_entity,
+        readiness_state=readiness_state,
+        policy=policy,
+        graph=g,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class StartupDiagnosisProjection:
+    """Shadow projection of a harness startup block into `SessionLaunchStage` (~R)."""
+
+    kernel: str
+    display_name: str
+    surface: str
+    reason_code: str
+    notice: str
+    needs_human_action: bool
+    cli_exit_code: int
+    blocker_name: str | None
+    remediation_hint: str | None
+    launch_stage: QualityState
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "kernel": self.kernel,
+            "display_name": self.display_name,
+            "surface": self.surface,
+            "reason_code": self.reason_code,
+            "notice": self.notice,
+            "needs_human_action": self.needs_human_action,
+            "cli_exit_code": self.cli_exit_code,
+            "blocker_name": self.blocker_name,
+            "remediation_hint": self.remediation_hint,
+        }
+
+
+def project_startup_diagnosis_dict(
+    raw_diagnosis: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> StartupDiagnosisProjection:
+    """Project a harness startup failure diagnosis into `SessionLaunchStage` and surface notice."""
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    kernel = normalize_kernel_id(str(raw_diagnosis.get("kernel") or raw_diagnosis.get("agent_kernel_id") or ""))
+    if kernel not in SESSION_VALID_KERNELS:
+        raise ProjectionValidationError(
+            f"Unknown kernel '{raw_diagnosis.get('kernel')}' for StartupDiagnosisProjection."
+        )
+
+    surface = str(raw_diagnosis.get("surface") or raw_diagnosis.get("delivery_surface") or "external_channel").strip().lower()
+    if surface not in SESSION_VALID_DELIVERY_SURFACES:
+        raise ProjectionValidationError(
+            f"Invalid delivery surface '{surface}'; allowed: {list(SESSION_VALID_DELIVERY_SURFACES)}."
+        )
+
+    explicit_rc = _opt_clean_str(raw_diagnosis.get("reason_code") or raw_diagnosis.get("explicit_reason_code"))
+    if explicit_rc is not None and explicit_rc not in SESSION_LAUNCH_FAILURE_CODES:
+        raise ProjectionValidationError(
+            f"Invalid failure reason_code '{explicit_rc}'; allowed: {list(SESSION_LAUNCH_FAILURE_CODES)}."
+        )
+
+    pane_tail = str(raw_diagnosis.get("pane_tail") or "")
+    exit_code_raw = raw_diagnosis.get("exit_code")
+    exit_code = int(exit_code_raw) if isinstance(exit_code_raw, int) else None
+    reason_code = explicit_rc or classify_launch_failure_reason(
+        pane_tail=pane_tail,
+        exit_code=exit_code,
+        message=_opt_clean_str(raw_diagnosis.get("message")),
+    )
+    if reason_code == "launch_failed" and explicit_rc is None:
+        reason_code = "startup_not_ready"
+    if reason_code not in SESSION_LAUNCH_FAILURE_CODES:
+        reason_code = "startup_not_ready"
+
+    meta = get_agent_kernel_metadata(kernel)
+    display_name = str(raw_diagnosis.get("display_name") or meta.get("display_name") or kernel).strip()
+    notice_kernel_label = raw_diagnosis.get("notice_kernel_label")
+    rendered_label = (
+        str(notice_kernel_label).strip()
+        if notice_kernel_label is not None
+        else display_name
+    )
+    notice = render_startup_failure_notice(
+        reason_code,
+        surface=surface,
+        kernel_display_name=rendered_label or None,
+    )
+    needs_human = is_human_action_startup_failure(reason_code)
+    cli_exit_code = 2 if needs_human else 3
+    blocker_name = _opt_clean_str(raw_diagnosis.get("blocker_name"))
+    remediation_hint = _opt_clean_str(raw_diagnosis.get("remediation_hint"))
+
+    harness_id = str(raw_diagnosis.get("harness_id") or f"harness:startup:{kernel}").strip()
+    harness = registry.create("AgentHarness", uid=harness_id)
+    assert isinstance(harness, Resource)
+    stage_node = registry.create(
+        "SessionLaunchStage",
+        bearer_id=harness.ontological_id(),
+        context_id=f"startup:{kernel}:{reason_code}",
+        value="failed",
+    )
+    assert isinstance(stage_node, QualityState)
+    g.link(harness, "exhibits_state", stage_node, replace_functional=True)
+
+    return StartupDiagnosisProjection(
+        kernel=kernel,
+        display_name=display_name,
+        surface=surface,
+        reason_code=reason_code,
+        notice=notice,
+        needs_human_action=needs_human,
+        cli_exit_code=cli_exit_code,
+        blocker_name=blocker_name,
+        remediation_hint=remediation_hint,
+        launch_stage=stage_node,
+        graph=g,
+    )
 

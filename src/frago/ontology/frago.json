@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "ontology_id": "frago-agent-os-ontology",
-  "ontology_version": "1.8.0",
+  "ontology_version": "1.9.0",
   "description": "frago Agent OS 操作型本体（Operational Ontology）全量原始数据模型：覆盖五根支柱与全部 26 个子系统目录的业务概念，基于三轴正交超类、OntoClean 刚性公理、一等公民关系代数与三层同心圆动作契约。",
   "orthogonal_axes": {
     "mereotemporality": {
@@ -293,7 +293,8 @@
           "busy_probe",
           "context_watermark",
           "hook_injection",
-          "subscription_probe"
+          "subscription_probe",
+          "startup_readiness"
         ],
         "cold_start_prompt_delivery": {
           "claude": "native",
@@ -326,10 +327,18 @@
         "current_code_locations": [
           "src/frago/session/models.py#AgentType",
           "src/frago/agent_driver/driver.py",
+          "src/frago/agent_driver/startup_readiness.py",
           "src/frago/agent_driver/kernel_backend.py",
           "src/frago/ontology/projectors.py#AGENT_CAPABILITY_MATRIX"
         ],
-        "description": "外部或内置 AI Agent 内核本体（Agent Cli 集合）。仅表征智能体内核身份，不内嵌会话状态、不内嵌 Tmux 句柄。"
+        "description": "外部或内置 AI Agent 内核本体（Agent Cli 集合）。仅表征智能体内核身份，不内嵌会话状态、不内嵌 Tmux 句柄。",
+        "startup_readiness": {
+          "claude": "adapted",
+          "codex": "adapted",
+          "opencode": "adapted",
+          "agy": "adapted",
+          "coreagent": "native"
+        }
       },
       {
         "class_id": "HumanPrincipal",
@@ -818,7 +827,9 @@
           "cold_start_scrollback_error_probe",
           "transcript_baseline_advancement_probe",
           "active_bg_footer_probe",
-          "child_lineage_liveness_guard"
+          "child_lineage_liveness_guard",
+          "pre_ready_modal_handler",
+          "startup_blocker_probe"
         ],
         "current_code_locations": [
           "src/frago/agent_driver/driver.py#PaneMatcher",
@@ -826,9 +837,10 @@
           "src/frago/agent_driver/driver.py#ColdStartSpec",
           "src/frago/agent_driver/drivers/agy.py#has_active_bg_footer",
           "src/frago/session/adapters/kernel_adapters.py#AgySessionAdapter",
-          "src/frago/session/transcript_completion.py"
+          "src/frago/session/transcript_completion.py",
+          "src/frago/agent_driver/tmux_session.py"
         ],
-        "description": "Harness 对被驱动 Agent 的感知与干预能力：正则屏面匹配、权威 JSONL/SQLite 完成度探针、冷启动全回滚区（capture-pane -p -S -）捕错、转录基线推进核验、独立活跃后台底栏探针（不并入 is_terminal_busy）、子血缘活体与 15s 缓冲守卫，以及异常弹窗自动消解。"
+        "description": "Harness 对被驱动 Agent 的感知与干预能力：正则屏面匹配、权威 JSONL/SQLite 完成度探针、冷启动全回滚区（capture-pane -p -S -）捕错、转录基线推进核验、独立活跃后台底栏探针（不并入 is_terminal_busy）、子血缘活体与 15s 缓冲守卫、就绪前良性弹窗单键消解（pre_ready_modal_handler）、启动期真实阻断秒级 fail-fast 探针（startup_blocker_probe）以及异常弹窗自动消解。"
       },
       {
         "class_id": "ExternalCommandCapability",
@@ -1552,7 +1564,13 @@
           "process_terminated_mid_turn",
           "upstream_stream_error",
           "kernel_unavailable",
-          "launch_failed"
+          "launch_failed",
+          "startup_onboarding_required",
+          "startup_modal_blocked",
+          "startup_single_writer_locked",
+          "startup_process_exited",
+          "startup_session_missing",
+          "startup_quota_or_billing_blocked"
         ],
         "projection_fields": [
           "handle",
@@ -1583,7 +1601,83 @@
           "src/frago/server/routes/workbench.py",
           "src/frago/server/websocket.py"
         ],
-        "description": "工作台新建会话准备期的只读阶段投影质量态（~R，通过 exhibits_state 挂载于待认领或刚启动的 AgentSessionProcess / AgentHarness）：严格划分为 launching（进程冷启动与就绪等待，受 open() 30s 超时约束）、submitting（首句投喂与落地确认）、claiming（认领原生会话编号，40s 认领预算仅从此阶段起算且强杀前受主动认领与活体闸门保护）、ready（已获真实编号就绪）与 failed（启动/投喂/认领失败）。配合结构化受控闭集 failure_reason_codes（error_code / abort_reason_code）及耗时投影与实时事件，支撑前端醒目展示准备进度并在启动失败或认领后秒错时直出确凿原因，严禁前端臆造报错归因。"
+        "description": "工作台新建会话准备期的只读阶段投影质量态（~R，通过 exhibits_state 挂载于待认领或刚启动的 AgentSessionProcess / AgentHarness）：严格划分为 launching（进程冷启动与就绪等待，受 open() 30s 超时约束）、submitting（首句投喂与落地确认）、claiming（认领原生会话编号，40s 认领预算仅从此阶段起算且强杀前受主动认领与活体闸门保护）、ready（已获真实编号就绪）与 failed（启动/投喂/认领失败）。配合结构化受控闭集 failure_reason_codes（17 码，含首启引导、弹窗阻断、单写者锁、进程闪退、会话缺失与配额受阻）与各交互面统一渲染模板 startup_failure_notices，支撑外部渠道、工作台与 CLI 单一口径直出确凿原因，严禁各端私设正则或臆造报错归因。",
+        "human_action_required_codes": [
+          "startup_onboarding_required",
+          "startup_auth_required",
+          "startup_trust_required",
+          "startup_quota_or_billing_blocked",
+          "startup_single_writer_locked",
+          "startup_modal_blocked"
+        ],
+        "startup_failure_notices": {
+          "startup_onboarding_required": {
+            "external_channel": "助手首次启动需要完成初始化引导，这条消息未能处理（未产生任何改动）。请联系管理员完成首次初始化后重发。",
+            "webui_workbench": "{kernel} 首次启动停留在初始化引导屏，请先在终端运行一次对应命令完成初始设置后重试。",
+            "native_terminal": "{kernel} 首次启动停留在初始化引导屏，请先在终端运行一次对应命令完成初始设置后重试。",
+            "headless_worker": "{kernel} 首次启动停留在初始化引导屏，请先在终端运行一次对应命令完成初始设置后重试。"
+          },
+          "startup_auth_required": {
+            "external_channel": "助手账号登录状态尚未就绪或已失效，这条消息未能处理（未产生任何改动）。请联系管理员完成登录后重发。",
+            "webui_workbench": "{kernel} 启动时停留在登录或鉴权环节，请先完成对应 CLI 登录或前往「设置 → 连接」核查凭据。",
+            "native_terminal": "{kernel} 启动时停留在登录或鉴权环节，请先完成对应 CLI 登录或检查连接凭据后重试。",
+            "headless_worker": "{kernel} 启动时停留在登录或鉴权环节，请先完成对应 CLI 登录或检查连接凭据后重试。"
+          },
+          "startup_trust_required": {
+            "external_channel": "助手运行目录尚未完成访问确认，这条消息未能处理（未产生任何改动）。请联系管理员确认目录权限后重发。",
+            "webui_workbench": "{kernel} 启动时停留在工作目录信任确认界面，请确认该目录访问权限后重新发送。",
+            "native_terminal": "{kernel} 启动时停留在工作目录信任确认界面，请确认该目录访问权限后重试。",
+            "headless_worker": "{kernel} 启动时停留在工作目录信任确认界面，请确认该目录访问权限后重试。"
+          },
+          "startup_quota_or_billing_blocked": {
+            "external_channel": "当前模型额度不足或订阅已失效，这条消息未能处理（未产生任何改动）。请补充额度或切换模型后重发。",
+            "webui_workbench": "{kernel} 当前账号额度不足或订阅已失效，请检查套餐额度或切换可用模型连接后重试。",
+            "native_terminal": "{kernel} 当前账号额度不足或订阅已失效，请检查套餐额度或切换可用模型连接后重试。",
+            "headless_worker": "{kernel} 当前账号额度不足或订阅已失效，请检查套餐额度或切换可用模型连接后重试。"
+          },
+          "startup_single_writer_locked": {
+            "external_channel": "该对话正在其他终端窗口中打开，当前无法同时接管（未产生任何改动）。请先关闭另一处窗口后重发。",
+            "webui_workbench": "该会话正在其他终端窗口中打开，请先关闭外部窗口后再从此工作台发送。",
+            "native_terminal": "该会话正在其他终端窗口中打开，请先关闭外部窗口后再重试。",
+            "headless_worker": "该会话正在其他终端窗口中打开，请先关闭外部窗口后再重试。"
+          },
+          "startup_modal_blocked": {
+            "external_channel": "助手启动时弹出未预期的交互确认框，这条消息未能处理（未产生任何改动）。请联系管理员查看终端状态后重发。",
+            "webui_workbench": "{kernel} 启动时停留在交互确认弹窗，请查看终端日志或检查对应工具配置后重试。",
+            "native_terminal": "{kernel} 启动时停留在交互确认弹窗，请查看终端状态或检查对应工具配置后重试。",
+            "headless_worker": "{kernel} 启动时停留在交互确认弹窗，请查看终端状态或检查对应工具配置后重试。"
+          },
+          "startup_session_missing": {
+            "external_channel": "该对话的原会话记录已不存在或无法读取，这条消息未能处理（未产生任何改动）。请新建对话后重发。",
+            "webui_workbench": "原会话记录已不存在或无法读取，请新建任务继续。",
+            "native_terminal": "原会话记录已不存在或无法读取，请新建会话后重试。",
+            "headless_worker": "原会话记录已不存在或无法读取，请新建会话后重试。"
+          },
+          "kernel_unavailable": {
+            "external_channel": "助手运行组件未就绪或启动中断，这条消息未能处理（未产生任何改动）。请稍后重发，若持续出现请联系管理员排查。",
+            "webui_workbench": "{kernel} 未安装或启动后立即退出，请运行 frago doctor 检查依赖环境后重试。",
+            "native_terminal": "{kernel} 未安装或当前不可用，请运行 frago doctor 检查依赖环境后重试。",
+            "headless_worker": "{kernel} 未安装或当前不可用，请运行 frago doctor 检查依赖环境后重试。"
+          },
+          "startup_process_exited": {
+            "external_channel": "助手运行组件未就绪或启动中断，这条消息未能处理（未产生任何改动）。请稍后重发，若持续出现请联系管理员排查。",
+            "webui_workbench": "{kernel} 未安装或启动后立即退出，请运行 frago doctor 检查依赖环境后重试。",
+            "native_terminal": "{kernel} 启动后立即退出，请运行 frago doctor 检查依赖环境后重试。",
+            "headless_worker": "{kernel} 启动后立即退出，请运行 frago doctor 检查依赖环境后重试。"
+          },
+          "startup_not_ready": {
+            "external_channel": "助手启动响应超时，未能完成处理（未对你的内容做任何改动）。请稍后重发一次。",
+            "webui_workbench": "{kernel} 冷启动未能在预期内进入就绪状态，请稍候重试并留意本机负载。",
+            "native_terminal": "{kernel} 冷启动未能在预期内进入就绪状态，请稍候重试并留意本机负载。",
+            "headless_worker": "{kernel} 冷启动未能在预期内进入就绪状态，请稍候重试并留意本机负载。"
+          },
+          "launch_failed": {
+            "external_channel": "助手启动未能完成，未能处理这条消息（未对你的内容做任何改动）。请稍后重发一次。",
+            "webui_workbench": "{kernel} 启动失败，请检查终端环境或稍后重试。",
+            "native_terminal": "{kernel} 启动失败，请检查终端环境或稍后重试。",
+            "headless_worker": "{kernel} 启动失败，请检查终端环境或稍后重试。"
+          }
+        }
       },
       {
         "class_id": "ChannelConversationBindingState",
@@ -1753,6 +1847,39 @@
           "src/frago/session/store.py"
         ],
         "description": "依附于 MachineRuntimeConfig（+R）的反刚性宿主机资源压力质量态（~R，通过函数性关系 exhibits_state 挂载，严禁内嵌至 MachineRuntimeConfig 静态配置）：L0_normal 常态、L1_warning 警戒（自身内存 50%-60% 或整机预警）、L2_throttle 降温（自身内存 60%-75% 软边界）、L3_critical 临界自保（自身 >= 75% 或整机临界压力）。"
+      },
+      {
+        "class_id": "KernelStartupReadinessState",
+        "pillar": "底座与边界",
+        "rigidity": "~R",
+        "bearer_type": "AgentKernel",
+        "identity": "composite(kernel_id, machine_fingerprint, cwd_hash, 'startup_readiness')",
+        "mutability": "lifecycle_bound",
+        "allowed_values": [
+          "ready",
+          "needs_auto_prepare",
+          "blocked_human_action",
+          "kernel_missing",
+          "probe_error"
+        ],
+        "prerequisite_kinds": [
+          "binary_installed",
+          "onboarding_completed",
+          "workspace_trusted",
+          "permission_mode_bypassed",
+          "update_modal_suppressed",
+          "api_key_approved",
+          "runtime_notice_suppressed",
+          "auth_or_profile_ready"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#KERNEL_STARTUP_READINESS_STATES",
+          "src/frago/ontology/projectors.py#project_kernel_startup_readiness_dict",
+          "src/frago/agent_driver/driver.py",
+          "src/frago/agent_driver/startup_readiness.py#prepare_kernel_startup_readiness",
+          "src/frago/init/doctor.py"
+        ],
+        "description": "受管 AgentKernel 在特定本机环境与工作目录下的启动前置就绪质量态（ready / needs_auto_prepare / blocked_human_action / kernel_missing / probe_error），承载 8 项受控前置条件核验快照并直出至 frago doctor 与 /api/init/diagnostics，严禁将环境依赖字段塞入刚性 AgentKernel 或私设旁路状态文件。"
       }
     ],
     "Occurrent.Process": [
@@ -2917,6 +3044,37 @@
           "src/frago/browser/extension/lifecycle.py"
         ],
         "description": "宿主机机器性能边界治理策略规范体（+R，PM-RELEASE-20261229-RESOURCE-BOUNDARY-P1P2-1）：通过既有 governed_by 关系统一治理 DispatchRunProcess、AgentSessionProcess、BrowserTabGroup 与 SupervisedDaemonProcess。锁定 Frago 自身内存 60% 软上限（macOS 按 phys_footprint 口径并严格按血缘截断剔除外部编译链/容器/软件）、专属 Chrome for Testing 计入自身内存且 L2 闲置超 3 分钟休眠（附着用户日常浏览器绝对排除）、整机压力预警（交换区 >= 80% 或空余率 <= 20%）叠加 L1 轻度排队、L0 常态并发软上限 max(3, floor(物理内存 GiB / 4))、L0-L3 迟滞防抖阈值、P0（人类直连与通道入口）与 P1（已完工异步回执）绝对豁免、P2-P4 后台扇出受控入队与压力联动无损回收冷却时长，并死守任何压力档位永不强杀忙碌会话红线。"
+      },
+      {
+        "class_id": "KernelStartupPolicy",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "policy_version": "1.0.0",
+        "standard_instances": [
+          "norm:kernel_startup:default_v1"
+        ],
+        "remediation_tiers": [
+          "source_env_or_flag",
+          "idempotent_config_seed",
+          "pre_ready_modal_dismiss",
+          "fail_fast_human_required"
+        ],
+        "invariants": [
+          "遥测零自动勾选：严禁开启或勾选任何受管内核的遥测或交互数据采集选项。",
+          "凭据零伪造：严禁伪造、猜测或跨账号复用登录态或 OAuth Token。",
+          "既有用户配置零覆写：已有合法 colorScheme、model、trustedWorkspaces、hooks 等用户键一字节不动，先读后判仅补缺。",
+          "启动前准备路径零外部网络请求：严禁在启动关键路径发起联网升级检查或外部请求。",
+          "Tier C 严禁对多步向导模拟方向键、Tab 或 Enter，仅限单键无副作用良性弹窗且受单次启动最大触发次数上限约束。"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#KERNEL_STARTUP_REMEDIATION_TIERS",
+          "src/frago/ontology/runtime.py#build_prepare_kernel_startup_readiness_contract",
+          "src/frago/ontology/runtime.py#build_diagnose_harness_startup_block_contract",
+          "src/frago/agent_driver/startup_readiness.py#diagnose_harness_startup_block",
+          "src/frago/agent_driver/tmux_session.py"
+        ],
+        "description": "受管内核启动就绪治理策略规范体（+R）：划定四档消解阶梯（Tier A source_env_or_flag 会话级源头静音、Tier B idempotent_config_seed 幂等补缺、Tier C pre_ready_modal_dismiss 就绪前良性弹窗单键兜底、Tier D fail_fast_human_required 秒级中断交人）及五条不可逾越的治理红线。"
       }
     ],
     "NormativeEntity.Contract": [
@@ -5431,6 +5589,104 @@
         "side_effects": {
           "mutates": [
             "BrowserTabGroup"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "prepare_kernel_startup_readiness",
+      "lifecycle_status": "active",
+      "parameters": [
+        "agent_kernel_id",
+        "cwd",
+        "delivery_surface",
+        "allow_config_seed",
+        "policy_version"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | SubtaskWorkerRole | HumanPrincipal",
+        "target_range": "AgentHarness",
+        "input_types": {
+          "agent_kernel_id": "str",
+          "cwd": "str",
+          "delivery_surface": "str",
+          "allow_config_seed": "bool",
+          "policy_version": "str"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError",
+          "PostconditionViolationError",
+          "InvariantViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "agent_kernel_id MUST belong to active AgentKernel closed set.",
+          "delivery_surface MUST belong to DeliverySurfaceState.allowed_values.",
+          "policy_version MUST match KernelStartupPolicy.policy_version ('1.0.0')."
+        ],
+        "postconditions": [
+          "Returns KernelStartupReadinessState snapshot dict whose status belongs to KernelStartupReadinessState.allowed_values and carries zero secrets or telemetry opt-in."
+        ],
+        "invariants": [
+          "Strict adherence to KernelStartupPolicy: zero telemetry auto opt-in, zero credential forgery, zero overwrite of existing user keys, zero external network calls."
+        ],
+        "side_effects": {
+          "mutates": [
+            "AgentHarness"
+          ],
+          "produces": [
+            "KernelStartupReadinessState"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "diagnose_harness_startup_block",
+      "lifecycle_status": "active",
+      "parameters": [
+        "agent_kernel_id",
+        "delivery_surface",
+        "pane_tail",
+        "exit_code",
+        "explicit_reason_code"
+      ],
+      "signature": {
+        "initiator_domain": "AgentHarness",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "agent_kernel_id": "str",
+          "delivery_surface": "str",
+          "pane_tail": "str",
+          "exit_code": "int | None",
+          "explicit_reason_code": "str | None"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError",
+          "PostconditionViolationError",
+          "InvariantViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "agent_kernel_id MUST belong to AgentKernel.allowed_values.",
+          "delivery_surface MUST belong to DeliverySurfaceState.allowed_values.",
+          "If explicit_reason_code is provided, it MUST belong to SessionLaunchStage.failure_reason_codes."
+        ],
+        "postconditions": [
+          "Output reason_code MUST belong to SessionLaunchStage.failure_reason_codes.",
+          "Output notice MUST be non-empty, surface-adapted, and free of raw internal paths, exception class names, or '服务启动异常'."
+        ],
+        "invariants": [
+          "Diagnosis is pure, side-effect-free, and strictly sourced from SessionLaunchStage."
+        ],
+        "side_effects": {
+          "mutates": [
+            "AgentSessionProcess"
           ]
         }
       }

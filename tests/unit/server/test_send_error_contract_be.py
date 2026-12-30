@@ -154,6 +154,7 @@ class TestSendAndInterruptSendErrorContract:
             "detail": session_send.sanitize_user_facing_error(str(err)),
             "block_reason": "running",
             "error_kind": "busy",
+            "reason_code": "terminal_busy",
         }
 
 

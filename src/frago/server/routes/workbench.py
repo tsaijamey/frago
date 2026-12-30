@@ -4415,24 +4415,19 @@ _COLD_START_409_KINDS: frozenset[str] = frozenset(
         "startup_process_exited",
     }
 )
-_STARTUP_MISSING_RE = re.compile(
-    r"No\s+conversation\s+found\s+with\s+session\s+ID"
-    r"|No\s+saved\s+session\s+found\s+with\s+ID"
-    r"|Session\s+not\s+found",
-    re.IGNORECASE,
-)
-_STARTUP_AUTH_TRUST_RE = re.compile(
-    r"Choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
-    r"|Quick\s+safety\s+check|Do\s+you\s+trust|Yes,\s*I\s+trust\s+this\s+folder"
-    r"|Do\s+you\s+want\s+to\s+use\s+this\s+API\s+key|Bypass\s+Permissions\s+mode"
-    r"|invalid\s+api\s+key|not\s+logged\s+in|authentication\s+failed|unauthorized"
-    r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)|AuthWallError",
-    re.IGNORECASE,
-)
-_STARTUP_EXITED_RE = re.compile(
-    r"已消失|立即退出|exited|pane\s+is\s+dead|vanished",
-    re.IGNORECASE,
-)
+# 本体 reason_code → HTTP 409 error_kind 向后兼容映射（拆除本地三套手写正则，统一消费本体单一真源）
+_REASON_CODE_TO_409_ERROR_KIND: dict[str, str] = {
+    "startup_session_missing": "session_record_missing",
+    "startup_auth_required": "startup_auth_or_trust_blocked",
+    "startup_trust_required": "startup_auth_or_trust_blocked",
+    "startup_process_exited": "startup_process_exited",
+    "startup_onboarding_required": "startup_onboarding_required",
+    "startup_modal_blocked": "startup_modal_blocked",
+    "startup_single_writer_locked": "startup_single_writer_locked",
+    "startup_quota_or_billing_blocked": "startup_quota_or_billing_blocked",
+    "kernel_unavailable": "kernel_unavailable",
+    "startup_not_ready": "startup_not_ready",
+}
 
 
 def _raise_structured_409(
@@ -4440,18 +4435,27 @@ def _raise_structured_409(
     error_kind: str,
     raw_detail: str,
     block_reason: str | None = None,
+    reason_code: str | None = None,
+    detail_override: str | None = None,
     cause: BaseException | None = None,
 ) -> Any:
-    """统一构造受控 HTTP 409 + {detail, block_reason, error_kind}，保留 HTTPException 冒泡链路。"""
-    friendly = session_send.sanitize_user_facing_error(raw_detail)
+    """统一构造受控 HTTP 409 + {detail, block_reason, error_kind[, reason_code]}，保留 HTTPException 冒泡链路。"""
+    friendly = (
+        detail_override.strip()
+        if isinstance(detail_override, str) and detail_override.strip()
+        else session_send.sanitize_user_facing_error(raw_detail)
+    )
+    payload: dict[str, Any] = {
+        "detail": friendly,
+        "block_reason": block_reason,
+        "error_kind": error_kind,
+    }
+    if reason_code:
+        payload["reason_code"] = reason_code
     exc = StructuredHTTPException(
         status_code=409,
         detail=friendly,
-        payload={
-            "detail": friendly,
-            "block_reason": block_reason,
-            "error_kind": error_kind,
-        },
+        payload=payload,
     )
     if cause is not None:
         raise exc from cause
@@ -4464,35 +4468,31 @@ def _raise_tmux_startup_http_error(
     sid: str,
     route_label: str,
 ) -> Any:
-    """将冷启动期 TmuxStartupError 按末屏实证映射为三档受控 HTTP 409（block_reason=None）。"""
-    tail = str(getattr(exc, "tail", "") or "")
-    combined = f"{exc}\n{tail}"
-    logger.warning("workbench %s TmuxStartupError (sid=%s): %s", route_label, sid, exc)
-    if _STARTUP_MISSING_RE.search(combined):
-        _raise_structured_409(
-            error_kind="session_record_missing",
-            raw_detail="session_record_missing",
-            block_reason=None,
-            cause=exc,
-        )
-    if _STARTUP_AUTH_TRUST_RE.search(combined):
-        _raise_structured_409(
-            error_kind="startup_auth_or_trust_blocked",
-            raw_detail="startup_auth_or_trust_blocked",
-            block_reason=None,
-            cause=exc,
-        )
-    if _STARTUP_EXITED_RE.search(combined):
-        _raise_structured_409(
-            error_kind="startup_process_exited",
-            raw_detail="startup_process_exited",
-            block_reason=None,
-            cause=exc,
-        )
+    """统一经本体诊断入口将冷启动期 TmuxStartupError 映射为受控 HTTP 409（含精准 reason_code）。"""
+    from frago.ontology import classify_launch_failure_reason, render_startup_failure_notice
+
+    reason_code = classify_launch_failure_reason(exc)
+    error_kind = _REASON_CODE_TO_409_ERROR_KIND.get(reason_code, "startup_not_ready")
+    # 传入 kernel_display_name=None 保持中立「代理」措辞，严禁向 409 响应泄露底层内核名或 session UUID
+    notice = render_startup_failure_notice(
+        reason_code,
+        surface="webui_workbench",
+        kernel_display_name=None,
+    )
+    logger.warning(
+        "workbench %s TmuxStartupError (sid=%s, reason_code=%s, error_kind=%s): %s",
+        route_label,
+        sid,
+        reason_code,
+        error_kind,
+        exc,
+    )
     _raise_structured_409(
-        error_kind="startup_process_exited",
-        raw_detail="startup_process_exited",
+        error_kind=error_kind,
+        raw_detail=error_kind,
         block_reason=None,
+        reason_code=reason_code,
+        detail_override=notice,
         cause=exc,
     )
 
@@ -4503,15 +4503,18 @@ def _raise_tmux_send_http_error(
     sid: str,
     route_label: str,
 ) -> Any:
-    """按放行单 PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1 与 PM-RELEASE-20261225-COLD-START-RESUME-2
-    将驱动拒发与三档冷启动失败映射为结构化 HTTP 409 异常（保留 HTTPException 冒泡）。"""
+    """按放行单将驱动拒发与冷启动失败映射为结构化 HTTP 409 异常（保留 HTTPException 冒泡并补充 reason_code）。"""
+    from frago.ontology import classify_launch_failure_reason
+
     err_kind = str(getattr(exc, "error_kind", "other") or "other").strip().lower()
+    reason_code = classify_launch_failure_reason(exc)
     friendly = session_send.sanitize_user_facing_error(str(exc))
     logger.warning(
-        "workbench %s TmuxSendError (sid=%s, kind=%s): %s",
+        "workbench %s TmuxSendError (sid=%s, kind=%s, reason_code=%s): %s",
         route_label,
         sid,
         err_kind,
+        reason_code,
         exc,
     )
     if err_kind == "busy":
@@ -4522,6 +4525,7 @@ def _raise_tmux_send_http_error(
                 "detail": friendly,
                 "block_reason": "running",
                 "error_kind": "busy",
+                "reason_code": reason_code,
             },
         ) from exc
     if err_kind == "view_drifted":
@@ -4532,6 +4536,7 @@ def _raise_tmux_send_http_error(
                 "detail": friendly,
                 "block_reason": "submit_view_drifted",
                 "error_kind": "view_drifted",
+                "reason_code": reason_code,
             },
         ) from exc
     if err_kind == "submit_unconfirmed":
@@ -4542,11 +4547,25 @@ def _raise_tmux_send_http_error(
                 "detail": friendly,
                 "block_reason": None,
                 "error_kind": "submit_unconfirmed",
+                "reason_code": reason_code,
             },
         ) from exc
     if err_kind in _COLD_START_409_KINDS:
-        # 优先按 error_kind 锚定清洗后人话，杜绝原始异常附带驱动名或 session UUID 泄漏
-        canonical_detail = session_send.sanitize_user_facing_error(err_kind)
+        from frago.ontology import STARTUP_FAILURE_NOTICES, render_startup_failure_notice
+
+        # 当冷启动命中细粒度本体原因码（如首启引导/单写者锁/配额）时按 reason_code 精准渲染，
+        # 保持 detail 与 reason_code 完全一致，且绝不泄露内核标识或 session UUID。
+        if (
+            err_kind == "startup_auth_or_trust_blocked"
+            and reason_code in STARTUP_FAILURE_NOTICES
+        ):
+            canonical_detail = render_startup_failure_notice(
+                reason_code,
+                surface="webui_workbench",
+                kernel_display_name=None,
+            )
+        else:
+            canonical_detail = session_send.sanitize_user_facing_error(err_kind)
         raise StructuredHTTPException(
             status_code=409,
             detail=canonical_detail,
@@ -4554,6 +4573,7 @@ def _raise_tmux_send_http_error(
                 "detail": canonical_detail,
                 "block_reason": None,
                 "error_kind": err_kind,
+                "reason_code": reason_code,
             },
         ) from exc
     raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from exc
@@ -5003,6 +5023,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             error_kind="session_record_missing",
             raw_detail=str(e) or "session_record_missing",
             block_reason=None,
+            reason_code="startup_session_missing",
             cause=e,
         )
     except (
@@ -5110,6 +5131,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
                 error_kind="startup_auth_or_trust_blocked",
                 raw_detail="startup_auth_or_trust_blocked",
                 block_reason=None,
+                reason_code="startup_auth_required",
                 cause=e,
             )
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
@@ -5275,6 +5297,7 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
             error_kind="session_record_missing",
             raw_detail=str(e) or "session_record_missing",
             block_reason=None,
+            reason_code="startup_session_missing",
             cause=e,
         )
     except (
@@ -5339,6 +5362,7 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
                 error_kind="startup_auth_or_trust_blocked",
                 raw_detail="startup_auth_or_trust_blocked",
                 block_reason=None,
+                reason_code="startup_auth_required",
                 cause=e,
             )
         logger.warning("workbench interrupt-send failed (sid=%s): %s", sid, e, exc_info=True)

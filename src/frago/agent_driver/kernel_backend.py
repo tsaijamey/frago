@@ -98,6 +98,7 @@ class KernelTurn:
     status: Literal["ok", "timeout", "needs_input", "error"]
     duration_ms: int
     tmux_name: str | None = None
+    reason_code: str | None = None
 
 
 _REAL_POPEN = subprocess.Popen
@@ -278,6 +279,7 @@ def _run_process(
             text=f"内核不在：{kernel_path()} 找不到。跑一次 frago init 补上。",
             status="error",
             duration_ms=0,
+            reason_code="kernel_unavailable",
         )
 
     if on_spawn is not None:
@@ -328,6 +330,7 @@ def _run_tmux_process(
             text=f"内核不在：{kernel_path()} 找不到。跑一次 frago init 补上。",
             status="error",
             duration_ms=0,
+            reason_code="kernel_unavailable",
         )
 
     started = time.monotonic()
@@ -546,11 +549,14 @@ def _classify(
                 text=note[:500], status="error", duration_ms=duration_ms, tmux_name=tmux_name
             )
         if payload.get("error_kind") or payload.get("stop_reason") in ("error", "refusal"):
+            err_text = text or str(payload.get("error_kind") or "coreagent error")
+            st = _failure_status(payload, err_text)
             return KernelTurn(
-                text=text or str(payload.get("error_kind") or "coreagent error"),
-                status=_failure_status(payload, text),
+                text=err_text,
+                status=st,
                 duration_ms=duration_ms,
                 tmux_name=tmux_name,
+                reason_code=_failure_reason_code(payload, err_text, st),
             )
         if not text.strip():
             return KernelTurn(
@@ -563,11 +569,14 @@ def _classify(
             text=text, status="ok", duration_ms=duration_ms, tmux_name=tmux_name
         )
 
+    err_text = text or str(payload.get("error_kind") or "coreagent error")
+    st = _failure_status(payload, err_text)
     return KernelTurn(
-        text=text or str(payload.get("error_kind") or "coreagent error"),
-        status=_failure_status(payload, text),
+        text=err_text,
+        status=st,
         duration_ms=duration_ms,
         tmux_name=tmux_name,
+        reason_code=_failure_reason_code(payload, err_text, st),
     )
 
 
@@ -627,6 +636,24 @@ def _failure_status(payload: dict, text: str) -> str:
     if kind in _ERROR_KIND_NEEDS_HUMAN or _AUTH_WALL.search(text):
         return "needs_input"
     return "error"
+
+
+def _failure_reason_code(payload: dict, text: str, status: str) -> str | None:
+    """把 CoreAgent 失败归入本体 `SessionLaunchStage.failure_reason_codes`。"""
+    from frago.ontology import classify_launch_failure_reason
+
+    kind = str(payload.get("error_kind") or "").strip().lower()
+    if kind in _ERROR_KIND_NEEDS_HUMAN:
+        classified = classify_launch_failure_reason(message=text)
+        if classified in {"startup_quota_or_billing_blocked", "startup_auth_required"}:
+            return classified
+        return "startup_auth_required"
+    if status == "needs_input":
+        classified = classify_launch_failure_reason(message=text)
+        if classified in {"startup_quota_or_billing_blocked", "startup_auth_required"}:
+            return classified
+        return "startup_auth_required"
+    return classify_launch_failure_reason(message=text)
 
 
 def _parse_payload(stdout: str, *, kind: str = "result") -> dict | None:

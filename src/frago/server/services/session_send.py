@@ -619,6 +619,12 @@ def sanitize_user_facing_error(msg: str) -> str:
     text = str(msg or "").strip()
     if not text:
         return "发送失败，请稍后重试。"
+    from frago.ontology import STARTUP_FAILURE_NOTICES, render_startup_failure_notice
+
+    if text in STARTUP_FAILURE_NOTICES:
+        return render_startup_failure_notice(
+            text, surface="webui_workbench", kernel_display_name=None
+        )
     for pattern, friendly in _USER_ERROR_CANONICAL_PATTERNS:
         if pattern.search(text):
             return friendly

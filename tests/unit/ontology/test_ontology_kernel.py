@@ -463,7 +463,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 116
+        assert len(base_reg.classes) == 118
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -676,7 +676,9 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 116
+        assert len(reg.classes) == 118
+        assert "KernelStartupReadinessState" in reg.classes
+        assert "KernelStartupPolicy" in reg.classes
         assert "ServerlessGistChannel" in reg.classes
         assert "ServerlessPeerRole" in reg.classes
         assert "ServerlessChannelState" in reg.classes
@@ -2992,6 +2994,7 @@ class TestAgentKernelOntologyAndProjector:
             "hook_injection",
             "subscription_probe",
             "cold_start_prompt_delivery",
+            "startup_readiness",
         }
 
     def test_agent_capability_matrix_and_query_helper(self) -> None:
@@ -4472,7 +4475,7 @@ class TestOntologyV160ServerlessWhisperAdmission:
         )
 
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.8.0"
+        assert insp.schema["ontology_version"] == "1.9.0"
         assert insp.validate_schema_integrity() == []
 
         for cid, expected_rigidity in (
@@ -4659,7 +4662,7 @@ class TestOntologyV180FeishuDecisionCardE2E2:
         )
 
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.8.0"
+        assert insp.schema["ontology_version"] == "1.9.0"
         assert insp.validate_schema_integrity() == []
 
         auto_cls = insp.get_domain_class("AutoSelectCountdownState")
@@ -4751,6 +4754,279 @@ class TestOntologyV180FeishuDecisionCardE2E2:
         )
         assert human_proj.receipt is not None
         assert human_proj.receipt.artifact_uri.startswith("answer://")
+
+
+class TestKernelStartupReadinessOntologyV190:
+    """Gate 1 & Gate 2 tests for PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1 (v1.9.0)."""
+
+    def test_gate1_schema_version_facets_probes_states_policy_and_codes(self) -> None:
+        from frago.ontology import (
+            AGENT_CAPABILITY_MATRIX,
+            AGENT_ORTHOGONAL_FACETS,
+            CAPABILITY_ADAPTED,
+            CAPABILITY_NATIVE,
+            KERNEL_STARTUP_POLICY_VERSION,
+            KERNEL_STARTUP_PREREQUISITE_KINDS,
+            KERNEL_STARTUP_READINESS_STATES,
+            KERNEL_STARTUP_REMEDIATION_TIERS,
+            SESSION_LAUNCH_FAILURE_CODES,
+            SESSION_LAUNCH_HUMAN_ACTION_CODES,
+            is_human_action_startup_failure,
+            render_startup_failure_notice,
+        )
+
+        introspector = OntologyIntrospector()
+        assert introspector.schema["ontology_version"] == "1.9.0"
+        assert introspector.validate_schema_integrity() == []
+
+        # AgentKernel 10 orthogonal facets
+        assert len(AGENT_ORTHOGONAL_FACETS) == 10
+        assert "startup_readiness" in AGENT_ORTHOGONAL_FACETS
+        for tui_kernel in ("claude", "codex", "opencode", "agy"):
+            assert AGENT_CAPABILITY_MATRIX[tui_kernel]["startup_readiness"] == CAPABILITY_ADAPTED
+        assert AGENT_CAPABILITY_MATRIX["coreagent"]["startup_readiness"] == CAPABILITY_NATIVE
+
+        # HarnessProbeCapability 8 probes
+        probe_spec = introspector.get_domain_class("HarnessProbeCapability")
+        assert probe_spec is not None
+        assert "pre_ready_modal_handler" in probe_spec["probes"]
+        assert "startup_blocker_probe" in probe_spec["probes"]
+        assert len(probe_spec["probes"]) == 8
+
+        # KernelStartupReadinessState (~R)
+        ksr_spec = introspector.get_domain_class("KernelStartupReadinessState")
+        assert ksr_spec is not None
+        assert ksr_spec["rigidity"] == "~R"
+        assert ksr_spec["bearer_type"] == "AgentKernel"
+        assert KERNEL_STARTUP_READINESS_STATES == (
+            "ready",
+            "needs_auto_prepare",
+            "blocked_human_action",
+            "kernel_missing",
+            "probe_error",
+        )
+        assert len(KERNEL_STARTUP_PREREQUISITE_KINDS) == 8
+
+        # KernelStartupPolicy (+R)
+        ksp_spec = introspector.get_domain_class("KernelStartupPolicy")
+        assert ksp_spec is not None
+        assert ksp_spec["rigidity"] == "+R"
+        assert ksp_spec["mutability"] == "versioned_immutable"
+        assert KERNEL_STARTUP_POLICY_VERSION == "1.0.0"
+        assert KERNEL_STARTUP_REMEDIATION_TIERS == (
+            "source_env_or_flag",
+            "idempotent_config_seed",
+            "pre_ready_modal_dismiss",
+            "fail_fast_human_required",
+        )
+
+        # SessionLaunchStage 17 failure_reason_codes (11 preserved + 6 new)
+        assert len(SESSION_LAUNCH_FAILURE_CODES) == 17
+        for new_code in (
+            "startup_onboarding_required",
+            "startup_modal_blocked",
+            "startup_single_writer_locked",
+            "startup_process_exited",
+            "startup_session_missing",
+            "startup_quota_or_billing_blocked",
+        ):
+            assert new_code in SESSION_LAUNCH_FAILURE_CODES
+
+        # D4 human-action classification
+        for human_code in (
+            "startup_onboarding_required",
+            "startup_auth_required",
+            "startup_trust_required",
+            "startup_quota_or_billing_blocked",
+            "startup_single_writer_locked",
+            "startup_modal_blocked",
+        ):
+            assert human_code in SESSION_LAUNCH_HUMAN_ACTION_CODES
+            assert is_human_action_startup_failure(human_code) is True
+        for sys_code in ("startup_not_ready", "startup_process_exited", "kernel_unavailable"):
+            assert is_human_action_startup_failure(sys_code) is False
+
+        # All startup failure notices across surfaces are non-empty, jargon-free, and never say '服务启动异常'
+        for code in SESSION_LAUNCH_FAILURE_CODES:
+            for surface in ("external_channel", "webui_workbench", "native_terminal", "headless_worker"):
+                notice = render_startup_failure_notice(code, surface=surface, kernel_display_name="Antigravity CLI")
+                assert notice.strip()
+                assert "服务启动异常" not in notice
+                assert "TmuxStartupError" not in notice
+                assert "/Users/" not in notice
+
+    def test_gate2_shadow_projectors_and_five_pillar_wiring(self) -> None:
+        from frago.ontology import (
+            FivePillarShadowProjector,
+            project_kernel_startup_readiness_dict,
+            project_startup_diagnosis_dict,
+        )
+
+        projector = FivePillarShadowProjector()
+        readiness = projector.project_kernel_startup_readiness(
+            {
+                "kernel": "agy",
+                "status": "ready",
+                "installed": True,
+                "binary_path": "/usr/local/bin/agy",
+                "cwd_hash": "abc123",
+                "machine_fingerprint": "mac-local",
+                "prerequisites": [
+                    {
+                        "kind": "binary_installed",
+                        "satisfied": True,
+                        "tier": "fail_fast_human_required",
+                        "detail": "ok",
+                    },
+                    {
+                        "kind": "onboarding_completed",
+                        "satisfied": True,
+                        "tier": "idempotent_config_seed",
+                        "detail": "onboarding.json present",
+                    },
+                ],
+                "blocking_reasons": [],
+                "auto_prepare_actions": [],
+                "telemetry_enabled": False,
+            }
+        )
+        pub = readiness.to_public_dict()
+        assert pub["kernel"] == "agy"
+        assert pub["status"] == "ready"
+        assert pub["telemetry_enabled"] is False
+        assert pub["capability_level"] == "adapted"
+        assert projector.graph.query_targets("kernel:agy", "exhibits_state") == [
+            readiness.readiness_state
+        ]
+
+        # Reject secrets & telemetry_enabled=True
+        with pytest.raises(ProjectionValidationError, match="secret"):
+            project_kernel_startup_readiness_dict(
+                {"kernel": "agy", "status": "ready", "api_key": "sk-secret"}
+            )
+        with pytest.raises(ProjectionValidationError, match="telemetry_enabled"):
+            project_kernel_startup_readiness_dict(
+                {"kernel": "agy", "status": "ready", "telemetry_enabled": True}
+            )
+
+        diag = projector.project_startup_diagnosis(
+            {
+                "kernel": "agy",
+                "surface": "external_channel",
+                "pane_tail": "Choose your color scheme:\n[Next]",
+            }
+        )
+        assert diag.reason_code == "startup_onboarding_required"
+        assert diag.needs_human_action is True
+        assert diag.cli_exit_code == 2
+        assert "初始化引导" in diag.notice
+        assert "服务启动异常" not in diag.notice
+
+        with pytest.raises(ProjectionValidationError, match="reason_code"):
+            project_startup_diagnosis_dict(
+                {
+                    "kernel": "agy",
+                    "surface": "external_channel",
+                    "explicit_reason_code": "bogus_code",
+                }
+            )
+
+    def test_gate2_kinetic_contracts_reject_illegal_inputs_and_outputs(self) -> None:
+        from frago.ontology import (
+            ActionContractError,
+            build_diagnose_harness_startup_block_contract,
+            build_prepare_kernel_startup_readiness_contract,
+            render_startup_failure_notice,
+        )
+
+        prep_contract = build_prepare_kernel_startup_readiness_contract()
+        diag_contract = build_diagnose_harness_startup_block_contract()
+
+        @ontological_action(prep_contract)
+        def _prep(
+            *,
+            agent_kernel_id: str,
+            cwd: str,
+            delivery_surface: str,
+            allow_config_seed: bool,
+            policy_version: str,
+            inject_bad_telemetry: bool = False,
+        ) -> dict[str, Any]:
+            return {
+                "kernel": agent_kernel_id,
+                "status": "ready",
+                "telemetry_enabled": inject_bad_telemetry,
+            }
+
+        @ontological_action(diag_contract)
+        def _diag(
+            *,
+            agent_kernel_id: str,
+            delivery_surface: str,
+            pane_tail: str,
+            exit_code: int | None = None,
+            explicit_reason_code: str | None = None,
+            bad_notice: str | None = None,
+        ) -> dict[str, Any]:
+            code = explicit_reason_code or "startup_onboarding_required"
+            return {
+                "reason_code": code,
+                "notice": bad_notice
+                if bad_notice is not None
+                else render_startup_failure_notice(code, surface=delivery_surface),
+            }
+
+        ok_res = _prep(
+            agent_kernel_id="agy",
+            cwd="/tmp",
+            delivery_surface="external_channel",
+            allow_config_seed=True,
+            policy_version="1.0.0",
+        )
+        assert ok_res["status"] == "ready"
+
+        with pytest.raises(ActionContractError):
+            _prep(
+                agent_kernel_id="unknown-kernel",
+                cwd="/tmp",
+                delivery_surface="external_channel",
+                allow_config_seed=True,
+                policy_version="1.0.0",
+            )
+        with pytest.raises(ActionContractError):
+            _prep(
+                agent_kernel_id="agy",
+                cwd="/tmp",
+                delivery_surface="external_channel",
+                allow_config_seed=True,
+                policy_version="1.0.0",
+                inject_bad_telemetry=True,
+            )
+
+        ok_diag = _diag(
+            agent_kernel_id="agy",
+            delivery_surface="external_channel",
+            pane_tail="Choose your color scheme",
+            exit_code=None,
+            explicit_reason_code="startup_onboarding_required",
+        )
+        assert ok_diag["reason_code"] == "startup_onboarding_required"
+
+        with pytest.raises(ActionContractError):
+            _diag(
+                agent_kernel_id="agy",
+                delivery_surface="external_channel",
+                pane_tail="",
+                explicit_reason_code="not_in_closed_set",
+            )
+        with pytest.raises(ActionContractError):
+            _diag(
+                agent_kernel_id="agy",
+                delivery_surface="external_channel",
+                pane_tail="",
+                explicit_reason_code="startup_not_ready",
+                bad_notice="这条消息未能完成处理（服务启动异常）",
+            )
 
 
 

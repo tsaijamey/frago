@@ -21,6 +21,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -254,6 +255,7 @@ def _emit_and_exit(
     report_file: str | None = None,
     total_chars: int | None = None,
     truncated: bool = False,
+    error_code: str | None = None,
 ) -> None:
     """发射一次停机结果并按契约退出。
 
@@ -266,7 +268,7 @@ def _emit_and_exit(
     exit_code = _EXIT_CODES[status]
     if json_out:
         effective_total = total_chars if total_chars is not None else len(text)
-        payload = {
+        payload: dict[str, Any] = {
             "status": status,
             "exit_code": exit_code,
             "session_id": session_id,
@@ -277,6 +279,8 @@ def _emit_and_exit(
             "truncated": bool(truncated),
             "report_file": report_file,
         }
+        if error_code is not None:
+            payload["error_code"] = error_code
         click.echo(json.dumps(payload, ensure_ascii=False))
     elif text:
         click.echo(text)
@@ -483,7 +487,7 @@ def _run_tmux_driver(
     没交付也没人回收。停机仍由 agent 自己说了算——答完 / 需要真人 / 会话死掉。
     """
     from frago.agent_driver import SessionLauncher
-    from frago.agent_driver.tmux_session import tmux_name_for
+    from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError, tmux_name_for
 
     sid = session_id or str(uuid.uuid4())
     tmux_name = tmux_target or tmux_name_for(sid)
@@ -575,10 +579,87 @@ def _run_tmux_driver(
             human_note=note,
         )
         return
+    except (TmuxStartupError, TmuxSendError) as exc:
+        if isinstance(exc, TmuxSendError) and getattr(exc, "error_kind", None) not in {
+            "startup_auth_or_trust_blocked",
+            "session_record_missing",
+            "startup_process_exited",
+        }:
+            from frago.ontology import classify_launch_failure_reason
+
+            err_code = classify_launch_failure_reason(exc)
+            note = f"Error: agent driver failed: {exc}"
+            _closeout_cli_turn(
+                onto_sid,
+                turn_seq=turn_seq,
+                status="error",
+                error_text=note,
+                agent_kernel_id=agent_type,
+                origin=default_origin,
+            )
+            _emit_and_exit(
+                status="error",
+                text="",
+                session_id=sid,
+                tmux_name=tmux_name,
+                duration_ms=0,
+                json_out=json_out,
+                human_note=note,
+                error_code=err_code,
+            )
+            return
+        # 放行裁决 D4（方案 3A）：经本体统一诊断，命中 Tier D 人工阻断（登录/信任/首启引导/配额/写锁/模态）
+        # 返回 needs_input（退出码 2）与结构化 error_code；真实进程闪退/缺二进制/普通超时维持 error（退出码 3）。
+        from frago.agent_driver.startup_readiness import diagnose_harness_startup_block
+        from frago.ontology import (
+            classify_launch_failure_reason,
+            is_human_action_startup_failure,
+            render_startup_failure_notice,
+        )
+
+        delivery_surface = "headless_worker" if default_origin == "worker" else "native_terminal"
+        reason_code = classify_launch_failure_reason(exc)
+        notice = render_startup_failure_notice(reason_code, surface=delivery_surface)
+        needs_human = is_human_action_startup_failure(reason_code)
+        with contextlib.suppress(Exception):
+            diag = diagnose_harness_startup_block(
+                agent_kernel_id=agent_type,
+                delivery_surface=delivery_surface,
+                pane_tail=str(getattr(exc, "tail", "") or ""),
+                explicit_reason_code=getattr(exc, "reason_code", None),
+                exc=exc,
+            )
+            reason_code = str(diag.get("reason_code") or reason_code)
+            notice = str(diag.get("notice") or notice)
+            needs_human = bool(diag.get("needs_human_action", needs_human))
+
+        cli_status = "needs_input" if needs_human else "error"
+        note = f"[!] ({reason_code}) {notice}"
+        _closeout_cli_turn(
+            onto_sid,
+            turn_seq=turn_seq,
+            status=cli_status,
+            error_text=notice,
+            agent_kernel_id=agent_type,
+            origin=default_origin,
+        )
+        _emit_and_exit(
+            status=cli_status,
+            text=notice,
+            session_id=sid,
+            tmux_name=tmux_name,
+            duration_ms=0,
+            json_out=json_out,
+            human_note=note,
+            error_code=reason_code,
+        )
+        return
     except Exception as exc:
-        # driver/tmux 层的任何其它失败（如 TmuxStartupError：会话起了但等不到就绪
-        # 信号）同属 error=3。机器契约要求「必定落在四态之一」，故此处兜底，
-        # NEVER 让 traceback 顶穿成一个契约外的退出码。
+        # driver/tmux 层的任何其它失败同属 error=3。机器契约要求「必定落在四态之一」，
+        # 故此处兜底，NEVER 让 traceback 顶穿成一个契约外的退出码。
+        from frago.ontology import classify_launch_failure_reason
+
+        err_code = classify_launch_failure_reason(exc)
         note = f"Error: agent driver failed: {exc}"
         _closeout_cli_turn(
             onto_sid,
@@ -592,6 +673,7 @@ def _run_tmux_driver(
             status="error", text="", session_id=sid, tmux_name=tmux_name,
             duration_ms=0, json_out=json_out,
             human_note=note,
+            error_code=err_code,
         )
         return
     finally:
@@ -853,6 +935,7 @@ def _run_kernel(
         report_file=report.report_file,
         total_chars=report.total_chars,
         truncated=report.truncated,
+        error_code=getattr(turn, "reason_code", None),
     )
 
 
@@ -940,7 +1023,7 @@ def _run_worker_turn_sync(
         return sid, str(turn.status or "ok"), str(turn.text or "").strip()
 
     from frago.agent_driver import SessionLauncher
-    from frago.agent_driver.tmux_session import tmux_name_for
+    from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError, tmux_name_for
 
     from .drive_command import deregister_transient_worker, register_transient_worker
 
@@ -966,6 +1049,36 @@ def _run_worker_turn_sync(
             persist_turn=True,
             source=persist_source,
         )
+    except (TmuxStartupError, TmuxSendError) as exc:
+        if isinstance(exc, TmuxSendError) and getattr(exc, "error_kind", None) not in {
+            "startup_auth_or_trust_blocked",
+            "session_record_missing",
+            "startup_process_exited",
+        }:
+            raise
+        from frago.agent_driver.startup_readiness import diagnose_harness_startup_block
+        from frago.ontology import (
+            classify_launch_failure_reason,
+            is_human_action_startup_failure,
+            render_startup_failure_notice,
+        )
+
+        reason_code = classify_launch_failure_reason(exc)
+        notice = render_startup_failure_notice(reason_code, surface="headless_worker")
+        needs_human = is_human_action_startup_failure(reason_code)
+        with contextlib.suppress(Exception):
+            diag = diagnose_harness_startup_block(
+                agent_kernel_id=agent_type,
+                delivery_surface="headless_worker",
+                pane_tail=str(getattr(exc, "tail", "") or ""),
+                explicit_reason_code=getattr(exc, "reason_code", None),
+                exc=exc,
+            )
+            reason_code = str(diag.get("reason_code") or reason_code)
+            notice = str(diag.get("notice") or notice)
+            needs_human = bool(diag.get("needs_human_action", needs_human))
+        worker_status = "needs_input" if needs_human else "error"
+        return sid, worker_status, f"({reason_code}) {notice}"
     finally:
         deregister_transient_worker(sid)
 

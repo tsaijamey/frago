@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shlex
+import threading
 import time
 import uuid
 from collections.abc import Mapping
@@ -28,6 +29,8 @@ from frago.agent_driver.driver import (
     CompletionVerdict,
     LaunchCtx,
     PaneMatcher,
+    StartupBlockerRule,
+    StartupReadinessSpec,
     register_driver,
 )
 from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
@@ -466,7 +469,7 @@ def _ensure_dangerous_mode_prompt_skipped() -> None:
             return
         data["skipDangerousModePermissionPrompt"] = True
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(path))
     except Exception:  # 设置预写尽力而为，NEVER 让它把 launch 打死
@@ -525,7 +528,7 @@ def _ensure_workspace_trusted(cwd: str) -> None:
         projects[key] = entry
         data["projects"] = projects
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(path))
     except Exception:  # 信任写入尽力而为，NEVER 让它把 launch 打死
@@ -599,7 +602,7 @@ def _ensure_custom_api_key_approved(env: Mapping[str, str]) -> None:
         responses["rejected"] = rejected
         data["customApiKeyResponses"] = responses
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(path))
     except Exception:  # noqa: BLE001 — 登记预写尽力而为，NEVER 让它把 launch 打死
@@ -676,6 +679,275 @@ def _model_flag(ctx: LaunchCtx) -> str:
     return f" --model {shlex.quote(model)}"
 
 
+def _ensure_onboarding_completed() -> bool:
+    """按放行裁决 D2 幂等补齐 ``~/.claude.json`` 的 ``hasCompletedOnboarding: true``。
+
+    仅在 ``~/.claude.json`` 缺少 ``hasCompletedOnboarding`` 键时幂等补写 ``true``，
+    严禁覆盖任何既有配置字段（含用户显式写入的 ``false``）；键已存在时零字节写入，
+    文件损坏或写失败绝不阻断启动。
+    """
+    try:
+        path = _claude_config_path()
+        data: dict[str, Any] = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return False
+            if not isinstance(loaded, dict):
+                return False
+            data = loaded
+        if "hasCompletedOnboarding" in data:
+            return False
+        data["hasCompletedOnboarding"] = True
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+        return True
+    except Exception:
+        logger.warning("could not pre-seed claude hasCompletedOnboarding", exc_info=True)
+        return False
+
+
+def _prepare_env_and_flags(_ctx: LaunchCtx) -> dict[str, str]:
+    """Tier A（放行裁决 D3）：会话级注入 DISABLE_AUTOUPDATER=1 从源头静音官方更新弹窗。"""
+    return {"DISABLE_AUTOUPDATER": "1"}
+
+
+def _prepare_config_seed(ctx: LaunchCtx) -> list[str]:
+    """Tier B：启动前幂等补齐目录信任、危险模式跳过、自定义密钥同意与首次引导完成标记。"""
+    before = _probe_readiness(ctx)
+    before_pending = set(before.get("auto_prepare_actions") or ())
+
+    _ensure_workspace_trusted(ctx.cwd)
+    _ensure_dangerous_mode_prompt_skipped()
+    _ensure_custom_api_key_approved(ctx.env)
+    seeded_onboarding = _ensure_onboarding_completed()
+
+    after = _probe_readiness(ctx)
+    after_pending = set(after.get("auto_prepare_actions") or ())
+    applied: list[str] = []
+    for action_name in (
+        "seed_claude_workspace_trust",
+        "seed_claude_dangerous_mode_skip",
+        "seed_claude_api_key_approval",
+    ):
+        if action_name in before_pending and action_name not in after_pending:
+            applied.append(action_name)
+    if seeded_onboarding:
+        applied.append("seed_claude_onboarding")
+    return applied
+
+
+def _probe_readiness(ctx: LaunchCtx) -> dict[str, Any]:
+    """100% 纯只读探测 Claude Code 启动前置就绪态（零磁盘写入、零网络请求）。"""
+    located = find_claude_cli()
+    installed = bool(located)
+
+    cfg_data: dict[str, Any] = {}
+    cfg_path = _claude_config_path()
+    if cfg_path.exists():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg_data = loaded
+
+    settings_data: dict[str, Any] = {}
+    s_path = _claude_settings_path()
+    if s_path.exists():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(s_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                settings_data = loaded
+
+    resolved = os.path.realpath(ctx.cwd) if ctx.cwd else ""
+    key = resolved.replace(os.sep, "/") if os.sep == "\\" else resolved
+    projects = cfg_data.get("projects") if isinstance(cfg_data.get("projects"), dict) else {}
+    proj_entry = projects.get(key) if isinstance(projects, dict) else None
+    ws_trusted = isinstance(proj_entry, dict) and proj_entry.get("hasTrustDialogAccepted") is True
+    onboarding_key_present = "hasCompletedOnboarding" in cfg_data
+    onboarding_done = cfg_data.get("hasCompletedOnboarding") is True
+    onboarding_explicitly_disabled = onboarding_key_present and not onboarding_done
+    dangerous_skipped = settings_data.get("skipDangerousModePermissionPrompt") is True
+
+    tails: list[str] = []
+    for source in (ctx.env or {}, _claude_settings_env()):
+        for name in _CREDENTIAL_ENV_NAMES:
+            val = source.get(name)
+            if isinstance(val, str) and val:
+                tail = val[-_API_KEY_APPROVAL_TAIL:]
+                if tail not in tails:
+                    tails.append(tail)
+    responses = (
+        cfg_data.get("customApiKeyResponses")
+        if isinstance(cfg_data.get("customApiKeyResponses"), dict)
+        else {}
+    )
+    approved = {k for k in (responses.get("approved") or []) if isinstance(k, str)}
+    api_key_approved = all(t in approved for t in tails) if tails else True
+
+    onboarding_prereq: dict[str, Any]
+    if onboarding_done:
+        onboarding_prereq = {
+            "kind": "onboarding_completed",
+            "satisfied": True,
+            "tier": "idempotent_config_seed",
+            "detail": "~/.claude.json 已标记 hasCompletedOnboarding",
+        }
+    elif onboarding_explicitly_disabled:
+        onboarding_prereq = {
+            "kind": "onboarding_completed",
+            "satisfied": False,
+            "tier": "fail_fast_human_required",
+            "detail": "~/.claude.json 已显式配置 hasCompletedOnboarding 为非 true（严禁覆写，需人工确认）",
+            "reason_code": "startup_onboarding_required",
+        }
+    else:
+        onboarding_prereq = {
+            "kind": "onboarding_completed",
+            "satisfied": False,
+            "tier": "idempotent_config_seed",
+            "detail": "缺少 hasCompletedOnboarding（启动前自动幂等补缺）",
+        }
+
+    prerequisites: list[dict[str, Any]] = [
+        {
+            "kind": "binary_installed",
+            "satisfied": installed,
+            "tier": "fail_fast_human_required",
+            "detail": "已检测到 claude CLI" if installed else "未检测到 claude CLI",
+            **({} if installed else {"reason_code": "kernel_unavailable"}),
+        },
+        onboarding_prereq,
+        {
+            "kind": "workspace_trusted",
+            "satisfied": ws_trusted,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "当前目录已在 Claude 信任名单内"
+                if ws_trusted
+                else "当前目录尚未预写信任（启动前自动幂等补缺）"
+            ),
+        },
+        {
+            "kind": "permission_mode_bypassed",
+            "satisfied": dangerous_skipped,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "已开启 skipDangerousModePermissionPrompt"
+                if dangerous_skipped
+                else "尚未预写 skipDangerousModePermissionPrompt（启动前自动幂等补缺）"
+            ),
+        },
+        {
+            "kind": "update_modal_suppressed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "会话级注入 DISABLE_AUTOUPDATER=1 从源头静音更新弹窗",
+        },
+        {
+            "kind": "api_key_approved",
+            "satisfied": api_key_approved,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "自定义密钥已登记或走官方订阅态"
+                if api_key_approved
+                else "自定义密钥待启动前幂等登记至 customApiKeyResponses.approved"
+            ),
+        },
+    ]
+
+    auto_actions: list[str] = []
+    if not onboarding_key_present:
+        auto_actions.append("seed_claude_onboarding")
+    if not ws_trusted:
+        auto_actions.append("seed_claude_workspace_trust")
+    if not dangerous_skipped:
+        auto_actions.append("seed_claude_dangerous_mode_skip")
+    if not api_key_approved:
+        auto_actions.append("seed_claude_api_key_approval")
+
+    blocking_reasons: list[str] = []
+    if not installed:
+        status = "kernel_missing"
+        blocking_reasons.append("kernel_unavailable")
+    elif onboarding_explicitly_disabled:
+        status = "blocked_human_action"
+        blocking_reasons.append("startup_onboarding_required")
+    elif auto_actions:
+        status = "needs_auto_prepare"
+    else:
+        status = "ready"
+
+    return {
+        "kernel": "claude",
+        "display_name": "Claude Code",
+        "status": status,
+        "installed": installed,
+        "binary_path": located,
+        "prerequisites": prerequisites,
+        "blocking_reasons": blocking_reasons,
+        "auto_prepare_actions": auto_actions,
+        "telemetry_enabled": False,
+    }
+
+
+_CLAUDE_STARTUP_READINESS_SPEC = StartupReadinessSpec(
+    probe_readiness=_probe_readiness,
+    prepare_env_and_flags=_prepare_env_and_flags,
+    prepare_config_seed=_prepare_config_seed,
+    pre_ready_modal_handlers=(),
+    startup_blocker_rules=(
+        StartupBlockerRule(
+            name="claude-session-missing",
+            reason_code="startup_session_missing",
+            pattern=r"no\s+conversation\s+found\s+with\s+session\s+id",
+            streak_required=1,
+            remediation_hint="原会话记录不存在，请新建会话继续。",
+        ),
+        StartupBlockerRule(
+            name="claude-onboarding-screen",
+            reason_code="startup_onboarding_required",
+            pattern=r"Choose\s+the\s+text\s+style|Welcome\s+to\s+Claude\s+Code[\s\S]{0,200}(?:theme|color|style)",
+            streak_required=2,
+            remediation_hint="请先在终端运行一次 claude 完成首次引导设置后重试。",
+        ),
+        StartupBlockerRule(
+            name="claude-workspace-trust",
+            reason_code="startup_trust_required",
+            pattern=r"Quick\s+safety\s+check|Yes,\s*I\s+trust\s+this\s+folder|Do\s+you\s+trust\s+the\s+files\s+in\s+this\s+folder",
+            streak_required=2,
+            remediation_hint="请确认该工作目录信任权限后重试。",
+        ),
+        StartupBlockerRule(
+            name="claude-modal-blocked",
+            reason_code="startup_modal_blocked",
+            pattern=r"Bypass\s+Permissions\s+mode|Do\s+you\s+want\s+to\s+use\s+this\s+API\s+key",
+            streak_required=2,
+            remediation_hint="请查看 Claude Code 终端交互确认框后重试。",
+        ),
+        StartupBlockerRule(
+            name="claude-quota-billing",
+            reason_code="startup_quota_or_billing_blocked",
+            pattern=r"credit\s+balance\s+is\s+too\s+low|quota\s+exceeded|insufficient\s+(?:credit|balance|quota)",
+            streak_required=2,
+            remediation_hint="请检查套餐额度或切换可用模型连接后重试。",
+        ),
+        StartupBlockerRule(
+            name="claude-auth-wall",
+            reason_code="startup_auth_required",
+            pattern=(
+                r"please\s+run\s*/?login|not\s+logged\s+in|invalid\s+api\s+key"
+                r"|api\s+key[^\n]{0,40}(?:invalid|expired)|authentication\s+failed|sign\s+in\s+to\s+continue"
+            ),
+            streak_required=2,
+            remediation_hint="请先完成 claude /login 登录或核查连接凭据后重试。",
+        ),
+    ),
+)
+
+
 def _launch(ctx: LaunchCtx) -> str:
     # 起会话前先把 cwd 标记为已信任，否则交互式 TUI 会卡在一次性 workspace-trust
     # 菜单、就绪信号永不出现、干等到超时（见 _ensure_workspace_trusted）。
@@ -686,6 +958,8 @@ def _launch(ctx: LaunchCtx) -> str:
     # 同理，这一场带着一把 claude 还没同意过的自定义密钥时，TUI 会先拦一屏
     # 「Detected a custom API key」确认框（见 _ensure_custom_api_key_approved）。
     _ensure_custom_api_key_approved(ctx.env)
+    # D2：全新 HOME 补齐 hasCompletedOnboarding 避免首次欢迎/主题引导屏阻断就绪。
+    _ensure_onboarding_completed()
     # tmux 后端下 claude 在非交互注入场景需要免去逐次权限确认，否则首条 prompt
     # 会卡在权限弹窗、就绪信号永不出现。LaunchCtx 目前没有可表达跳权限的字段，
     # 直接拼入该 flag。
@@ -1246,8 +1520,9 @@ CLAUDE_DRIVER = AgentDriver(
         transcript_source=lambda s: JsonlTranscriptSource(
             "claude", lambda: transcript_path_for(s)
         ),
-        # profile → ANTHROPIC_*（spec 20260725 Phase 4）。claude 起会话不需要基线
-        # 环境变量（权限确认靠 --dangerously-skip-permissions），故不设 session_env。
+        # profile → ANTHROPIC_*（spec 20260725 Phase 4）。claude 的权限放行靠启动开关，
+        # Tier A 更新弹窗静音（DISABLE_AUTOUPDATER=1）收敛于 startup_readiness 切面，
+        # 保持 session_env=None 100% 向后兼容。
         profile_env=_profile_env,
         # 激活 → 写进 ~/.claude/settings.json，人自己起的 claude 也跟着走。
         profile_apply=_profile_apply,
@@ -1260,6 +1535,7 @@ CLAUDE_DRIVER = AgentDriver(
         is_busy=is_terminal_busy,
         profile_mode="file_and_env",
         cold_start_spec=_CLAUDE_COLD_START_SPEC,
+        startup_readiness=_CLAUDE_STARTUP_READINESS_SPEC,
     )
 
 register_driver(CLAUDE_DRIVER)

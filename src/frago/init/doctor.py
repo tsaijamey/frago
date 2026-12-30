@@ -314,6 +314,16 @@ def _check_optional_tools() -> dict[str, Any]:
     }
 
 
+def _check_kernels_readiness(cwd: str | None = None) -> dict[str, dict[str, Any]]:
+    """纯只读探测全部活跃受管内核的启动前置就绪态（零磁盘写入、零外部网络请求）。"""
+    from frago.agent_driver.startup_readiness import probe_all_kernels_readiness
+
+    return probe_all_kernels_readiness(
+        cwd=cwd or os.getcwd(),
+        delivery_surface="native_terminal",
+    )
+
+
 def run_diagnostics(port: int | None = None) -> dict[str, Any]:
     """Run unified read-only bare-machine diagnostics and return JSON-ready snapshot."""
     uv_info = _check_uv()
@@ -328,6 +338,7 @@ def run_diagnostics(port: int | None = None) -> dict[str, Any]:
     sac_info = _check_smart_app_control()
     apparmor_info = _check_apparmor_userns()
     optional_tools = _check_optional_tools()
+    kernels_readiness = _check_kernels_readiness()
 
     issues: list[dict[str, Any]] = []
 
@@ -419,5 +430,6 @@ def run_diagnostics(port: int | None = None) -> dict[str, Any]:
             "apparmor_userns": apparmor_info,
             "optional_tools": optional_tools,
         },
+        "kernels_readiness": kernels_readiness,
         "issues": issues,
     }

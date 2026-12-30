@@ -54,6 +54,8 @@ from frago.agent_driver.driver import (
     CompletionVerdict,
     LaunchCtx,
     PaneMatcher,
+    StartupBlockerRule,
+    StartupReadinessSpec,
     register_driver,
 )
 from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError, _pane_tail
@@ -73,6 +75,8 @@ logger = logging.getLogger(__name__)
 # 留着审批门就等于让第一次写文件卡住整轮。真人自己敲 codex 时这些开关一个都不在。
 _BASE_FLAGS = (
     "-c check_for_update_on_startup=false "
+    "-c notice.hide_full_access_warning=true "
+    "-c notice.hide_rate_limit_model_nudge=true "
     "--dangerously-bypass-hook-trust "
     "--dangerously-bypass-approvals-and-sandbox"
 )
@@ -1277,6 +1281,146 @@ def _list_native_models() -> list[dict[str, str]]:
     return items
 
 
+def _prepare_config_seed(ctx: LaunchCtx) -> list[str]:
+    """Tier B：启动前幂等补齐 Codex 工作目录信任（基于 rollout 原目录 realpath 锁定）。"""
+    effective_cwd = _resolve_launch_cwd(ctx)
+    abspath = os.path.realpath(effective_cwd) if effective_cwd else ""
+    text = ""
+    path = _config_path()
+    if path.exists():
+        with contextlib.suppress(OSError):
+            text = path.read_text(encoding="utf-8")
+    already = bool(abspath) and _already_trusted(text, abspath)
+    _ensure_workspace_trusted(effective_cwd)
+    return [] if already else ["seed_codex_workspace_trust"]
+
+
+def _probe_readiness(ctx: LaunchCtx) -> dict[str, Any]:
+    """100% 纯只读探测 Codex CLI 启动前置就绪态（零磁盘写入、零网络请求）。"""
+    located = find_agent_cli("codex")
+    installed = bool(located)
+
+    effective_cwd = _resolve_launch_cwd(ctx)
+    abspath = os.path.realpath(effective_cwd) if effective_cwd else ""
+    text = ""
+    path = _config_path()
+    if path.exists():
+        with contextlib.suppress(OSError):
+            text = path.read_text(encoding="utf-8")
+    ws_trusted = bool(abspath) and _already_trusted(text, abspath)
+
+    prerequisites: list[dict[str, Any]] = [
+        {
+            "kind": "binary_installed",
+            "satisfied": installed,
+            "tier": "fail_fast_human_required",
+            "detail": "已检测到 codex CLI" if installed else "未检测到 codex CLI",
+            **({} if installed else {"reason_code": "kernel_unavailable"}),
+        },
+        {
+            "kind": "workspace_trusted",
+            "satisfied": ws_trusted,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "当前目录已在 config.toml 标记 trusted"
+                if ws_trusted
+                else "当前目录尚未预写信任（启动前自动幂等补缺）"
+            ),
+        },
+        {
+            "kind": "permission_mode_bypassed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "启动命令携带 --dangerously-bypass-hook-trust 与 --dangerously-bypass-approvals-and-sandbox",
+        },
+        {
+            "kind": "update_modal_suppressed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "启动命令携带 -c check_for_update_on_startup=false 从源头静音更新弹窗",
+        },
+        {
+            "kind": "runtime_notice_suppressed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "会话级参数静音 full_access_warning 与 rate_limit_model_nudge 横幅",
+        },
+    ]
+
+    auto_actions: list[str] = [] if ws_trusted else ["seed_codex_workspace_trust"]
+    blocking_reasons: list[str] = []
+    if not installed:
+        status = "kernel_missing"
+        blocking_reasons.append("kernel_unavailable")
+    elif auto_actions:
+        status = "needs_auto_prepare"
+    else:
+        status = "ready"
+
+    return {
+        "kernel": "codex",
+        "display_name": "Codex CLI",
+        "status": status,
+        "installed": installed,
+        "binary_path": located,
+        "prerequisites": prerequisites,
+        "blocking_reasons": blocking_reasons,
+        "auto_prepare_actions": auto_actions,
+        "telemetry_enabled": False,
+    }
+
+
+_CODEX_STARTUP_READINESS_SPEC = StartupReadinessSpec(
+    probe_readiness=_probe_readiness,
+    prepare_env_and_flags=None,
+    prepare_config_seed=_prepare_config_seed,
+    pre_ready_modal_handlers=(),
+    startup_blocker_rules=(
+        StartupBlockerRule(
+            name="codex-single-writer-lock",
+            reason_code="startup_single_writer_locked",
+            pattern=_LOCK_SCREEN,
+            streak_required=2,
+            remediation_hint="该会话已在其他终端或客户端打开，请先关闭另一处窗口后重试。",
+        ),
+        StartupBlockerRule(
+            name="codex-session-missing",
+            reason_code="startup_session_missing",
+            pattern=r"No\s+saved\s+session\s+found\s+with\s+ID",
+            streak_required=1,
+            remediation_hint="原会话记录不存在，请新建会话继续。",
+        ),
+        StartupBlockerRule(
+            name="codex-workspace-trust",
+            reason_code="startup_trust_required",
+            pattern=(
+                r"Do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+directory"
+                r"|Choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
+            ),
+            streak_required=2,
+            remediation_hint="请确认该工作目录信任权限后重试。",
+        ),
+        StartupBlockerRule(
+            name="codex-quota-billing",
+            reason_code="startup_quota_or_billing_blocked",
+            pattern=r"insufficient\s+(?:credit|balance|quota)|quota\s+exceeded",
+            streak_required=2,
+            remediation_hint="请检查账号额度或切换可用模型后重试。",
+        ),
+        StartupBlockerRule(
+            name="codex-auth-wall",
+            reason_code="startup_auth_required",
+            pattern=(
+                r"not\s+logged\s+in|invalid\s+api\s+key|api\s+key[^\n]{0,40}(?:invalid|expired)"
+                r"|authentication\s+failed|please\s+(?:run\s*/?login|log\s*in|sign\s+in)"
+            ),
+            streak_required=2,
+            remediation_hint="请先完成 Codex CLI 登录或核查连接凭据后重试。",
+        ),
+    ),
+)
+
+
 register_driver(
     AgentDriver(
         agent_type="codex",
@@ -1314,5 +1458,6 @@ register_driver(
         patch_tool_names=("apply_patch",),
         cold_start_spec=_CODEX_COLD_START_SPEC,
         resolve_launch_cwd=_resolve_launch_cwd,
+        startup_readiness=_CODEX_STARTUP_READINESS_SPEC,
     )
 )

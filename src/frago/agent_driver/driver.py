@@ -142,6 +142,58 @@ class ExceptionHandler:
 
 
 @dataclass(frozen=True)
+class PreReadyModalHandler:
+    """Tier C 就绪前良性弹窗单键兜底处理器（受单次启动最大触发上限约束）。
+
+    严禁对多步引导向导模拟方向键、Tab 或 Enter；仅限无合规/计费/安全副作用的
+    纯 UI 单键弹窗（如老版 OpenCode 更新提示框按 Escape）。
+    """
+
+    name: str
+    trigger: PaneMatcher
+    action: Callable[[TmuxAgentSession], None]
+    max_attempts: int = 2
+
+
+@dataclass(frozen=True)
+class StartupBlockerRule:
+    """Tier D 启动期真实阻断秒级 fail-fast 规则（连续命中 streak_required 拍即中断）。"""
+
+    name: str
+    reason_code: str
+    pattern: str
+    streak_required: int = 2
+    remediation_hint: str | None = None
+
+    @property
+    def regex(self) -> re.Pattern[str]:
+        return re.compile(self.pattern, re.IGNORECASE | re.MULTILINE)
+
+    def matches(self, text: str) -> bool:
+        if not text:
+            return False
+        return self.regex.search(text) is not None
+
+
+@dataclass(frozen=True)
+class StartupReadinessSpec:
+    """驱动声明的启动前置就绪四档正交契约（对齐本体 `KernelStartupPolicy`）。
+
+    - ``probe_readiness``：100% 纯只读体检（零磁盘写入、零外部网络请求）；
+    - ``prepare_env_and_flags``：Tier A 会话级源头静音环境变量（零改写宿主机配置）；
+    - ``prepare_config_seed``：Tier B 启动前幂等补缺（先读后判、零覆写已有键、原子写、失败不阻断）；
+    - ``pre_ready_modal_handlers``：Tier C 就绪前单键良性弹窗兜底；
+    - ``startup_blocker_rules``：Tier D 启动期真实阻断秒级 fail-fast 特征规则。
+    """
+
+    probe_readiness: Callable[[LaunchCtx], dict[str, Any]] | None = None
+    prepare_env_and_flags: Callable[[LaunchCtx], dict[str, str]] | None = None
+    prepare_config_seed: Callable[[LaunchCtx], list[str]] | None = None
+    pre_ready_modal_handlers: tuple[PreReadyModalHandler, ...] = ()
+    startup_blocker_rules: tuple[StartupBlockerRule, ...] = ()
+
+
+@dataclass(frozen=True)
 class IdentityProbeFacet:
     """切面 1：刚性身份与二进制探针契约。"""
 
@@ -245,8 +297,17 @@ class SubscriptionProbeFacet:
 
 
 @dataclass(frozen=True)
+class StartupReadinessFacet:
+    """切面 9/10：受管内核启动前置就绪与四档治理契约（对应本体 `startup_readiness` 切面）。"""
+
+    spec: StartupReadinessSpec | None = None
+    capability_level: str = "adapted"
+    unsupported_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class AgentDriverFacets:
-    """结构化汇聚八大正交切面的聚合视图。"""
+    """结构化汇聚正交能力切面的聚合视图。"""
 
     identity_probe: IdentityProbeFacet
     lifecycle_action: LifecycleActionFacet
@@ -256,6 +317,7 @@ class AgentDriverFacets:
     hook_injection: HookInjectionFacet
     busy_probe: BusyProbeFacet = field(default_factory=BusyProbeFacet)
     subscription_probe: SubscriptionProbeFacet = field(default_factory=SubscriptionProbeFacet)
+    startup_readiness: StartupReadinessFacet = field(default_factory=StartupReadinessFacet)
 
     def get_facet(self, name: str) -> Any:
         try:
@@ -273,6 +335,7 @@ class AgentDriverFacets:
             "context_watermark": self.context_watermark,
             "hook_injection": self.hook_injection,
             "subscription_probe": self.subscription_probe,
+            "startup_readiness": self.startup_readiness,
         }
 
 
@@ -419,6 +482,8 @@ class AgentDriver:
     cold_start_spec: ColdStartSpec | None = None
     # 可选：启动工作目录归一化/同目录锁定钩子（如 Codex rollout 原目录 realpath 锁定）。
     resolve_launch_cwd: Callable[[LaunchCtx], str] | None = None
+    # 可选：启动前置就绪四档声明式契约（Tier A/B/C/D + 只读体检，对应本体 startup_readiness 切面）。
+    startup_readiness: StartupReadinessSpec | None = None
     # 可选：外部显式注入的完整切面结构覆盖。
     facets_override: AgentDriverFacets | None = None
 
@@ -460,6 +525,7 @@ class AgentDriver:
         awaiting_level = self.get_capability_level("awaiting_input_probe")
         busy_level = self.get_capability_level("busy_probe")
         sub_level = self.get_capability_level("subscription_probe")
+        readiness_level = self.get_capability_level("startup_readiness")
 
         return AgentDriverFacets(
             identity_probe=IdentityProbeFacet(
@@ -531,6 +597,15 @@ class AgentDriver:
                 unsupported_reason=(
                     f"subscription_probe_unsupported:{self.agent_type}"
                     if sub_level == "unsupported"
+                    else None
+                ),
+            ),
+            startup_readiness=StartupReadinessFacet(
+                spec=self.startup_readiness,
+                capability_level=readiness_level,
+                unsupported_reason=(
+                    f"startup_readiness_unsupported:{self.agent_type}"
+                    if readiness_level == "unsupported"
                     else None
                 ),
             ),

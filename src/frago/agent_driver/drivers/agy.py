@@ -58,6 +58,7 @@ import os
 import re
 import shlex
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -69,6 +70,8 @@ from frago.agent_driver.driver import (
     CompletionVerdict,
     LaunchCtx,
     PaneMatcher,
+    StartupBlockerRule,
+    StartupReadinessSpec,
     register_driver,
 )
 from frago.agent_driver.prompt_carrier import (
@@ -506,8 +509,13 @@ def _settings_path() -> Path:
     return agy_store.get_app_data_dir() / "settings.json"
 
 
-def _load_settings(path: Path) -> dict[str, Any] | None:
-    """读配置。文件不存在给空表；读不动给 None（调用方据此放弃写入）。"""
+def _onboarding_path() -> Path:
+    """agy 判断是否跳过首次双屏向导的真实状态文件（``cache/onboarding.json``）。"""
+    return agy_store.get_app_data_dir() / "cache" / "onboarding.json"
+
+
+def _load_json_dict(path: Path) -> dict[str, Any] | None:
+    """读 JSON 对象文件。不存在返回空表；损坏或非 dict 返回 None（严禁覆盖）。"""
     if not path.exists():
         return {}
     try:
@@ -515,6 +523,230 @@ def _load_settings(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError, TypeError):
         return None
     return loaded if isinstance(loaded, dict) else None
+
+
+def _load_settings(path: Path) -> dict[str, Any] | None:
+    """读配置。文件不存在给空表；读不动给 None（调用方据此放弃写入）。"""
+    return _load_json_dict(path)
+
+
+def _ensure_onboarding_ready() -> list[str]:
+    """按放行裁决 D1（方案 1A）幂等补齐 agy 首次引导标记，严格遵守四条治理红线。
+
+    1. 仅在 ``settings.json`` 缺少有效 ``colorScheme`` 时补写 ``"dark"``；已有任何合法
+       ``colorScheme`` / ``model`` / ``trustedWorkspaces`` 等键一个字节不动；
+    2. 仅在 ``cache/onboarding.json`` 缺失或 ``onboardingComplete != True`` 时原子写入
+       ``{"consumerOnboardingComplete": true, "enterpriseOnboardingComplete": false,
+       "onboardingComplete": true}``（保留其它已有键，绝不写入任何遥测开启标记）；
+    3. 已有合法终态时零字节写入（mtime 不变）；文件损坏或写失败绝不阻断启动。
+    """
+    applied: list[str] = []
+    try:
+        s_path = _settings_path()
+        s_data = _load_settings(s_path)
+        if s_data is not None:
+            existing_scheme = s_data.get("colorScheme")
+            if not (isinstance(existing_scheme, str) and existing_scheme.strip()):
+                s_data["colorScheme"] = "dark"
+                s_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = s_path.with_name(f"{s_path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(s_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(str(tmp), str(s_path))
+                applied.append("seed_agy_color_scheme")
+    except Exception:
+        logger.warning("could not pre-seed agy colorScheme", exc_info=True)
+
+    try:
+        o_path = _onboarding_path()
+        o_data = _load_json_dict(o_path)
+        if o_data is not None and o_data.get("onboardingComplete") is not True:
+            updated = dict(o_data)
+            updated["consumerOnboardingComplete"] = True
+            updated["enterpriseOnboardingComplete"] = bool(
+                updated.get("enterpriseOnboardingComplete", False)
+            )
+            updated["onboardingComplete"] = True
+            o_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = o_path.with_name(f"{o_path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp), str(o_path))
+            applied.append("seed_agy_onboarding_complete")
+    except Exception:
+        logger.warning("could not pre-seed agy cache/onboarding.json", exc_info=True)
+
+    return applied
+
+
+def _prepare_config_seed(ctx: LaunchCtx) -> list[str]:
+    """Tier B：启动前幂等补齐 agy 目录信任与首次引导标记（先读后判、零覆写、零遥测）。"""
+    applied: list[str] = []
+    try:
+        resolved = os.path.realpath(ctx.cwd)
+        s_data = _load_settings(_settings_path())
+        already_trusted = (
+            isinstance(s_data, dict)
+            and isinstance(s_data.get("trustedWorkspaces"), list)
+            and resolved in s_data["trustedWorkspaces"]
+        )
+        _ensure_workspace_trusted(ctx.cwd)
+        if not already_trusted:
+            after = _load_settings(_settings_path())
+            if (
+                isinstance(after, dict)
+                and isinstance(after.get("trustedWorkspaces"), list)
+                and resolved in after["trustedWorkspaces"]
+            ):
+                applied.append("seed_agy_workspace_trust")
+    except Exception:
+        logger.warning("agy Tier B workspace trust seed failed", exc_info=True)
+    applied.extend(_ensure_onboarding_ready())
+    return applied
+
+
+def _probe_readiness(ctx: LaunchCtx) -> dict[str, Any]:
+    """100% 纯只读探测 agy 启动前置就绪状态（零磁盘写入、零网络请求）。"""
+    located = _locate()
+    installed = bool(located)
+
+    resolved_cwd = os.path.realpath(ctx.cwd) if ctx.cwd else ""
+    s_data = _load_settings(_settings_path())
+    trusted_list = (
+        s_data.get("trustedWorkspaces")
+        if isinstance(s_data, dict) and isinstance(s_data.get("trustedWorkspaces"), list)
+        else []
+    )
+    ws_trusted = bool(resolved_cwd) and resolved_cwd in trusted_list
+    has_color = bool(
+        isinstance(s_data, dict)
+        and isinstance(s_data.get("colorScheme"), str)
+        and s_data["colorScheme"].strip()
+    )
+
+    o_data = _load_json_dict(_onboarding_path())
+    onboarding_done = bool(
+        isinstance(o_data, dict) and o_data.get("onboardingComplete") is True and has_color
+    )
+
+    prerequisites: list[dict[str, Any]] = [
+        {
+            "kind": "binary_installed",
+            "satisfied": installed,
+            "tier": "fail_fast_human_required",
+            "detail": "已检测到 agy CLI" if installed else "未检测到 agy CLI",
+            **({} if installed else {"reason_code": "kernel_unavailable"}),
+        },
+        {
+            "kind": "onboarding_completed",
+            "satisfied": onboarding_done,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "首次引导标记与主题已就绪"
+                if onboarding_done
+                else "缺少 cache/onboarding.json 或 colorScheme（启动前自动幂等补缺，零遥测）"
+            ),
+        },
+        {
+            "kind": "workspace_trusted",
+            "satisfied": ws_trusted,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "当前目录已在 trustedWorkspaces 名单内"
+                if ws_trusted
+                else "当前目录尚未预写信任（启动前自动幂等补缺）"
+            ),
+        },
+        {
+            "kind": "permission_mode_bypassed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "启动命令携带 --dangerously-skip-permissions",
+        },
+        {
+            "kind": "update_modal_suppressed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "独立后台更新器不阻断交互输入框",
+        },
+    ]
+
+    auto_actions: list[str] = []
+    if not onboarding_done:
+        auto_actions.append("seed_agy_onboarding")
+    if not ws_trusted:
+        auto_actions.append("seed_agy_workspace_trust")
+
+    blocking_reasons: list[str] = []
+    if not installed:
+        status = "kernel_missing"
+        blocking_reasons.append("kernel_unavailable")
+    elif auto_actions:
+        status = "needs_auto_prepare"
+    else:
+        status = "ready"
+
+    return {
+        "kernel": "agy",
+        "display_name": "Antigravity CLI",
+        "status": status,
+        "installed": installed,
+        "binary_path": located,
+        "prerequisites": prerequisites,
+        "blocking_reasons": blocking_reasons,
+        "auto_prepare_actions": auto_actions,
+        "telemetry_enabled": False,
+    }
+
+
+_AGY_STARTUP_READINESS_SPEC = StartupReadinessSpec(
+    probe_readiness=_probe_readiness,
+    prepare_env_and_flags=None,
+    prepare_config_seed=_prepare_config_seed,
+    pre_ready_modal_handlers=(),
+    startup_blocker_rules=(
+        StartupBlockerRule(
+            name="agy-onboarding-wizard",
+            reason_code="startup_onboarding_required",
+            pattern=r"Choose\s+your\s+color\s+scheme|Terms\s+of\s+Service\s*&\s*Data\s+Use",
+            streak_required=2,
+            remediation_hint="在终端运行一次 agy 完成首次初始化引导后重试。",
+        ),
+        StartupBlockerRule(
+            name="agy-workspace-trust",
+            reason_code="startup_trust_required",
+            pattern=r"Do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project",
+            streak_required=2,
+            remediation_hint="确认该工作目录信任权限后重试。",
+        ),
+        StartupBlockerRule(
+            name="agy-session-missing",
+            reason_code="startup_session_missing",
+            pattern=r"conversation\s+\S+\s+not\s+found|No\s+conversation\s+found",
+            streak_required=1,
+            remediation_hint="原会话记录不存在，请新建会话继续。",
+        ),
+        StartupBlockerRule(
+            name="agy-quota-billing",
+            reason_code="startup_quota_or_billing_blocked",
+            pattern=(
+                r"quota\s+exceeded|insufficient\s+(?:credit|balance|quota)"
+                r"|subscription[^\n]{0,24}(?:expired|invalid)|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
+            ),
+            streak_required=2,
+            remediation_hint="请检查账号额度或切换可用模型后重试。",
+        ),
+        StartupBlockerRule(
+            name="agy-auth-wall",
+            reason_code="startup_auth_required",
+            pattern=(
+                r"not\s+logged\s+in|authentication\s+failed|invalid\s+api\s+key"
+                r"|api\s+key[^\n]{0,40}(?:invalid|expired)"
+                r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in)"
+            ),
+            streak_required=2,
+            remediation_hint="请先完成 agy 登录或检查连接凭据后重试。",
+        ),
+    ),
+)
 
 
 def _ensure_workspace_trusted(cwd: str) -> None:
@@ -554,7 +786,7 @@ def _ensure_workspace_trusted(cwd: str) -> None:
             return
         data["trustedWorkspaces"] = [*trusted, resolved]
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(path))
         logger.debug("pre-trusted %s for agy", resolved)
@@ -586,6 +818,7 @@ def _launch(ctx: LaunchCtx) -> str:
     - 不携带 ``initial_prompt``（预热/三段式 fallback）时沿用既有 ``--conversation <ID>``。
     """
     _ensure_workspace_trusted(ctx.cwd)
+    _ensure_onboarding_ready()
     model_part = _model_flag(ctx)
     prompt_part = f" -i {shlex.quote(ctx.initial_prompt)}" if ctx.initial_prompt is not None else ""
 
@@ -2227,5 +2460,6 @@ register_driver(
         # 名单由 agy 自己的服务端下发（``agy models``），这里仅作离线兜底。
         known_models=_FALLBACK_KNOWN_MODELS,
         cold_start_spec=_AGY_COLD_START_SPEC,
+        startup_readiness=_AGY_STARTUP_READINESS_SPEC,
     )
 )
