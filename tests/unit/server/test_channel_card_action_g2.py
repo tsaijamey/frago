@@ -425,3 +425,173 @@ class TestChannelCardActionG2:
         out = json.loads(res.output)
         assert out["ok"] is True
         assert out["canonical_answer"] == "【answer】B · 暂缓 —— 保持灰度观察"
+
+    def test_group_card_assignee_lock_allows_target_and_blocks_others_without_freezing(
+        self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        svc = get_decision_inbox_service()
+        enqueued: list[dict[str, Any]] = []
+
+        class _FakePA:
+            async def enqueue_message(self, msg: dict[str, Any]) -> None:
+                enqueued.append(msg)
+
+        from frago.server.services import primary_agent_service as pas_mod
+
+        monkeypatch.setattr(pas_mod.PrimaryAgentService, "get_instance", classmethod(lambda cls: _FakePA()))
+
+        headers = {"Authorization": "Bearer test-channel-token-xyz"}
+        client = TestClient(create_app())
+
+        # 1. 群聊指定决策人（带显示名）
+        locked_item = svc.register_channel_card(
+            card={
+                "action_type": "single-choice",
+                "question": "是否批准本周发布？",
+                "options": [
+                    {"key": "A", "label": "批准", "effect": "触发正式发布", "recommended": True},
+                    {"key": "B", "label": "驳回", "effect": "取消发布"},
+                ],
+                "allowed_operators": ["ou_wangting", "on_union_lead"],
+                "allowed_operator_labels": ["汪婷", "王总"],
+            },
+            conv_key="feishu:oc_group_release",
+            channel="feishu",
+            turn_marker="turn-grp-lock-1",
+            reply_context={"chat_type": "group", "chat_id": "oc_group_release", "sender_id": "ou_requester"},
+        )
+        # 模拟发送完成回写外发消息 ID，确认原 reply_context 不会冲掉 allowed_operators
+        svc.bind_delivery_result(
+            locked_item["proposal_id"],
+            external_message_id="om_grp_card_1",
+            channel="feishu",
+            reply_context={"chat_type": "group", "chat_id": "oc_group_release", "sender_id": "ou_requester"},
+        )
+
+        # 非指定群成员点击 -> /api/channels/card-action 返回 403 + 姓名 toast + 维持 pending
+        r_forbid = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": "feishu",
+                "correlation_id": locked_item["proposal_id"],
+                "operator": {"open_id": "ou_bystander", "display_name": "路人甲"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_forbid.status_code == 403
+        body_forbid = r_forbid.json()
+        assert body_forbid["ok"] is False
+        assert body_forbid["error_code"] == "FORBIDDEN_OPERATOR"
+        assert body_forbid["status"] == "pending"
+        assert body_forbid["toast"]["content"] == "仅限指定决策人（汪婷、王总）操作该决策卡"
+        assert svc.get(locked_item["proposal_id"])["status"] == "pending"
+        assert enqueued == []
+
+        # 经 /api/bus/card-action 透传同样返回 HTTP 200 + ok=False + status=pending + 姓名 toast（飞书侧仅弹 toast 不冻结卡片）
+        r_bus_forbid = client.post(
+            "/api/bus/card-action",
+            headers=headers,
+            json={
+                "channel": "feishu",
+                "correlation_id": locked_item["proposal_id"],
+                "operator": {"open_id": "ou_requester"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_bus_forbid.status_code == 200
+        bus_body = r_bus_forbid.json()
+        assert bus_body["ok"] is False
+        assert bus_body["error_code"] == "FORBIDDEN_OPERATOR"
+        assert bus_body["status"] == "pending"
+        assert bus_body["toast"]["content"] == "仅限指定决策人（汪婷、王总）操作该决策卡"
+        assert svc.get(locked_item["proposal_id"])["status"] == "pending"
+
+        # 指定决策人点击（通过 union_id 命中同样放行） -> 200 answered 并唤醒会话
+        r_allow = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": "feishu",
+                "correlation_id": locked_item["proposal_id"],
+                "operator": {"open_id": "ou_other", "union_id": "on_union_lead", "display_name": "王总"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_allow.status_code == 200
+        assert r_allow.json()["ok"] is True
+        assert r_allow.json()["status"] == "answered"
+        assert svc.get(locked_item["proposal_id"])["status"] == "resolved"
+        assert len(enqueued) == 1
+
+        # 2. 群聊指定决策人但未传显示名 -> 保持原有默认拒绝提示文案
+        locked_no_label = svc.register_channel_card(
+            card={
+                "action_type": "single-choice",
+                "question": "确认清理缓存？",
+                "options": [{"key": "A", "label": "清理", "effect": "释放空间"}],
+                "allowed_operators": ["ou_wangting"],
+            },
+            conv_key="feishu:oc_group_release",
+            channel="feishu",
+            turn_marker="turn-grp-lock-2",
+            reply_context={"chat_type": "group", "chat_id": "oc_group_release"},
+        )
+        r_no_label = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": "feishu",
+                "correlation_id": locked_no_label["proposal_id"],
+                "operator": {"open_id": "ou_bystander"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_no_label.status_code == 403
+        assert r_no_label.json()["toast"]["content"] == "当前操作人不在允许决策名单内"
+        assert svc.get(locked_no_label["proposal_id"])["status"] == "pending"
+
+        # 3. 群聊未指定决策人 -> 保持兼容，任意群成员均可点击
+        open_group_item = svc.register_channel_card(
+            card={
+                "action_type": "single-choice",
+                "question": "午饭吃什么？",
+                "options": [{"key": "A", "label": "拉面", "effect": "订拉面"}],
+            },
+            conv_key="feishu:oc_group_open",
+            channel="feishu",
+            turn_marker="turn-grp-open-1",
+            reply_context={"chat_type": "group", "chat_id": "oc_group_open", "sender_id": "ou_sender"},
+        )
+        r_open = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": "feishu",
+                "correlation_id": open_group_item["proposal_id"],
+                "operator": {"open_id": "ou_any_member"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_open.status_code == 200
+        assert r_open.json()["ok"] is True
+
+        # 4. 私聊原锁定不回退
+        p2p_card = _seed_channel_card(
+            conv_key="feishu:p2p:ou_owner_p2p",
+            external_message_id="om_p2p_lock",
+            chat_type="p2p",
+            open_id="ou_owner_p2p",
+        )
+        r_p2p_forbid = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": "feishu",
+                "correlation_id": p2p_card["proposal_id"],
+                "operator": {"open_id": "ou_stranger"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_p2p_forbid.status_code == 403
+        assert r_p2p_forbid.json()["toast"]["content"] == "私聊决策卡仅限原对话发起人操作"

@@ -54,6 +54,60 @@ def _extract_ui_component_dict(text: str) -> dict[str, Any] | None:
     return span[2] if span is not None else None
 
 
+def _coerce_str_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        val = raw.strip()
+        return [val] if val else []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    return []
+
+
+def _normalize_allowed_operators(data: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """统一提取并清洗卡片中的 ``allowed_operators`` 与 ``allowed_operator_labels``。"""
+    raw_ops = _coerce_str_list(
+        data.get("allowed_operators")
+        or data.get("allowed_senders")
+        or data.get("assignees")
+    )
+    explicit_labels = _coerce_str_list(data.get("allowed_operator_labels"))
+
+    operators: list[str] = []
+    inline_labels: list[str] = []
+    seen: set[str] = set()
+    has_inline_label = False
+
+    for idx, entry in enumerate(raw_ops):
+        if "|" in entry:
+            op_part, lbl_part = (p.strip() for p in entry.split("|", 1))
+        else:
+            op_part, lbl_part = entry, ""
+        if not op_part:
+            continue
+        norm_op = "@sender" if op_part.lower() == "@sender" else op_part
+        if norm_op in seen:
+            continue
+        seen.add(norm_op)
+        operators.append(norm_op)
+        chosen_lbl = (
+            explicit_labels[idx]
+            if idx < len(explicit_labels) and explicit_labels[idx]
+            else lbl_part
+        )
+        if chosen_lbl:
+            has_inline_label = True
+        inline_labels.append(chosen_lbl)
+
+    if not operators:
+        return [], explicit_labels
+
+    if explicit_labels or has_inline_label:
+        labels = [lbl or op for op, lbl in zip(operators, inline_labels, strict=True)]
+    else:
+        labels = []
+    return operators, labels
+
+
 def _normalize_card_detail(data: dict[str, Any], *, fallback_question: str) -> dict[str, Any]:
     """统一标准化 JSON 与 YAML 围栏提取的决策卡详情。"""
     raw_options = [o for o in (data.get("options") or []) if isinstance(o, dict)]
@@ -111,6 +165,8 @@ def _normalize_card_detail(data: dict[str, Any], *, fallback_question: str) -> d
     else:
         changes = None
 
+    allowed_operators, allowed_operator_labels = _normalize_allowed_operators(data)
+
     return {
         "action_type": raw_type,
         "question": question,
@@ -123,6 +179,8 @@ def _normalize_card_detail(data: dict[str, Any], *, fallback_question: str) -> d
         "from": from_val,
         "request": request_val,
         "changes": changes,
+        "allowed_operators": allowed_operators,
+        "allowed_operator_labels": allowed_operator_labels,
     }
 
 
@@ -196,6 +254,8 @@ def extract_decision_card_detail(answer: str) -> dict[str, Any] | None:
             "from": None,
             "request": None,
             "changes": None,
+            "allowed_operators": [],
+            "allowed_operator_labels": [],
         }
     return _normalize_card_detail(data, fallback_question=question)
 
@@ -246,10 +306,15 @@ def render_decision_card_fallback_text(card: dict[str, Any]) -> str:
     suggestions = [str(s).strip() for s in (card.get("suggestions") or []) if str(s).strip()]
     options = [o for o in (card.get("options") or []) if isinstance(o, dict)]
     card_type = str(card.get("type") or card.get("action_type") or "single-choice").strip()
+    allowed_operator_labels = _coerce_str_list(card.get("allowed_operator_labels"))
+    allowed_operators = _coerce_str_list(card.get("allowed_operators"))
+    assignee_display = allowed_operator_labels or allowed_operators
 
     lines: list[str] = []
     if question:
         lines.append(question)
+    if assignee_display:
+        lines.append(f"指定决策人：{'、'.join(assignee_display)}")
     if why:
         lines.append(f"原因：{why}")
     if from_who:

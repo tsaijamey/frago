@@ -502,11 +502,23 @@ class DecisionInboxStore:
                 new_ext = external_message_id or cur.get("external_message_id")
                 new_ch = channel or cur.get("channel")
                 new_ck = conv_key or cur.get("conv_key")
-                new_rc = (
-                    reply_context
-                    if isinstance(reply_context, dict) and reply_context
-                    else cur.get("reply_context")
+                existing_rc = (
+                    cur.get("reply_context")
+                    if isinstance(cur.get("reply_context"), dict)
+                    else {}
                 )
+                if isinstance(reply_context, dict) and reply_context:
+                    new_rc: dict[str, Any] | None = {**existing_rc, **reply_context}
+                    for preserve_key in (
+                        "secret_profile",
+                        "allowed_operators",
+                        "allowed_operator_labels",
+                        "allowed_senders",
+                    ):
+                        if existing_rc.get(preserve_key) and not new_rc.get(preserve_key):
+                            new_rc[preserve_key] = existing_rc[preserve_key]
+                else:
+                    new_rc = existing_rc or None
                 now_ts = time.time()
                 conn.execute(
                     """

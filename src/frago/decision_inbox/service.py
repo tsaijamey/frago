@@ -59,6 +59,92 @@ def get_channel_delivery_hook() -> ChannelDeliverer | None:
     return _DEFAULT_CHANNEL_DELIVERER
 
 
+def resolve_allowed_operators_for_reply_context(
+    reply_context: dict[str, Any] | None,
+    allowed_operators: list[str] | tuple[str, ...] | None,
+    allowed_operator_labels: list[str] | tuple[str, ...] | None = None,
+    *,
+    context_tag: str = "",
+) -> dict[str, Any]:
+    """将卡片/命令携带的指定决策人合并写入 ``reply_context`` 新副本（绝不原地 mutate 调用方 dict）。
+
+    - 支持将 ``"@sender"``（大小写不敏感）解析替换为 ``reply_context.get("sender_id") or reply_context.get("open_id")``；
+    - 若两者皆空则安全跳过该占位符并打 debug 日志，不崩溃也不误锁死卡片；
+    - 去重并保持顺序，仅当存在真实显示名时写入 ``allowed_operator_labels``。
+    """
+    merged: dict[str, Any] = dict(reply_context) if isinstance(reply_context, dict) else {}
+
+    raw_ops: list[str] = []
+    if isinstance(allowed_operators, (list, tuple)):
+        raw_ops = [str(x).strip() for x in allowed_operators if str(x or "").strip()]
+    elif isinstance(allowed_operators, str) and allowed_operators.strip():
+        raw_ops = [allowed_operators.strip()]
+
+    raw_labels: list[str] = []
+    if isinstance(allowed_operator_labels, (list, tuple)):
+        raw_labels = [str(x).strip() for x in allowed_operator_labels]
+    elif isinstance(allowed_operator_labels, str) and allowed_operator_labels.strip():
+        raw_labels = [allowed_operator_labels.strip()]
+
+    if not raw_ops:
+        existing_ops = merged.get("allowed_operators")
+        if isinstance(existing_ops, list) and existing_ops:
+            raw_ops = [str(x).strip() for x in existing_ops if str(x or "").strip()]
+            existing_labels = merged.get("allowed_operator_labels")
+            if isinstance(existing_labels, list):
+                raw_labels = [str(x).strip() for x in existing_labels]
+        else:
+            return merged
+
+    sender_fallback = str(merged.get("sender_id") or merged.get("open_id") or "").strip()
+    resolved_ops: list[str] = []
+    resolved_labels: list[str] = []
+    index_by_op: dict[str, int] = {}
+    has_explicit_label = False
+
+    for idx, op_entry in enumerate(raw_ops):
+        raw_lbl = raw_labels[idx] if idx < len(raw_labels) else ""
+        op_id = op_entry
+        lbl = raw_lbl
+        if op_id.lower() == "@sender":
+            if not sender_fallback:
+                logger.debug(
+                    "Skipping @sender allowed_operator placeholder because reply_context lacks sender_id/open_id (%s)",
+                    context_tag or "unknown",
+                )
+                continue
+            op_id = sender_fallback
+            if lbl.lower() == "@sender":
+                lbl = ""
+
+        if op_id in index_by_op:
+            prev_idx = index_by_op[op_id]
+            if lbl and (not resolved_labels[prev_idx] or resolved_labels[prev_idx] == op_id):
+                resolved_labels[prev_idx] = lbl
+                has_explicit_label = True
+            continue
+
+        index_by_op[op_id] = len(resolved_ops)
+        resolved_ops.append(op_id)
+        if lbl:
+            has_explicit_label = True
+        resolved_labels.append(lbl)
+
+    if resolved_ops:
+        merged["allowed_operators"] = resolved_ops
+        if has_explicit_label:
+            merged["allowed_operator_labels"] = [
+                lbl or op for op, lbl in zip(resolved_ops, resolved_labels, strict=True)
+            ]
+        else:
+            merged.pop("allowed_operator_labels", None)
+    else:
+        merged.pop("allowed_operators", None)
+        merged.pop("allowed_operator_labels", None)
+
+    return merged
+
+
 def build_outbound_decision_card(
     item: dict[str, Any],
     *,
@@ -99,6 +185,53 @@ def build_outbound_decision_card(
                 card[extra_key] = source_card[extra_key]
         if not card.get("suggestions") and source_card.get("suggestions"):
             card["suggestions"] = list(source_card["suggestions"])
+
+    rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
+    rc_ops = [
+        str(x).strip()
+        for x in (rc.get("allowed_operators") or rc.get("allowed_senders") or [])
+        if str(x or "").strip()
+    ]
+    rc_labels = [
+        str(x).strip()
+        for x in (rc.get("allowed_operator_labels") or [])
+        if str(x or "").strip()
+    ]
+    if rc_ops:
+        card["allowed_operators"] = rc_ops
+        if rc_labels:
+            card["allowed_operator_labels"] = rc_labels
+    elif isinstance(source_card, dict):
+        src_ops = [
+            str(x).strip()
+            for x in (source_card.get("allowed_operators") or [])
+            if str(x or "").strip()
+        ]
+        src_labels = [
+            str(x).strip()
+            for x in (source_card.get("allowed_operator_labels") or [])
+        ]
+        filtered_ops: list[str] = []
+        filtered_labels: list[str] = []
+        has_src_label = False
+        for idx, op in enumerate(src_ops):
+            if op.lower() == "@sender":
+                continue
+            filtered_ops.append(op)
+            lbl = src_labels[idx] if idx < len(src_labels) else ""
+            if lbl and lbl.lower() != "@sender":
+                has_src_label = True
+                filtered_labels.append(lbl)
+            else:
+                filtered_labels.append("")
+        if filtered_ops:
+            card["allowed_operators"] = filtered_ops
+            if has_src_label:
+                card["allowed_operator_labels"] = [
+                    lbl or op
+                    for op, lbl in zip(filtered_ops, filtered_labels, strict=True)
+                ]
+
     card["fallback_text"] = render_decision_card_fallback_text(card)
     return card
 
@@ -375,11 +508,18 @@ class DecisionInboxService:
                     "reply_context": (
                         {
                             **(
-                                {"secret_profile": existing["reply_context"]["secret_profile"]}
-                                if isinstance(existing.get("reply_context"), dict)
-                                and existing["reply_context"].get("secret_profile")
-                                and not clean_reply_context.get("secret_profile")
-                                else {}
+                                {
+                                    k: existing["reply_context"][k]
+                                    for k in (
+                                        "secret_profile",
+                                        "allowed_operators",
+                                        "allowed_operator_labels",
+                                        "allowed_senders",
+                                    )
+                                    if isinstance(existing.get("reply_context"), dict)
+                                    and existing["reply_context"].get(k)
+                                    and not clean_reply_context.get(k)
+                                }
                             ),
                             **clean_reply_context,
                         }
@@ -558,6 +698,13 @@ class DecisionInboxService:
                 employee_id=employee_id,
             )
 
+        merged_reply_context = resolve_allowed_operators_for_reply_context(
+            reply_context,
+            card.get("allowed_operators"),
+            card.get("allowed_operator_labels"),
+            context_tag=f"conv_key={clean_conv}",
+        )
+
         return self.propose(
             question=question,
             action_type=action_type,
@@ -575,7 +722,7 @@ class DecisionInboxService:
             suggestion=suggestion_str,
             conv_key=clean_conv,
             channel=clean_channel,
-            reply_context=reply_context,
+            reply_context=merged_reply_context or None,
             deliver_to_channel=False,
             now=now,
         )

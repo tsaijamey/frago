@@ -62,6 +62,7 @@ def _extract_operator(payload: dict[str, Any]) -> tuple[str, list[str], str]:
         op.get("external_user_id")
         or op.get("open_id")
         or op.get("user_id")
+        or op.get("union_id")
         or ""
     ).strip()
     aliases: list[str] = []
@@ -157,6 +158,14 @@ def _authorize_operator(
     if isinstance(allowed, list) and allowed:
         allowed_set = {str(x).strip() for x in allowed if str(x).strip()}
         if allowed_set and not (set(aliases) & allowed_set):
+            raw_labels = rc.get("allowed_operator_labels")
+            labels = (
+                [str(x).strip() for x in raw_labels if str(x or "").strip()]
+                if isinstance(raw_labels, list)
+                else []
+            )
+            if labels:
+                return False, f"仅限指定决策人（{'、'.join(labels)}）操作该决策卡"
             return False, "当前操作人不在允许决策名单内"
 
     if chat_type == "p2p" and not expected_owner and not ext_uid:

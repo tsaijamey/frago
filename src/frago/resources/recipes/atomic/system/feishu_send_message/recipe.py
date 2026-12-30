@@ -2066,6 +2066,17 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
     multi = bool(card.get("multi", False))
     options = [o for o in (card.get("options") or []) if isinstance(o, dict)]
     has_irreversible = any(opt.get("reversible") is False for opt in options)
+    allowed_operator_labels = [
+        str(x).strip()
+        for x in (card.get("allowed_operator_labels") or [])
+        if str(x or "").strip()
+    ]
+    allowed_operators = [
+        str(x).strip()
+        for x in (card.get("allowed_operators") or [])
+        if str(x or "").strip()
+    ]
+    assignee_display = allowed_operator_labels or allowed_operators
 
     title_text = str(card.get("title") or "").strip() or (
         "请确认（含不可撤回操作）" if has_irreversible else "需要你的决策确认"
@@ -2073,6 +2084,15 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
 
     def _assemble(intro_lim: int, why_lim: int, q_lim: int, changes_lim: int) -> dict:
         elements: list[dict] = []
+
+        if assignee_display:
+            assignee_text = _truncate_text("、".join(assignee_display), 200)
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "content": f"**指定决策人**：{assignee_text}（仅限指定成员操作）",
+                }
+            )
 
         intro_val = _truncate_text(str(intro_text or "").strip(), intro_lim)
         if intro_val:

@@ -715,3 +715,127 @@ def test_ast_zero_session_state_and_send_message_zero_disk_write():
 
     assert session_hits == []
     assert send_write_hits == []
+
+
+# ── 飞书群卡指定决策人：Card 2.0 顶部渲染 & union_id 回调透传 ──────────────────
+
+
+def test_decision_card_2_0_renders_assignee_banner_without_affecting_frozen_or_budget():
+    mod = _load_bundled_recipe("feishu_send_message", "wp4_send_assignee")
+
+    # 1. 有 allowed_operator_labels 时优先展示姓名列表，位于正文顶部
+    card_labels = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_assign_1",
+            "question": "是否执行生产变更？",
+            "options": [{"key": "A", "label": "执行", "effect": "立即变更"}],
+            "allowed_operators": ["ou_wt", "ou_zs"],
+            "allowed_operator_labels": ["汪婷", "张三"],
+        },
+        intro_text="前置背景说明",
+    )
+    elements = card_labels["body"]["elements"]
+    assert elements[0] == {
+        "tag": "markdown",
+        "content": "**指定决策人**：汪婷、张三（仅限指定成员操作）",
+    }
+    assert elements[1]["content"] == "前置背景说明"
+
+    # 2. 仅有 allowed_operators 时回落展示 ID 列表
+    card_ids = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_assign_2",
+            "question": "是否继续？",
+            "options": [{"key": "A", "label": "继续", "effect": "执行"}],
+            "allowed_operators": ["ou_only_1"],
+        }
+    )
+    assert card_ids["body"]["elements"][0] == {
+        "tag": "markdown",
+        "content": "**指定决策人**：ou_only_1（仅限指定成员操作）",
+    }
+
+    # 3. 未指定决策人时不插入提示元素
+    card_open = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_assign_3",
+            "question": "普通卡片？",
+            "options": [{"key": "A", "label": "好", "effect": "执行"}],
+        }
+    )
+    assert "指定决策人" not in json.dumps(card_open, ensure_ascii=False)
+
+    # 4. 超大 intro_text 仍遵守 MAX_CARD_JSON_BYTES 降级预算且保留顶部指定决策人提示
+    card_huge = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_assign_4",
+            "question": "超长说明卡片？",
+            "why": "长说明" * 4000,
+            "options": [{"key": "A", "label": "确认", "effect": "继续"}],
+            "allowed_operators": ["ou_wt"],
+            "allowed_operator_labels": ["汪婷"],
+        },
+        intro_text="超长前言" * 5000,
+    )
+    assert len(json.dumps(card_huge, ensure_ascii=False).encode("utf-8")) <= mod.MAX_CARD_JSON_BYTES
+    assert card_huge["body"]["elements"][0]["content"] == "**指定决策人**：汪婷（仅限指定成员操作）"
+
+    # 5. 冻结态卡片不受影响
+    frozen = mod.build_frozen_card_2_0(status="answered", summary_text="已选 A")
+    assert frozen["header"]["template"] == "green"
+    assert "指定决策人" not in json.dumps(frozen, ensure_ascii=False)
+
+
+def test_build_card_action_event_includes_union_id_and_forbidden_does_not_freeze(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    mod = _load_bundled_recipe("feishu_stream_messages", "wp4_stream_union_id")
+    ev = types.SimpleNamespace(
+        event=types.SimpleNamespace(
+            operator=types.SimpleNamespace(
+                open_id="ou_op_1",
+                user_id="u_op_1",
+                union_id="on_union_999",
+            ),
+            action=types.SimpleNamespace(
+                value={"correlation_id": "dec_lock_1", "key": "A"},
+                form_value={},
+            ),
+            context=types.SimpleNamespace(
+                open_message_id="om_card_9",
+                open_chat_id="oc_group_9",
+                chat_type="group",
+            ),
+        )
+    )
+    payload = mod.build_card_action_event(ev)
+    assert payload["operator"] == {
+        "open_id": "ou_op_1",
+        "user_id": "u_op_1",
+        "union_id": "on_union_999",
+    }
+
+    # 403 FORBIDDEN_OPERATOR 经 /api/bus/card-action 透传为 ok=False & status="pending" -> 仅弹 toast 不冻结卡片
+    fake_bus = types.SimpleNamespace(
+        _call=lambda _path, _body, timeout=2.3: {
+            "ok": False,
+            "error_code": "FORBIDDEN_OPERATOR",
+            "status": "pending",
+            "toast": {"type": "error", "content": "仅限指定决策人（汪婷）操作该决策卡"},
+        }
+    )
+    monkeypatch.setattr(mod.FeishuStreamMessages, "bus", property(lambda _self: fake_bus))
+    rec = mod.FeishuStreamMessages(params={})
+    resp = rec._handle_card_action(ev)
+    if isinstance(resp, dict):
+        assert resp["toast"]["type"] == "error"
+        assert resp["toast"]["content"] == "仅限指定决策人（汪婷）操作该决策卡"
+        assert "card" not in resp
+    else:
+        assert resp.toast.type == "error"
+        assert resp.toast.content == "仅限指定决策人（汪婷）操作该决策卡"
+        assert getattr(resp, "card", None) is None

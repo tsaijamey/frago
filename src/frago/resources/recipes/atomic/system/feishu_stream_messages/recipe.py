@@ -170,6 +170,7 @@ def build_card_action_event(event, *, secret_profile: str = "") -> dict:
         "operator": {
             "open_id": _safe_str(getattr(operator, "open_id", "")),
             "user_id": _safe_str(getattr(operator, "user_id", "")),
+            "union_id": _safe_str(getattr(operator, "union_id", "")),
         },
         "context": {
             "open_message_id": _safe_str(getattr(context, "open_message_id", "")),
