@@ -34,6 +34,9 @@ from frago_recipe import BusUnavailable, Recipe, RecipeFailed, action, export
 CONFIG_FILE = "config.json"
 FEISHU_STREAM_RECIPE = "feishu_stream_messages"
 FEISHU_SEND_RECIPE = "feishu_send_message"
+FEISHU_GROUP_DOC_RECIPE = "feishu_group_doc"
+FEISHU_DECISION_DOC_RECIPE = "feishu_decision_doc"
+FEISHU_DOC_SHARED_RECIPES = (FEISHU_GROUP_DOC_RECIPE, FEISHU_DECISION_DOC_RECIPE)
 
 VALID_WHITELIST_MODES = ("open", "whitelist_only")
 VALID_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
@@ -312,6 +315,18 @@ class FeishuConsole(Recipe):
                 raise self.fail(f"保存 {recipe_name} 飞书凭证失败：{detail}")
             if isinstance(body, dict) and body.get("message"):
                 messages.append(str(body["message"]))
+
+        # 单真源 $ref 共享：自动将云文档配方指向同槽位 feishu_send_message，根治零先验密钥孤岛
+        send_slot_key = f"{FEISHU_SEND_RECIPE}:{clean_profile}" if clean_profile else FEISHU_SEND_RECIPE
+        for doc_recipe in FEISHU_DOC_SHARED_RECIPES:
+            ref_code, ref_body = self._hub_request(
+                "PUT",
+                f"/api/settings/recipe-secrets/{doc_recipe}{qs}",
+                payload={"updates": {"$ref": send_slot_key}},
+            )
+            if not (200 <= ref_code < 300):
+                detail = (ref_body or {}).get("detail") if isinstance(ref_body, dict) else f"HTTP {ref_code}"
+                self.warn(f"同步 {doc_recipe} 共享凭证引用失败（不影响收发）：{detail}")
 
         return {
             "updated": True,
@@ -1125,11 +1140,21 @@ class FeishuConsole(Recipe):
                     f"/api/settings/recipe-secrets/{recipe_name}",
                     payload={"updates": {"app_id": None, "app_secret": None}},
                 )
+            for doc_recipe in FEISHU_DOC_SHARED_RECIPES:
+                self._hub_request(
+                    "PUT",
+                    f"/api/settings/recipe-secrets/{doc_recipe}",
+                    payload={"updates": {"$ref": None}},
+                )
         else:
             slug = channel_name.split(":", 1)[1].strip()
             if slug:
                 qs = urlencode({"profile": slug})
-                for recipe_name in (FEISHU_STREAM_RECIPE, FEISHU_SEND_RECIPE):
+                for recipe_name in (
+                    FEISHU_STREAM_RECIPE,
+                    FEISHU_SEND_RECIPE,
+                    *FEISHU_DOC_SHARED_RECIPES,
+                ):
                     self._hub_request("DELETE", f"/api/settings/recipe-secrets/{recipe_name}?{qs}")
 
         local_policy = self._read_local_policy()

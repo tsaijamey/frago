@@ -679,6 +679,12 @@ def view_for(
     # leaves it out kills every recipe on the contract at ``import
     # frago_recipe``, which reads like a broken install rather than a policy.
     readable += note([Path(__file__).parent / "runtime"], "配方基类（平台放在 PYTHONPATH 上的）")
+    _channels_dir = Path(__file__).resolve().parents[1] / "channels"
+    if _channels_dir.is_dir():
+        readable += note([_channels_dir], "随包渠道共享底座库（只读）")
+    _mermaid_dir = Path(__file__).resolve().parents[1] / "resources" / "viewer" / "mermaid"
+    if _mermaid_dir.is_dir():
+        readable += note([_mermaid_dir], "随包 Mermaid 静态渲染资源（只读）")
 
     if recipe_dir is not None:
         # The recipe's own directory, and the recipes root around it. The root

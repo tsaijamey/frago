@@ -367,10 +367,18 @@ def prepare_platform_env(
     # dependency — and means fixing the contract is one edit here rather than
     # one edit in each of three hundred copies.
     runtime_dir = str(Path(__file__).parent / "runtime")
+    channels_dir = Path(__file__).resolve().parents[1] / "channels"
+    mermaid_dir = Path(__file__).resolve().parents[1] / "resources" / "viewer" / "mermaid"
+    extra_py_paths = [runtime_dir]
+    if channels_dir.is_dir():
+        extra_py_paths.append(str(channels_dir))
     existing = env.get("PYTHONPATH") or ""
+    joined_extra = os.pathsep.join(extra_py_paths)
     env["PYTHONPATH"] = (
-        f"{runtime_dir}{os.pathsep}{existing}" if existing else runtime_dir
+        f"{joined_extra}{os.pathsep}{existing}" if existing else joined_extra
     )
+    if mermaid_dir.is_dir():
+        env.setdefault("FRAGO_MERMAID_ASSETS_DIR", str(mermaid_dir))
     env[context.BUS_ENV] = _bus_url()
     # On a deployed server nothing is trusted by address, so the recipe needs
     # the token to reach the hub at all. Read here rather than left to the
@@ -1341,8 +1349,17 @@ class RecipeRunner:
         else:
             all_config = json.loads(config_path.read_text(encoding="utf-8"))
             raw = all_config.get(lookup_key, {})
-            if "$ref" in raw:
+            if isinstance(raw, dict) and "$ref" in raw:
                 raw = all_config.get(raw["$ref"], {})
+            # Same-slot fallback for Feishu doc recipes upgraded on existing machines before
+            # feishu_console re-save: strictly same profile slot (NEVER cross-profile fallback).
+            if not raw and recipe_name in ("feishu_group_doc", "feishu_decision_doc"):
+                same_slot_send = f"feishu_send_message:{profile}" if profile else "feishu_send_message"
+                cand = all_config.get(same_slot_send, {})
+                if isinstance(cand, dict) and "$ref" in cand:
+                    cand = all_config.get(cand["$ref"], {})
+                if isinstance(cand, dict):
+                    raw = cand
 
         # 按 schema 过滤 — 只提取 secrets: 中声明的字段
         filtered = {k: raw[k] for k in secrets_schema if k in raw}

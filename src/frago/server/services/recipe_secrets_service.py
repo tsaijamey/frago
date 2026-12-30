@@ -138,24 +138,33 @@ class RecipeSecretsService:
                     logger.error("Failed to load recipes.local.json: %s", e)
                     return {"status": "error", "error": f"Failed to load recipes.local.json: {e}"}
 
-                # Resolve $ref — write to the target
-                write_key = RecipeSecretsService._storage_key(recipe_name, profile)
-                raw = all_config.get(write_key, {})
-                if "$ref" in raw:
-                    write_key = raw["$ref"]
-
-                current = all_config.get(write_key, {})
-                # Don't overwrite $ref entries in the target
-                if "$ref" in current:
-                    current = {}
-
-                for k, v in updates.items():
-                    if v is None:
-                        current.pop(k, None)
+                storage_key = RecipeSecretsService._storage_key(recipe_name, profile)
+                # Explicit $ref management (e.g. feishu_console linking doc recipes to feishu_send_message)
+                if set(updates.keys()) == {"$ref"}:
+                    ref_val = updates.get("$ref")
+                    if ref_val is None or str(ref_val).strip() == "":
+                        all_config.pop(storage_key, None)
                     else:
-                        current[k] = v
+                        all_config[storage_key] = {"$ref": str(ref_val).strip()}
+                else:
+                    # Resolve $ref — write to the target
+                    write_key = storage_key
+                    raw = all_config.get(write_key, {})
+                    if isinstance(raw, dict) and "$ref" in raw:
+                        write_key = raw["$ref"]
 
-                all_config[write_key] = current
+                    current = all_config.get(write_key, {})
+                    # Don't overwrite $ref entries in the target
+                    if not isinstance(current, dict) or "$ref" in current:
+                        current = {}
+
+                    for k, v in updates.items():
+                        if v is None:
+                            current.pop(k, None)
+                        else:
+                            current[k] = v
+
+                    all_config[write_key] = current
 
                 try:
                     RecipeSecretsService._save_secrets_file(all_config)
