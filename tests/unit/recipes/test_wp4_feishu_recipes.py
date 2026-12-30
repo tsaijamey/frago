@@ -1025,6 +1025,118 @@ def test_stream_handle_card_action_pending_refreshes_live_card_and_answered_free
     assert card_a is not None
     assert card_a["header"]["template"] == "green"
     assert card_a["header"]["title"]["content"] == "已提交决策"
-    assert all(el.get("tag") == "markdown" for el in card_a["body"]["elements"])
-    assert "全员会签完成（3/3）" in card_a["body"]["elements"][0]["content"]
-    assert "操作人：汪婷、纪宏伟、张三" in card_a["body"]["elements"][0]["content"]
+    assert card_a["config"]["wide_screen_mode"] is True
+    assert card_a["config"]["width_mode"] == "fill"
+    assert all(el.get("tag") in {"markdown", "hr"} for el in card_a["body"]["elements"])
+    card_a_text = json.dumps(card_a, ensure_ascii=False)
+    assert "【answer】" not in card_a_text
+    assert "全员会签完成（3/3）" in card_a_text
+    assert "确认人：汪婷、纪宏伟、张三" in card_a_text
+    assert "2026-12-30 18:20" in card_a_text
+    assert "T18:20:00+08:00" not in card_a_text
+
+
+def test_frozen_card_hides_raw_open_id_strips_answer_prefix_and_formats_layout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    send_mod = _load_bundled_recipe("feishu_send_message", "wp4_send_frozen_polish")
+    stream_mod = _load_bundled_recipe("feishu_stream_messages", "wp4_stream_frozen_polish")
+
+    # 1. send_mod.build_frozen_card_2_0：raw open_id 绝不露出、剥离 【answer】、分层展示原问题/方案/说明/时间
+    frozen_no_name = send_mod.build_frozen_card_2_0(
+        status="answered",
+        summary_text="【answer】A · 每周推送确认卡再切 —— 将情报任务改为每周一次，确认后再切默认模型",
+        question="每周更新模型评价和排行后，本机默认模型配置按哪种方式更新？",
+        answered_by="ou_50163e43de5639cce221ece1d5fc9397",
+        answered_at="2026-12-30T22:26:01+08:00",
+    )
+    raw_json_no_name = json.dumps(frozen_no_name, ensure_ascii=False)
+    assert frozen_no_name["config"]["wide_screen_mode"] is True
+    assert frozen_no_name["config"]["width_mode"] == "fill"
+    assert frozen_no_name["header"]["title"]["content"] == "已提交决策"
+    assert frozen_no_name["header"]["template"] == "green"
+    assert "ou_50163e43de5639cce221ece1d5fc9397" not in raw_json_no_name
+    assert "【answer】" not in raw_json_no_name
+    assert "T22:26:01+08:00" not in raw_json_no_name
+    assert "**原问题**：每周更新模型评价和排行后" in raw_json_no_name
+    assert "**已选方案**：A · 每周推送确认卡再切" in raw_json_no_name
+    assert "<font color='grey'>将情报任务改为每周一次" in raw_json_no_name
+    assert any(el.get("tag") == "hr" for el in frozen_no_name["body"]["elements"])
+    assert "提交时间：2026-12-30 22:26" in raw_json_no_name
+    assert "确认人：" not in raw_json_no_name
+
+    # 2. 有真实中文姓名时，单行优雅展示「确认人：蔡佳 ｜ 2026-12-30 22:26」
+    frozen_named = send_mod.build_frozen_card_2_0(
+        status="answered",
+        summary_text="【answer】A · 同意 —— 立即执行",
+        question="确认发布？",
+        answered_by="蔡佳",
+        answered_at="2026-12-30T22:26:01+08:00",
+        note="今晚发",
+    )
+    raw_json_named = json.dumps(frozen_named, ensure_ascii=False)
+    assert "**补充说明**：今晚发" in raw_json_named
+    assert "确认人：蔡佳 ｜ 2026-12-30 22:26" in raw_json_named
+
+    # 3. stream_mod._resolve_user_name 优先使用 chat_members 接口解析并缓存真实姓名，并注入 card_action payload
+    rec = stream_mod.FeishuStreamMessages(params={})
+    member_calls = []
+
+    class _FakeChatMembers:
+        def get(self, req):
+            member_calls.append(req)
+            return types.SimpleNamespace(
+                success=lambda: True,
+                data=types.SimpleNamespace(
+                    items=[
+                        types.SimpleNamespace(member_id="ou_50163e43de5639cce221ece1d5fc9397", name="蔡佳"),
+                        types.SimpleNamespace(member_id="ou_wt", name="汪婷"),
+                    ]
+                ),
+            )
+
+    rec._api = types.SimpleNamespace(
+        im=types.SimpleNamespace(v1=types.SimpleNamespace(chat_members=_FakeChatMembers())),
+        contact=types.SimpleNamespace(v3=types.SimpleNamespace(user=types.SimpleNamespace(get=lambda _r: None))),
+    )
+    seen_payloads = []
+    fake_bus = types.SimpleNamespace(
+        _call=lambda _path, body, timeout=2.3: (
+            seen_payloads.append(body)
+            or {
+                "ok": True,
+                "status": "answered",
+                "toast": {"type": "success", "content": "已提交决策 A"},
+                "frozen_card": frozen_named,
+                "resolved_summary": {
+                    "question": "确认发布？",
+                    "answer_text": "【answer】A · 同意 —— 立即执行",
+                    "answered_by": "蔡佳",
+                    "display_actor": "蔡佳",
+                    "answered_at": "2026-12-30T22:26:01+08:00",
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(stream_mod.FeishuStreamMessages, "bus", property(lambda _self: fake_bus))
+
+    ev = types.SimpleNamespace(
+        event=types.SimpleNamespace(
+            operator=types.SimpleNamespace(
+                open_id="ou_50163e43de5639cce221ece1d5fc9397",
+                user_id="u_cj",
+                union_id="on_cj",
+            ),
+            action=types.SimpleNamespace(value={"correlation_id": "dec_echo_1", "key": "A"}, form_value={}),
+            context=types.SimpleNamespace(open_message_id="om_1", open_chat_id="oc_chat_1", chat_type="p2p"),
+        )
+    )
+    resp = rec._handle_card_action(ev)
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["operator"]["display_name"] == "蔡佳"
+    assert len(member_calls) == 1
+    # 缓存命中：同群另一成员汪婷零额外 API 调用直接解析
+    assert rec._resolve_user_name("ou_wt", chat_id="oc_chat_1") == "汪婷"
+    assert len(member_calls) == 1
+    card_data = resp["card"]["data"] if isinstance(resp, dict) else resp.card.data
+    assert card_data == frozen_named

@@ -1255,3 +1255,89 @@ class TestChannelCardActionG2:
         # 5) 显式按 proposal_id 替代仍可用（不破坏显式作废能力）
         svc.supersede(card_sched["proposal_id"], reason="人工主动撤销该提案")
         assert svc.get(card_sched["proposal_id"])["status"] == "superseded"
+
+    def test_echo_frozen_card_never_exposes_raw_open_id_and_resolves_human_name(
+        self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """点卡回显冻结卡绝不露出 raw open_id 与 【answer】 协议头，优先展示真实姓名或干净时间栏。"""
+        from frago.server.services import primary_agent_service as pas_mod
+
+        enqueued: list[dict[str, Any]] = []
+
+        class _FakePA:
+            async def enqueue_message(self, msg: dict[str, Any]) -> None:
+                enqueued.append(msg)
+
+        monkeypatch.setattr(pas_mod.PrimaryAgentService, "get_instance", classmethod(lambda cls: _FakePA()))
+
+        svc = get_decision_inbox_service()
+        headers = {"Authorization": "Bearer test-channel-token-xyz"}
+        client = TestClient(create_app())
+
+        # Case A：无 display_name、无 sender_name、仅传飞书 open_id -> 绝不在冻结卡上露出 ou_xxx
+        card_dm = _seed_channel_card(
+            conv_key="feishu:p2p:ou_50163e43de5639cce221ece1d5fc9397",
+            open_id="ou_50163e43de5639cce221ece1d5fc9397",
+            external_message_id="om_dm_no_name",
+        )
+        r_dm = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": "feishu",
+                "correlation_id": card_dm["proposal_id"],
+                "idempotency_key": "echo:dm:1",
+                "operator": {"open_id": "ou_50163e43de5639cce221ece1d5fc9397"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_dm.status_code == 200
+        body_dm = r_dm.json()
+        assert body_dm["resolved_summary"]["display_actor"] == ""
+        assert body_dm["resolved_summary"]["answered_by"] == "human"
+        frozen_dm = body_dm["frozen_card"]
+        frozen_dm_json = json.dumps(frozen_dm, ensure_ascii=False)
+        assert "ou_50163e43de5639cce221ece1d5fc9397" not in frozen_dm_json
+        assert "【answer】" not in frozen_dm_json
+        assert "确认人：" not in frozen_dm_json
+        assert "提交时间：" in frozen_dm_json
+        assert "**原问题**：是否立即推送生产版本？" in frozen_dm_json
+        assert "**已选方案**：A · 立即发布" in frozen_dm_json
+        assert frozen_dm["config"]["wide_screen_mode"] is True
+        assert frozen_dm["config"]["width_mode"] == "fill"
+
+        # Case B：有指定人标签（allowed_operator_labels）或 sender_name 时，即使回调只传 open_id 也能显示真实中文名
+        card_grp = svc.register_channel_card(
+            card={
+                "action_type": "single-choice",
+                "question": "确认小红书文案？",
+                "options": [
+                    {"key": "A", "label": "通过", "effect": "立即排期"},
+                    {"key": "B", "label": "退回", "effect": "修改文案"},
+                ],
+                "allowed_operators": ["ou_wt_999"],
+                "allowed_operator_labels": ["汪婷"],
+            },
+            conv_key="feishu:oc_grp_name",
+            channel="feishu",
+            turn_marker="turn-name-1",
+            reply_context={"chat_type": "group", "chat_id": "oc_grp_name"},
+        )
+        r_grp = client.post(
+            "/api/channels/card-action",
+            headers=headers,
+            json={
+                "channel": "feishu",
+                "correlation_id": card_grp["proposal_id"],
+                "idempotency_key": "echo:grp:1",
+                "operator": {"open_id": "ou_wt_999"},
+                "submission": {"action_kind": "select", "selected_keys": ["A"]},
+            },
+        )
+        assert r_grp.status_code == 200
+        body_grp = r_grp.json()
+        assert body_grp["resolved_summary"]["display_actor"] == "汪婷"
+        assert body_grp["resolved_summary"]["answered_by"] == "汪婷"
+        frozen_grp_json = json.dumps(body_grp["frozen_card"], ensure_ascii=False)
+        assert "ou_wt_999" not in frozen_grp_json
+        assert "确认人：汪婷 ｜ " in frozen_grp_json

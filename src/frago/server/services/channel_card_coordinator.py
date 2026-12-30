@@ -20,6 +20,7 @@ import contextlib
 import functools
 import importlib.resources
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -54,13 +55,34 @@ def _track_bg_task(task: asyncio.Task[Any]) -> None:
     task.add_done_callback(_done)
 
 
+_RAW_EXTERNAL_ID_RE = re.compile(
+    r"^(?:ou_|on_|oc_|om_|cli_|u_[0-9a-zA-Z]{6,}|[0-9a-f]{16,})",
+    re.IGNORECASE,
+)
+_INTERNAL_ACTOR_SENTINELS = frozenset(
+    {"channel_user", "human", "system", "system_ttl", "unknown"}
+)
+
+
+def _is_raw_external_id(value: str | None) -> bool:
+    s = str(value or "").strip()
+    if not s:
+        return True
+    if s.lower() in _INTERNAL_ACTOR_SENTINELS:
+        return True
+    return bool(_RAW_EXTERNAL_ID_RE.match(s))
+
+
 def _iso_time(ts: float | None) -> str:
     val = float(ts) if ts is not None else time.time()
     return datetime.fromtimestamp(val, tz=UTC).astimezone().isoformat(timespec="seconds")
 
 
 def _extract_operator(payload: dict[str, Any]) -> tuple[str, list[str], str]:
-    """解析操作人标识：兼容 ``external_user_id`` 与飞书 ``open_id`` / ``user_id``。"""
+    """解析操作人标识：兼容 ``external_user_id`` 与飞书 ``open_id`` / ``user_id``。
+
+    仅保留显式提供的真实 ``display_name`` / ``name``，绝不把原始 ``ou_...`` 外部 ID 伪装成人类显示名。
+    """
     op = payload.get("operator") if isinstance(payload.get("operator"), dict) else {}
     ext_uid = str(
         op.get("external_user_id")
@@ -74,8 +96,50 @@ def _extract_operator(payload: dict[str, Any]) -> tuple[str, list[str], str]:
         v = str(op.get(k) or "").strip()
         if v and v not in aliases:
             aliases.append(v)
-    display_name = str(op.get("display_name") or op.get("name") or ext_uid or "channel_user").strip()
+    raw_name = str(op.get("display_name") or op.get("name") or "").strip()
+    display_name = "" if _is_raw_external_id(raw_name) else raw_name
     return ext_uid, aliases, display_name
+
+
+def _resolve_operator_display_name(
+    item: dict[str, Any],
+    *,
+    ext_uid: str,
+    aliases: list[str],
+    display_name: str,
+) -> str:
+    """解析面向人类展示的操作人真实姓名：指定人标签 -> 回调显式姓名 -> 会话 sender_name；拿不到时返回空串，绝不泄露 open_id。"""
+    rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
+    raw_ops = [
+        str(x).strip()
+        for x in (rc.get("allowed_operators") or rc.get("allowed_senders") or [])
+        if str(x or "").strip()
+    ]
+    raw_labels = (
+        [str(x).strip() for x in rc["allowed_operator_labels"]]
+        if isinstance(rc.get("allowed_operator_labels"), list)
+        else []
+    )
+    alias_set = set(aliases)
+    if ext_uid:
+        alias_set.add(ext_uid)
+    for idx, op_id in enumerate(raw_ops):
+        if op_id in alias_set and idx < len(raw_labels):
+            lbl = raw_labels[idx]
+            if lbl and not _is_raw_external_id(lbl):
+                return lbl
+
+    if display_name and not _is_raw_external_id(display_name):
+        return display_name
+
+    sender_name = str(rc.get("sender_name") or "").strip()
+    if sender_name and not _is_raw_external_id(sender_name):
+        chat_type = str(rc.get("chat_type") or "").strip().lower()
+        rc_owner = str(rc.get("open_id") or rc.get("sender_id") or "").strip()
+        if chat_type == "p2p" or (rc_owner and rc_owner in alias_set):
+            return sender_name
+
+    return ""
 
 
 def _extract_context(payload: dict[str, Any]) -> dict[str, str]:
@@ -138,16 +202,31 @@ def _resolved_summary_from_item(item: dict[str, Any]) -> dict[str, Any]:
             answer_text=res.get("answer_text"),
             note=res.get("note"),
         )
+    raw_actor = str(res.get("actor") or "").strip()
+    if "、" in raw_actor:
+        clean_parts = [
+            p.strip() for p in raw_actor.split("、")
+            if p.strip() and not _is_raw_external_id(p)
+        ]
+        display_actor = "、".join(clean_parts)
+    else:
+        display_actor = "" if _is_raw_external_id(raw_actor) else raw_actor
+    answered_by = display_actor or "human"
     return {
+        "question": str(item.get("title") or "").strip(),
         "answer_text": answer_text,
-        "answered_by": str(res.get("actor") or "human"),
+        "answered_by": answered_by,
+        "display_actor": display_actor,
         "answered_at": _iso_time(res.get("decided_at") or item.get("updated_at")),
     }
 
 
 @functools.lru_cache(maxsize=1)
-def _load_feishu_decision_card_builder() -> Callable[[dict[str, Any], str], dict[str, Any]]:
-    """无副作用加载随包 ``feishu_send_message`` 的纯 ``build_decision_card_2_0`` 构建器。"""
+def _load_feishu_card_builders() -> tuple[
+    Callable[[dict[str, Any], str], dict[str, Any]],
+    Callable[..., dict[str, Any]],
+]:
+    """无副作用加载随包 ``feishu_send_message`` 的纯活卡与冻结卡构建器（单一真源）。"""
     recipe_file = importlib.resources.files(
         "frago.resources.recipes.atomic.system.feishu_send_message"
     ).joinpath("recipe.py")
@@ -158,10 +237,15 @@ def _load_feishu_decision_card_builder() -> Callable[[dict[str, Any], str], dict
         "_FRAGO_IMPORT_PURE_HELPERS": True,
     }
     exec(compile(source, str(recipe_file), "exec"), ns)  # noqa: S102
-    builder = ns.get("build_decision_card_2_0")
-    if not callable(builder):
-        raise RuntimeError("feishu_send_message 缺少可调用的 build_decision_card_2_0")
-    return builder
+    live_builder = ns.get("build_decision_card_2_0")
+    frozen_builder = ns.get("build_frozen_card_2_0")
+    if not callable(live_builder) or not callable(frozen_builder):
+        raise RuntimeError("feishu_send_message 缺少可调用的 build_decision_card_2_0 / build_frozen_card_2_0")
+    return live_builder, frozen_builder
+
+
+def _load_feishu_decision_card_builder() -> Callable[[dict[str, Any], str], dict[str, Any]]:
+    return _load_feishu_card_builders()[0]
 
 
 def _build_live_feishu_card(item: dict[str, Any]) -> dict[str, Any]:
@@ -169,6 +253,63 @@ def _build_live_feishu_card(item: dict[str, Any]) -> dict[str, Any]:
     outbound_card = build_outbound_decision_card(item)
     builder = _load_feishu_decision_card_builder()
     return builder(outbound_card, "")
+
+
+def _build_frozen_feishu_card(
+    item: dict[str, Any],
+    *,
+    status: str | None = None,
+    summary_text: str = "",
+) -> dict[str, Any]:
+    """基于后端单一真源构建只读冻结态飞书 Card 2.0（满宽排版、绝不露出 open_id 与协议前缀）。"""
+    _, frozen_builder = _load_feishu_card_builders()
+    res = item.get("resolution") if isinstance(item.get("resolution"), dict) else {}
+    effective_status = str(status or item.get("status") or "answered").strip().lower()
+    if effective_status == "resolved":
+        effective_status = "answered"
+
+    summary = _resolved_summary_from_item(item)
+    effective_summary_text = str(summary_text or "").strip() or summary["answer_text"]
+    participants = res.get("participants") if isinstance(res.get("participants"), list) else None
+
+    selected_label = ""
+    selected_effect = ""
+    note_text = str(res.get("note") or "").strip()
+    if effective_status == "answered" and not participants:
+        options_by_key = {
+            str(o.get("key") or "").strip(): o
+            for o in (item.get("options") or [])
+            if isinstance(o, dict) and str(o.get("key") or "").strip()
+        }
+        raw_choices = res.get("choices") if isinstance(res.get("choices"), list) else []
+        keys = [str(k).strip() for k in raw_choices if str(k or "").strip()]
+        if not keys and res.get("choice"):
+            keys = [str(res["choice"]).strip()]
+        if keys and all(k in options_by_key for k in keys):
+            if len(keys) == 1:
+                opt = options_by_key[keys[0]]
+                opt_lbl = str(opt.get("label") or "").strip()
+                selected_label = f"{keys[0]} · {opt_lbl}" if opt_lbl and opt_lbl != keys[0] else keys[0]
+                selected_effect = str(opt.get("effect") or "").strip()
+            else:
+                lbl_parts = []
+                for k in keys:
+                    opt = options_by_key[k]
+                    opt_lbl = str(opt.get("label") or "").strip()
+                    lbl_parts.append(f"{k} · {opt_lbl}" if opt_lbl and opt_lbl != k else k)
+                selected_label = "、".join(lbl_parts)
+
+    return frozen_builder(
+        status=effective_status,
+        summary_text=effective_summary_text,
+        question=summary["question"],
+        answered_by=summary["display_actor"],
+        answered_at=summary["answered_at"],
+        selected_label=selected_label,
+        selected_effect=selected_effect,
+        note=note_text,
+        participants=participants,
+    )
 
 
 def _match_countersign_operator(
@@ -328,7 +469,7 @@ async def _dispatch_wakeup(
             if decision_q:
                 wakeup_msg["decision_question"] = decision_q
             decision_op = str(res_dict.get("actor") or "").strip()
-            if decision_op:
+            if decision_op and not _is_raw_external_id(decision_op):
                 wakeup_msg["decision_operator"] = decision_op
             await pa.enqueue_message(wakeup_msg)
             return True
@@ -385,13 +526,20 @@ async def patch_card_for_item(
         )
 
         runner = RecipeRunner()
-        params = {
+        frozen_card_json: dict[str, Any] | None = None
+        with contextlib.suppress(Exception):
+            frozen_card_json = _build_frozen_feishu_card(
+                item, status=status, summary_text=summary_text
+            )
+        params: dict[str, Any] = {
             "mode": "patch_card",
             "message_id": ext_id,
             "status": status,
             "summary_text": summary_text,
             "title": str(item.get("title") or ""),
         }
+        if frozen_card_json:
+            params["card_json"] = frozen_card_json
         return await asyncio.to_thread(
             TaskLifecycle._invoke_runner,
             runner,
@@ -505,6 +653,7 @@ async def handle_card_action(
             "canonical_answer": summary["answer_text"],
             "toast": {"type": "info", "content": "该操作已处理，无需重复提交"},
             "resolved_summary": summary,
+            "frozen_card": _build_frozen_feishu_card(item, status="answered"),
             "dispatched": False,
         }
 
@@ -519,6 +668,7 @@ async def handle_card_action(
             "status": "expired",
             "toast": {"type": "warning", "content": "该决策卡已超时失效"},
             "resolved_summary": _resolved_summary_from_item(item),
+            "frozen_card": _build_frozen_feishu_card(item, status="expired"),
         }
     if cur_status == "superseded":
         return 409, {
@@ -529,6 +679,7 @@ async def handle_card_action(
             "status": "superseded",
             "toast": {"type": "warning", "content": "该决策卡已被新消息替代"},
             "resolved_summary": _resolved_summary_from_item(item),
+            "frozen_card": _build_frozen_feishu_card(item, status="superseded"),
         }
     if cur_status in {"resolved", "rejected"}:
         out_status = "answered" if cur_status == "resolved" else "rejected"
@@ -540,6 +691,7 @@ async def handle_card_action(
             "status": out_status,
             "toast": {"type": "warning", "content": "该决策卡已被其他终端处理"},
             "resolved_summary": _resolved_summary_from_item(item),
+            "frozen_card": _build_frozen_feishu_card(item, status=out_status),
         }
 
     # 4. 提交载荷合法性校验（422）
@@ -700,6 +852,7 @@ async def handle_card_action(
                 "content": f"全员已确认（{total_count}/{total_count}），决策已落盘",
             },
             "resolved_summary": summary,
+            "frozen_card": _build_frozen_feishu_card(updated, status="answered"),
             "countersign_progress": progress,
             "dispatched": dispatched,
         }
@@ -710,6 +863,12 @@ async def handle_card_action(
     choices_arg = selected_keys if len(selected_keys) > 1 else None
     answer_text_arg = text if (action_type == "text-answer" or not selected_keys) else None
     note_arg = text if (selected_keys and text) else None
+    resolved_human_actor = _resolve_operator_display_name(
+        item,
+        ext_uid=ext_uid,
+        aliases=aliases,
+        display_name=display_name,
+    )
 
     try:
         updated, replayed = inbox_svc.resolve_idempotent(
@@ -718,7 +877,7 @@ async def handle_card_action(
             choices=choices_arg,
             answer_text=answer_text_arg,
             note=note_arg,
-            actor=display_name,
+            actor=resolved_human_actor or "human",
             idempotency_key=idempotency_key or None,
             now=ts,
         )
@@ -763,6 +922,7 @@ async def handle_card_action(
             "canonical_answer": summary["answer_text"],
             "toast": {"type": "info", "content": "该操作已处理，无需重复提交"},
             "resolved_summary": summary,
+            "frozen_card": _build_frozen_feishu_card(updated, status="answered"),
             "dispatched": False,
         }
 
@@ -815,5 +975,6 @@ async def handle_card_action(
         "canonical_answer": canonical_answer,
         "toast": {"type": "success", "content": f"已提交决策 {toast_suffix}"},
         "resolved_summary": summary,
+        "frozen_card": _build_frozen_feishu_card(updated, status="answered"),
         "dispatched": dispatched,
     }

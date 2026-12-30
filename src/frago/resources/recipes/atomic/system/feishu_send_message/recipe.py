@@ -2392,29 +2392,215 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
     return payload
 
 
-def build_frozen_card_2_0(status: str = "answered", summary_text: str = "", title: str = "") -> dict:
-    """生成不可点击的只读冻结态 Card 2.0（不含任何 button / form / input / select）。"""
-    st = str(status or "answered").strip()
-    if st == "answered":
-        default_title, template = "已提交决策", "green"
-    elif st == "superseded":
-        default_title, template = "已在对话/WebUI 中处理，本卡失效", "grey"
-    else:
-        default_title, template = "决策卡已失效", "grey"
+_RAW_EXTERNAL_ID_RE = re.compile(
+    r"^(?:ou_|on_|oc_|om_|cli_|u_[0-9a-zA-Z]{6,}|[0-9a-f]{16,})",
+    re.IGNORECASE,
+)
+_INTERNAL_ACTOR_SENTINELS = frozenset(
+    {"channel_user", "human", "system", "system_ttl", "unknown"}
+)
 
-    final_title = str(title or "").strip() or default_title
-    body_text = str(summary_text or "").strip() or f"当前状态：{st}"
+
+def _is_raw_feishu_id(value: str) -> bool:
+    s = str(value or "").strip()
+    if not s:
+        return True
+    if s.lower() in _INTERNAL_ACTOR_SENTINELS:
+        return True
+    return bool(_RAW_EXTERNAL_ID_RE.match(s))
+
+
+def _clean_human_actor(raw_actor: str) -> str:
+    """过滤原始飞书 open_id/union_id 与内部占位名，仅保留真实人类姓名（支持顿号多人会签）。"""
+    s = str(raw_actor or "").strip()
+    if not s:
+        return ""
+    if "、" in s:
+        parts = [p.strip() for p in s.split("、") if p.strip() and not _is_raw_feishu_id(p)]
+        return "、".join(parts)
+    return "" if _is_raw_feishu_id(s) else s
+
+
+def _format_human_timestamp(raw_ts: str) -> str:
+    """将 ISO 8601 时间戳收敛为易读短格式（YYYY-MM-DD HH:MM），避免窄屏断字。"""
+    s = str(raw_ts or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})", s)
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
+    return s
+
+
+def _sanitize_frozen_text(text: str) -> str:
+    """剥离面向人类卡片的内部协议前缀与工程术语。"""
+    s = str(text or "").strip()
+    if s.startswith("【answer】"):
+        s = s[len("【answer】") :].strip()
+    s = re.sub(r"\bWebUI\b", "工作台", s)
+    return s
+
+
+def _build_frozen_body_markdown(
+    *,
+    status: str,
+    summary_text: str,
+    selected_label: str = "",
+    selected_effect: str = "",
+    note: str = "",
+    participants: list[dict] | None = None,
+) -> str:
+    """将冻结态决策结果编排为层级分明、无协议前缀的飞书 Card 2.0 Markdown。"""
+    if participants:
+        total = len(participants)
+        lines = [f"**全员会签完成（{total}/{total}）**"]
+        for part in participants:
+            if not isinstance(part, dict):
+                continue
+            name = _clean_human_actor(str(part.get("operator_label") or part.get("label") or ""))
+            choice_sum = _sanitize_frozen_text(str(part.get("choice_summary") or ""))
+            if name and choice_sum:
+                lines.append(f"- **{name}**：{choice_sum}")
+            elif choice_sum:
+                lines.append(f"- {choice_sum}")
+        return "\n".join(lines)
+
+    clean = _sanitize_frozen_text(summary_text)
+    if status == "answered":
+        # 全员会签文本兜底（无结构化 participants 时）
+        if clean.startswith("全员会签完成"):
+            raw_lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+            out_lines = [f"**{raw_lines[0].rstrip('：:')}**"]
+            for ln in raw_lines[1:]:
+                m = re.match(r"^-\s*([^：:]+)[：:](.*)$", ln)
+                if m:
+                    who = _clean_human_actor(m.group(1)) or m.group(1).strip()
+                    out_lines.append(f"- **{who}**：{m.group(2).strip()}")
+                else:
+                    out_lines.append(ln)
+            return "\n".join(out_lines)
+
+        lbl = str(selected_label or "").strip()
+        eff = str(selected_effect or "").strip()
+        extra_note = str(note or "").strip()
+
+        if not lbl and clean:
+            blocks = [b.strip() for b in re.split(r"\n{2,}", clean) if b.strip()]
+            head_block = blocks[0] if blocks else ""
+            if len(blocks) > 1 and not extra_note:
+                extra_note = "\n".join(blocks[1:])
+            if " —— " in head_block:
+                lbl, eff = (p.strip() for p in head_block.split(" —— ", 1))
+            elif " · " in head_block:
+                lbl = head_block
+
+        if lbl:
+            parts = [f"**已选方案**：{lbl}"]
+            if eff:
+                parts.append(f"<font color='grey'>{eff}</font>")
+            if extra_note:
+                parts.append(f"**补充说明**：{extra_note}")
+            return "\n".join(parts)
+
+        if clean:
+            if extra_note and extra_note != clean:
+                return f"**已提交内容**\n{clean}\n\n**补充说明**：{extra_note}"
+            return f"**已提交内容**\n{clean}"
+        return "已确认本次决策。"
+
+    if status == "rejected":
+        reason_text = clean
+        if reason_text.startswith("驳回："):
+            reason_text = reason_text[3:].strip()
+        if note and note != reason_text:
+            reason_text = f"{reason_text}\n\n{note}".strip() if reason_text else note
+        return f"**驳回说明**：{reason_text}" if reason_text else "已驳回本次操作。"
+
+    if status == "expired":
+        return clean or "该决策卡已超时失效，未执行变更。"
+
+    return clean or "该决策卡已失效。"
+
+
+def build_frozen_card_2_0(
+    status: str = "answered",
+    summary_text: str = "",
+    title: str = "",
+    *,
+    question: str = "",
+    answered_by: str = "",
+    answered_at: str = "",
+    selected_label: str = "",
+    selected_effect: str = "",
+    note: str = "",
+    participants: list[dict] | None = None,
+) -> dict:
+    """生成不可点击的只读冻结态 Card 2.0（满宽排版、状态抬头、原问题下沉、绝不露出 open_id 与协议前缀）。"""
+    st = str(status or "answered").strip().lower()
+    if st == "resolved":
+        st = "answered"
+
+    if st == "answered":
+        header_title, template = "已提交决策", "green"
+    elif st == "rejected":
+        header_title, template = "已驳回决策", "grey"
+    elif st == "expired":
+        header_title, template = "决策卡已过期", "grey"
+    else:
+        st = "superseded"
+        header_title, template = "本卡已失效", "grey"
+
+    orig_q = _truncate_text(str(question or title or "").strip(), 240)
+    elements: list[dict] = []
+    if orig_q and orig_q != header_title:
+        elements.append({"tag": "markdown", "content": f"**原问题**：{orig_q}"})
+
+    body_md = _build_frozen_body_markdown(
+        status=st,
+        summary_text=summary_text,
+        selected_label=selected_label,
+        selected_effect=selected_effect,
+        note=note,
+        participants=participants,
+    )
+    elements.append({"tag": "markdown", "content": body_md})
+
+    clean_actor = _clean_human_actor(answered_by)
+    clean_time = _format_human_timestamp(answered_at)
+    meta_text = ""
+    if clean_actor and clean_time:
+        if len(clean_actor) <= 10:
+            meta_text = f"确认人：{clean_actor} ｜ {clean_time}"
+        else:
+            meta_text = f"确认人：{clean_actor}\n提交时间：{clean_time}"
+    elif clean_actor:
+        meta_text = f"确认人：{clean_actor}"
+    elif clean_time:
+        meta_text = f"提交时间：{clean_time}"
+
+    if meta_text:
+        elements.append({"tag": "hr"})
+        elements.append(
+            {
+                "tag": "markdown",
+                "text_size": "notation",
+                "content": f"<font color='grey'>{meta_text}</font>",
+            }
+        )
+
     return {
         "schema": "2.0",
-        "config": {"update_multi": True},
+        "config": {
+            "update_multi": True,
+            "wide_screen_mode": True,
+            "width_mode": "fill",
+        },
         "header": {
-            "title": {"tag": "plain_text", "content": final_title},
+            "title": {"tag": "plain_text", "content": header_title},
             "template": template,
         },
         "body": {
-            "elements": [
-                {"tag": "markdown", "content": body_text},
-            ]
+            "elements": elements,
         },
     }
 
@@ -3111,8 +3297,16 @@ class FeishuSendMessage(Recipe):
             effective_status = status or "answered"
             summary_text = str(self.params.get("summary_text") or "").strip()
             title = str(self.params.get("title") or "").strip()
+            question = str(self.params.get("question") or "").strip()
+            answered_by = str(self.params.get("answered_by") or "").strip()
+            answered_at = str(self.params.get("answered_at") or "").strip()
             patched_card = build_frozen_card_2_0(
-                status=effective_status, summary_text=summary_text, title=title
+                status=effective_status,
+                summary_text=summary_text,
+                title=title,
+                question=question,
+                answered_by=answered_by,
+                answered_at=answered_at,
             )
             out_status = effective_status
 
