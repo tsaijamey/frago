@@ -279,12 +279,16 @@ def build_pa_queue_feishu_reply_guide(
     *,
     pinned_doc_url: str | None = None,
     pinned_doc_title: str | None = None,
+    active_decision_doc_url: str | None = None,
+    active_decision_doc_title: str | None = None,
 ) -> str:
-    """从本体策略真源生成当批飞书回复须知（含可选本群固定承载云文档入口）。"""
+    """从本体策略真源生成当批飞书回复须知（含可选本群固定承载云文档与当前活跃决策云文档入口）。"""
     return build_channel_reply_guide(
         "feishu",
         pinned_doc_url=pinned_doc_url,
         pinned_doc_title=pinned_doc_title,
+        active_decision_doc_url=active_decision_doc_url,
+        active_decision_doc_title=active_decision_doc_title,
     )
 
 
@@ -302,10 +306,11 @@ PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE = (
 
 # --------------------------------------------------------------------------
 # [给 PA] [user_message 投递时, 飞书 1v1 私聊场景] [本会话信息 + 按需获取最近上下文方法]
+# 透传 sender_open_id 以便多事务决策云文档在 1v1 私聊中自动向本人授予可编辑勾选权限。
 # --------------------------------------------------------------------------
 PA_QUEUE_FEISHU_P2P_CONTEXT_TEMPLATE = (
     "<group_name>{chat_name}</group_name>\n"
-    "[本会话信息] 私聊: {chat_name} | chat_id: {chat_id}{profile_part}\n"
+    "[本会话信息] 私聊: {chat_name} | chat_id: {chat_id}{sender_part}{profile_part}\n"
     "[获取本会话上下文] frago recipe run feishu_stream_messages --params '{fetch_params_json}'\n"
 )
 

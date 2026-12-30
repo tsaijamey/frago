@@ -5136,3 +5136,197 @@ def build_diagnose_harness_startup_block_contract(
         },
         return_type=dict,
     )
+
+
+# ============================================================================
+# Collaborative Decision Cloud Doc & Tenant Trust Governance (v1.10.0)
+# ============================================================================
+
+CHANNEL_TENANT_TRUST_TIERS: tuple[str, ...] = (
+    "unclassified",
+    "owner_internal",
+    "external_client",
+)
+
+COLLABORATIVE_DOC_ITEM_STATES: tuple[str, ...] = (
+    "pending_human",
+    "in_progress",
+    "blocked",
+    "completed",
+    "superseded",
+)
+
+COLLABORATIVE_DOC_SECTIONS: tuple[str, ...] = (
+    "pending",
+    "in_progress",
+    "done",
+)
+
+COLLABORATIVE_DOC_DEGRADE_LEVELS: tuple[str, ...] = (
+    "L1_full_interactive",
+    "L2_readonly_chat_reply",
+    "L3_attachment_fallback",
+)
+
+COLLABORATIVE_DOC_OPERATIONS: tuple[str, ...] = (
+    "create",
+    "read_decisions",
+    "update_item",
+    "attach_subdoc",
+    "status",
+)
+
+_COLLAB_STATE_TO_SECTION: dict[str, str] = {
+    "pending_human": "pending",
+    "in_progress": "in_progress",
+    "blocked": "in_progress",
+    "completed": "done",
+    "superseded": "done",
+}
+
+_COLLAB_FORBIDDEN_LEAK_RE = re.compile(
+    r"(?:app_secret|tenant_access_token|file://|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)"
+)
+
+
+def map_collab_item_state_to_section(state: str) -> str:
+    """Map a `CollaborativeDocItemState` value to one of the three live-board sections."""
+    key = str(state or "").strip().lower()
+    if key not in _COLLAB_STATE_TO_SECTION:
+        raise ValueError(
+            f"Unknown CollaborativeDocItemState '{state}'; expected one of {list(COLLABORATIVE_DOC_ITEM_STATES)}."
+        )
+    return _COLLAB_STATE_TO_SECTION[key]
+
+
+def is_cross_tenant_profile_override_allowed(
+    trust_tier: str,
+    session_secret_profile: str,
+    requested_secret_profile: str,
+) -> bool:
+    """Enforce same-origin tenant & account slot isolation.
+
+    `external_client` and `unclassified` channels MUST NEVER override `secret_profile`
+    to another bot's slot. Only when the requested slot is empty or identical to the
+    session slot — or when the channel is explicitly `owner_internal` — is it allowed.
+    """
+    tier = str(trust_tier or "unclassified").strip().lower() or "unclassified"
+    if tier not in CHANNEL_TENANT_TRUST_TIERS:
+        return False
+    sess = str(session_secret_profile or "").strip()
+    req = str(requested_secret_profile or "").strip()
+    if not req or req == sess:
+        return True
+    return tier == "owner_internal"
+
+
+def requires_group_strong_auth(chat_type: str, irreversible: bool) -> bool:
+    """Return True when a group-chat doc checkbox MUST fall back to strong identity auth."""
+    if not irreversible:
+        return False
+    return str(chat_type or "").strip().lower() != "p2p"
+
+
+def build_sync_collaborative_decision_doc_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `sync_collaborative_decision_doc` kinetic action contract (v1.10.0)."""
+
+    def _valid_op(args: Mapping[str, Any]) -> bool:
+        return str(args.get("operation") or "").strip() in COLLABORATIVE_DOC_OPERATIONS
+
+    def _valid_tier(args: Mapping[str, Any]) -> bool:
+        return str(args.get("tenant_trust_tier") or "").strip() in CHANNEL_TENANT_TRUST_TIERS
+
+    def _same_origin_isolation(args: Mapping[str, Any]) -> bool:
+        return is_cross_tenant_profile_override_allowed(
+            str(args.get("tenant_trust_tier") or "unclassified"),
+            str(args.get("session_secret_profile") or ""),
+            str(args.get("requested_secret_profile") or ""),
+        )
+
+    def _no_destructive_clear(args: Mapping[str, Any]) -> bool:
+        return args.get("destructive_clear_requested") is False
+
+    def _post_degrade_and_strong_auth(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        if res.get("permission_blocked") or res.get("degrade_required"):
+            lvl = str(res.get("degrade_level") or "")
+            if lvl not in ("L2_readonly_chat_reply", "L3_attachment_fallback"):
+                return False
+            scopes = res.get("missing_scopes")
+            if not isinstance(scopes, (list, tuple)):
+                return False
+            if lvl == "L3_attachment_fallback" and res.get("doc_token"):
+                return False
+        if (
+            requires_group_strong_auth(str(ctx.get("chat_type") or ""), bool(ctx.get("irreversible")))
+            and str(ctx.get("operation") or "") == "read_decisions"
+        ):
+            if res.get("human_decision_receipt_issued") is True:
+                return False
+            if res.get("requires_strong_auth") is not True:
+                return False
+        return True
+
+    def _inv_no_secret_or_private_path_leak(ctx: Mapping[str, Any]) -> bool:
+        if "result" not in ctx:
+            return True
+        try:
+            dumped = json.dumps(ctx["result"], ensure_ascii=False, default=str)
+        except Exception:
+            return False
+        return not bool(_COLLAB_FORBIDDEN_LEAK_RE.search(dumped))
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "sync_collaborative_decision_doc",
+        preconditions=(
+            ConditionCheck(
+                description="operation MUST belong to COLLABORATIVE_DOC_OPERATIONS.",
+                predicate=_valid_op,
+            ),
+            ConditionCheck(
+                description="tenant_trust_tier MUST belong to ChannelTenantTrustTier.allowed_values.",
+                predicate=_valid_tier,
+            ),
+            ConditionCheck(
+                description="Same-origin tenant isolation forbids cross-slot secret_profile override for external_client/unclassified channels.",
+                predicate=_same_origin_isolation,
+            ),
+            ConditionCheck(
+                description="Post-create non-destructive write guard forbids destructive_clear_requested=True.",
+                predicate=_no_destructive_clear,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Same-origin tenant isolation MUST hold before and after execution.",
+                predicate=_same_origin_isolation,
+            ),
+            ConditionCheck(
+                description="Result MUST NOT leak secrets, tokens, or local private paths.",
+                predicate=_inv_no_secret_or_private_path_leak,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Permission blocks MUST return structured missing_scopes and L2/L3 degrade_level without orphan docs; group irreversible readback MUST require strong auth.",
+                predicate=_post_degrade_and_strong_auth,
+            ),
+        ),
+        input_types={
+            "operation": str,
+            "channel_name": str,
+            "chat_id": str,
+            "chat_type": str,
+            "session_secret_profile": str,
+            "requested_secret_profile": str,
+            "tenant_trust_tier": str,
+            "irreversible": bool,
+            "destructive_clear_requested": bool,
+        },
+        return_type=dict,
+    )

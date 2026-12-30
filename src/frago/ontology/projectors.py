@@ -4280,3 +4280,151 @@ def project_startup_diagnosis_dict(
         graph=g,
     )
 
+
+# ============================================================================
+# Collaborative Decision Cloud Doc Projection (v1.10.0)
+# ============================================================================
+
+COLLABORATIVE_DOC_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {
+        "app_secret",
+        "tenant_access_token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "secrets",
+        "password",
+        "private_key",
+    }
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CollaborativeDecisionDocProjection:
+    """Whitelist shadow projection of an `ExternalManagedAsset` (decision_sync_doc) + item states."""
+
+    channel_instance_id: str
+    chat_id: str
+    chat_type: str
+    tenant_trust_tier: str
+    doc_token: str
+    doc_url: str
+    title: str
+    degrade_level: str
+    asset_purpose: str
+    item_states: Mapping[str, str]
+    asset_entity: Resource
+    trust_tier_state: QualityState
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "channel_instance_id": self.channel_instance_id,
+            "chat_id": self.chat_id,
+            "chat_type": self.chat_type,
+            "tenant_trust_tier": self.tenant_trust_tier,
+            "doc_token": self.doc_token,
+            "doc_url": self.doc_url,
+            "title": self.title,
+            "degrade_level": self.degrade_level,
+            "asset_purpose": self.asset_purpose,
+            "item_states": dict(self.item_states),
+        }
+
+
+def project_collaborative_decision_doc_dict(
+    raw_doc: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> CollaborativeDecisionDocProjection:
+    """Project a Feishu collaborative decision doc snapshot into `OntologyGraph` (zero secrets)."""
+    from frago.ontology.runtime import (
+        CHANNEL_TENANT_TRUST_TIERS,
+        COLLABORATIVE_DOC_DEGRADE_LEVELS,
+        COLLABORATIVE_DOC_ITEM_STATES,
+    )
+
+    for k in raw_doc:
+        if str(k).strip().lower() in COLLABORATIVE_DOC_FORBIDDEN_FIELDS:
+            raise ProjectionValidationError(
+                f"CollaborativeDecisionDocProjection forbids secret field '{k}'."
+            )
+
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    channel_instance_id = str(raw_doc.get("channel_instance_id") or raw_doc.get("channel") or "feishu").strip()
+    chat_id = str(raw_doc.get("chat_id") or "").strip()
+    chat_type = str(raw_doc.get("chat_type") or "group").strip().lower() or "group"
+    tier = str(raw_doc.get("tenant_trust_tier") or "unclassified").strip().lower() or "unclassified"
+    if tier not in CHANNEL_TENANT_TRUST_TIERS:
+        raise ProjectionValidationError(
+            f"Invalid ChannelTenantTrustTier '{tier}'; allowed: {list(CHANNEL_TENANT_TRUST_TIERS)}."
+        )
+
+    degrade_level = str(raw_doc.get("degrade_level") or "L1_full_interactive").strip()
+    if degrade_level not in COLLABORATIVE_DOC_DEGRADE_LEVELS:
+        raise ProjectionValidationError(
+            f"Invalid degrade_level '{degrade_level}'; allowed: {list(COLLABORATIVE_DOC_DEGRADE_LEVELS)}."
+        )
+
+    doc_token = str(raw_doc.get("doc_token") or "").strip()
+    doc_url = str(raw_doc.get("doc_url") or "").strip()
+    title = str(raw_doc.get("title") or "").strip()
+    asset_purpose = str(raw_doc.get("asset_purpose") or "decision_sync_doc").strip()
+
+    raw_items = raw_doc.get("item_states") or {}
+    item_states: dict[str, str] = {}
+    if isinstance(raw_items, Mapping):
+        for item_key, st in raw_items.items():
+            clean_st = str(st or "").strip().lower()
+            if clean_st not in COLLABORATIVE_DOC_ITEM_STATES:
+                raise ProjectionValidationError(
+                    f"Invalid CollaborativeDocItemState '{st}' for item '{item_key}'; "
+                    f"allowed: {list(COLLABORATIVE_DOC_ITEM_STATES)}."
+                )
+            item_states[str(item_key).strip()] = clean_st
+
+    ch_entity = registry.create("CommunicationChannel", uid=f"channel:{channel_instance_id}")
+    assert isinstance(ch_entity, Resource)
+    trust_state = registry.create(
+        "ChannelTenantTrustTier",
+        bearer_id=ch_entity.ontological_id(),
+        context_id=f"tenant_trust:{channel_instance_id}",
+        value=tier,
+    )
+    assert isinstance(trust_state, QualityState)
+    g.link(ch_entity, "exhibits_state", trust_state, replace_functional=True)
+
+    asset_uid = f"asset:{channel_instance_id}:docx:{doc_token or chat_id or 'pending'}"
+    asset_entity = registry.create("ExternalManagedAsset", uid=asset_uid)
+    assert isinstance(asset_entity, Resource)
+    g.register_entity(asset_entity)
+
+    for item_key, st in item_states.items():
+        st_node = registry.create(
+            "CollaborativeDocItemState",
+            bearer_id=asset_entity.ontological_id(),
+            context_id=f"item:{item_key}",
+            value=st,
+        )
+        assert isinstance(st_node, QualityState)
+        g.register_entity(st_node)
+
+    return CollaborativeDecisionDocProjection(
+        channel_instance_id=channel_instance_id,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        tenant_trust_tier=tier,
+        doc_token=doc_token,
+        doc_url=doc_url,
+        title=title,
+        degrade_level=degrade_level,
+        asset_purpose=asset_purpose,
+        item_states=item_states,
+        asset_entity=asset_entity,
+        trust_tier_state=trust_state,
+        graph=g,
+    )
+

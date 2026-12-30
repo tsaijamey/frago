@@ -104,6 +104,10 @@
   category: must
   brief: "回复里用 ```mermaid 代码块画图代替文字，NEVER 用字符拼图：多方交接画时序图、进度画进度流程图、几条路选一条画决策图、用户点名要流程就画流程图；图替代散文不做补充，图后一到三句结论；状态标记只用在进度图，NEVER 写颜色"
 
+- name: feishu-multisync-decision-doc
+  category: must
+  brief: "飞书多事务信息同步与批量决策确认操作手册：同批次 ≥3 项并发事务或 ≥2 项独立待拍板决策改用 frago channel doc（官方配方 feishu_decision_doc）建三栏自动流转可勾选云文档（待你拍板/进行中/已完成），自动继承机器人账号、支持四模态回读与无损回写；群聊不可逆高危动作强制回落聊天确认或 --assignee 决策卡；缺权三级降级（L1/L2/L3）"
+
 # 偏好类 — 有更好的方式
 - name: better-recipe-gate
   category: better

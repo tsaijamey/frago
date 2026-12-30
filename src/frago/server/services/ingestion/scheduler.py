@@ -47,6 +47,7 @@ class ChannelConfig:
     default_agent_kernel: str | None = None
     default_profile_id: str | None = None
     secret_profile: str | None = None
+    tenant_trust_tier: str = "unclassified"
     bindings: list[Any] = field(default_factory=list)
 
 

@@ -140,6 +140,7 @@ class TaskIngestionChannel(BaseModel):
     default_agent_kernel: str | None = None
     default_profile_id: str | None = None
     secret_profile: str | None = None
+    tenant_trust_tier: Literal["unclassified", "owner_internal", "external_client"] = "unclassified"
     bindings: list[ChannelSessionBinding] = Field(default_factory=list)
 
     @field_validator(

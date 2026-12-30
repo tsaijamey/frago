@@ -611,7 +611,29 @@ class ChannelRouteResolver:
 
             env["FRAGO_SESSION_ORIGIN"] = "channel"
             env["FRAGO_CHANNEL"] = normalize_channel_family(ch_name)
+            env["FRAGO_CHANNEL_INSTANCE"] = ch_name
             env["FRAGO_SURFACE"] = "channel"
+            trust_tier = (
+                getattr(ch, "tenant_trust_tier", None)
+                if ch is not None
+                else None
+            ) or "unclassified"
+            env["FRAGO_TENANT_TRUST_TIER"] = str(trust_tier)
+            eff_secret_profile = (
+                (ch.secret_profile if ch is not None and ch.secret_profile else "")
+                or str(rc.get("secret_profile") or "").strip()
+                or (ch_name.split(":", 1)[1].strip() if ":" in ch_name else "")
+            )
+            if eff_secret_profile:
+                env["FRAGO_SECRET_PROFILE"] = eff_secret_profile
+            if chat_id:
+                env["FRAGO_CHAT_ID"] = chat_id
+            rc_chat_type = str(rc.get("chat_type") or "").strip().lower()
+            if rc_chat_type:
+                env["FRAGO_CHAT_TYPE"] = rc_chat_type
+            rc_open_id = str(rc.get("open_id") or rc.get("sender_id") or "").strip()
+            if rc_open_id:
+                env["FRAGO_SENDER_OPEN_ID"] = rc_open_id
         elif "FRAGO_SESSION_ORIGIN" not in env:
             env["FRAGO_SESSION_ORIGIN"] = "web"
             env.setdefault("FRAGO_SURFACE", "webui")

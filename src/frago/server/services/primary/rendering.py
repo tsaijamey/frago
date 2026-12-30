@@ -11,7 +11,10 @@ import json
 from datetime import datetime
 from typing import Any
 
-from frago.server.services.channel_policy import resolve_pinned_doc_binding
+from frago.server.services.channel_policy import (
+    resolve_active_decision_doc_binding,
+    resolve_pinned_doc_binding,
+)
 from frago.server.services.pa_prompts import (
     PA_AGENT_COMPLETED_TEMPLATE,
     PA_AGENT_FAILED_TEMPLATE,
@@ -78,11 +81,23 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
             if binding_doc:
                 pinned_url = str(binding_doc.get("pinned_doc_url") or "").strip() or None
                 pinned_title = str(binding_doc.get("pinned_doc_title") or "").strip() or None
+        active_dec_url = str(first_ctx.get("active_decision_doc_url") or "").strip() or None
+        active_dec_title = str(first_ctx.get("active_decision_doc_title") or "").strip() or None
+        if not active_dec_url and first_chat_id:
+            dec_doc = resolve_active_decision_doc_binding(
+                str(first_feishu.get("channel") or "feishu"),
+                first_chat_id,
+            )
+            if dec_doc:
+                active_dec_url = str(dec_doc.get("doc_url") or "").strip() or None
+                active_dec_title = str(dec_doc.get("title") or "").strip() or None
         msg_parts.append("")
         msg_parts.append(
             build_pa_queue_feishu_reply_guide(
                 pinned_doc_url=pinned_url,
                 pinned_doc_title=pinned_title,
+                active_decision_doc_url=active_dec_url,
+                active_decision_doc_title=active_dec_title,
             )
         )
 
@@ -98,6 +113,9 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
             chat_name = str(reply_ctx.get("chat_name") or "").strip()
             chat_type = str(reply_ctx.get("chat_type") or "").strip().lower()
             secret_profile = str(reply_ctx.get("secret_profile") or "").strip()
+            sender_open_id = str(
+                reply_ctx.get("open_id") or reply_ctx.get("sender_id") or ""
+            ).strip()
 
             is_feishu = channel_name.lower() == "feishu" or channel_name.lower().startswith("feishu")
             if is_feishu and chat_id:
@@ -111,18 +129,23 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
                 }
                 if secret_profile:
                     fetch_params["secret_profile"] = secret_profile
+                sender_part = f" | sender_open_id: {sender_open_id}" if sender_open_id else ""
                 profile_part = f" | secret_profile: {secret_profile}" if secret_profile else ""
-                tpl = (
-                    PA_QUEUE_FEISHU_P2P_CONTEXT_TEMPLATE
-                    if chat_type == "p2p"
-                    else PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE
-                )
-                group_line = tpl.format(
-                    chat_name=display_name,
-                    chat_id=chat_id,
-                    profile_part=profile_part,
-                    fetch_params_json=json.dumps(fetch_params, ensure_ascii=False, separators=(",", ":")),
-                )
+                if chat_type == "p2p":
+                    group_line = PA_QUEUE_FEISHU_P2P_CONTEXT_TEMPLATE.format(
+                        chat_name=display_name,
+                        chat_id=chat_id,
+                        sender_part=sender_part,
+                        profile_part=profile_part,
+                        fetch_params_json=json.dumps(fetch_params, ensure_ascii=False, separators=(",", ":")),
+                    )
+                else:
+                    group_line = PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE.format(
+                        chat_name=display_name,
+                        chat_id=chat_id,
+                        profile_part=profile_part,
+                        fetch_params_json=json.dumps(fetch_params, ensure_ascii=False, separators=(",", ":")),
+                    )
             else:
                 group_line = (
                     PA_QUEUE_GROUP_LINE_TEMPLATE.format(chat_name=chat_name)

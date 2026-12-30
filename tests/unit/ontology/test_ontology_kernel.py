@@ -463,7 +463,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 118
+        assert len(base_reg.classes) == 121
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -676,7 +676,7 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 118
+        assert len(reg.classes) == 121
         assert "KernelStartupReadinessState" in reg.classes
         assert "KernelStartupPolicy" in reg.classes
         assert "ServerlessGistChannel" in reg.classes
@@ -4475,7 +4475,7 @@ class TestOntologyV160ServerlessWhisperAdmission:
         )
 
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.9.0"
+        assert insp.schema["ontology_version"] == "1.10.0"
         assert insp.validate_schema_integrity() == []
 
         for cid, expected_rigidity in (
@@ -4662,7 +4662,7 @@ class TestOntologyV180FeishuDecisionCardE2E2:
         )
 
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.9.0"
+        assert insp.schema["ontology_version"] == "1.10.0"
         assert insp.validate_schema_integrity() == []
 
         auto_cls = insp.get_domain_class("AutoSelectCountdownState")
@@ -4776,7 +4776,7 @@ class TestKernelStartupReadinessOntologyV190:
         )
 
         introspector = OntologyIntrospector()
-        assert introspector.schema["ontology_version"] == "1.9.0"
+        assert introspector.schema["ontology_version"] == "1.10.0"
         assert introspector.validate_schema_integrity() == []
 
         # AgentKernel 10 orthogonal facets

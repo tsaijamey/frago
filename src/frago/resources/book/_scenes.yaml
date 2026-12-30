@@ -82,3 +82,16 @@
     - browser-usage
     - browser-startup
     - recipe-execution
+
+- name: feishu-multisync-decision
+  brief: "飞书多事务信息同步、批量勾选批注拍板与三栏进度回写"
+  signals:
+    - "多事务"
+    - "批量拍板"
+    - "决策云文档"
+    - "飞书云文档"
+    - "看文档"
+  topics:
+    - feishu-multisync-decision-doc
+    - must-diagram-reply
+    - recipe-execution

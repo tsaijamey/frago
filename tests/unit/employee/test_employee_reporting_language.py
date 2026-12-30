@@ -67,7 +67,7 @@ class TestOntologyIntegrity:
     def test_schema_integrity_and_new_classes(self):
         intro = OntologyIntrospector()
         assert intro.validate_schema_integrity() == []
-        assert intro.schema["ontology_version"] == "1.9.0"
+        assert intro.schema["ontology_version"] == "1.10.0"
 
         aud_spec = DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingAudienceState")
         assert aud_spec["rigidity"] == "~R"

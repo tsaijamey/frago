@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "ontology_id": "frago-agent-os-ontology",
-  "ontology_version": "1.9.0",
+  "ontology_version": "1.10.0",
   "description": "frago Agent OS 操作型本体（Operational Ontology）全量原始数据模型：覆盖五根支柱与全部 26 个子系统目录的业务概念，基于三轴正交超类、OntoClean 刚性公理、一等公民关系代数与三层同心圆动作契约。",
   "orthogonal_axes": {
     "mereotemporality": {
@@ -669,6 +669,36 @@
           "src/frago/ontology/projectors.py#project_serverless_channel"
         ],
         "description": "好友专业交流与代理指导通道（+R，主命令 frago friends / 兼容别名 frago whisper）：以 channel_id 为全局稳定唯一身份，承载 1 对 1 好友交流、专家擅长名片（FriendProfile）与代理指导建议（FriendMessageKind: chat | agent_guidance | profile_card），底层依托双方各自的 GitHub 私密 Gist 端到端加密传输且独立于中心化中继与远程协助（frago assist / frago team）。"
+      },
+      {
+        "class_id": "ExternalManagedAsset",
+        "pillar": "5. 边界 / 3. 记忆与召回",
+        "rigidity": "+R",
+        "identity_criterion": "global_uid(channel_instance_id, asset_type, asset_token)",
+        "asset_types": [
+          "docx",
+          "folder",
+          "bitable"
+        ],
+        "asset_purposes": [
+          "decision_sync_doc",
+          "decision_subdoc",
+          "group_archive_doc",
+          "workspace_folder",
+          "task_table"
+        ],
+        "degrade_levels": [
+          "L1_full_interactive",
+          "L2_readonly_chat_reply",
+          "L3_attachment_fallback"
+        ],
+        "current_code_locations": [
+          "src/frago/channels/feishu_docx.py",
+          "src/frago/channels/doc_cli_service.py",
+          "src/frago/resources/recipes/atomic/system/feishu_decision_doc/recipe.py",
+          "src/frago/ontology/projectors.py#project_collaborative_decision_doc_dict"
+        ],
+        "description": "外部协作平台（如飞书云盘/Docx）上的受管协作资产（+R）：按渠道实例与租户信任级物理分账，承载多事务同步与决策云文档（asset_purpose='decision_sync_doc'）及外挂子文档（'decision_subdoc'），记录文档标识、访问链接、三栏状态快照与协作降级级别，绝不包含任何密钥或凭证。"
       }
     ],
     "Continuant.DependentContinuant.Role": [
@@ -904,7 +934,8 @@
               "interactive_decision_card"
             ],
             "optional_dynamic_formats": [
-              "pinned_cloud_doc"
+              "pinned_cloud_doc",
+              "interactive_decision_doc"
             ],
             "supports_file_uri": false,
             "supports_gfm_footnotes": false,
@@ -912,6 +943,12 @@
             "supports_wide_markdown_table": false,
             "supports_card_patch": true,
             "decision_card_auto_supersede_on_new_message": false,
+            "multi_item_doc_min_items": 3,
+            "multi_item_doc_min_decisions": 2,
+            "supports_docx_checkbox_readback": true,
+            "supports_docx_highlight_readback": true,
+            "supports_docx_comment_readback": true,
+            "supports_block_level_author_identity": false,
             "min_native_table_cols": 2,
             "max_native_table_cols": 3,
             "max_native_table_rows": 12,
@@ -962,6 +999,12 @@
             "supports_wide_markdown_table": false,
             "supports_card_patch": false,
             "decision_card_auto_supersede_on_new_message": false,
+            "multi_item_doc_min_items": 0,
+            "multi_item_doc_min_decisions": 0,
+            "supports_docx_checkbox_readback": false,
+            "supports_docx_highlight_readback": false,
+            "supports_docx_comment_readback": false,
+            "supports_block_level_author_identity": false,
             "min_native_table_cols": 0,
             "max_native_table_cols": 0,
             "max_native_table_rows": 0,
@@ -1880,6 +1923,53 @@
           "src/frago/init/doctor.py"
         ],
         "description": "受管 AgentKernel 在特定本机环境与工作目录下的启动前置就绪质量态（ready / needs_auto_prepare / blocked_human_action / kernel_missing / probe_error），承载 8 项受控前置条件核验快照并直出至 frago doctor 与 /api/init/diagnostics，严禁将环境依赖字段塞入刚性 AgentKernel 或私设旁路状态文件。"
+      },
+      {
+        "class_id": "ChannelTenantTrustTier",
+        "pillar": "5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "CommunicationChannel",
+        "allowed_values": [
+          "unclassified",
+          "owner_internal",
+          "external_client"
+        ],
+        "default_value": "unclassified",
+        "cross_slot_override_allowed_tiers": [
+          "owner_internal"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#CHANNEL_TENANT_TRUST_TIERS",
+          "src/frago/channels/doc_cli_service.py",
+          "src/frago/init/models.py#TaskIngestionChannel"
+        ],
+        "description": "依附于 CommunicationChannel（+R）的反刚性多企业租户信任级（~R）：区分未分类（unclassified）、主人自有组织（owner_internal）与外部客户租户（external_client）；external_client 与 unclassified 通道物理禁止跨机器人密钥槽位覆写，防止多机器人越权串号。"
+      },
+      {
+        "class_id": "CollaborativeDocItemState",
+        "pillar": "5. 边界 / 3. 记忆与召回",
+        "rigidity": "~R",
+        "bearer_type": "ExternalManagedAsset",
+        "allowed_values": [
+          "pending_human",
+          "in_progress",
+          "blocked",
+          "completed",
+          "superseded"
+        ],
+        "section_mapping": {
+          "pending_human": "pending",
+          "in_progress": "in_progress",
+          "blocked": "in_progress",
+          "completed": "done",
+          "superseded": "done"
+        },
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#COLLABORATIVE_DOC_ITEM_STATES",
+          "src/frago/channels/feishu_docx.py",
+          "src/frago/resources/recipes/atomic/system/feishu_decision_doc/recipe.py"
+        ],
+        "description": "依附于 ExternalManagedAsset（decision_sync_doc）的反刚性单事务决策项流转态（~R）：映射三栏活看板分区（pending_human -> 待你拍板；in_progress / blocked -> 进行中；completed / superseded -> 已完成）。"
       }
     ],
     "Occurrent.Process": [
@@ -2692,6 +2782,24 @@
           "origin_env": "FRAGO_SESSION_ORIGIN",
           "channel_env": "FRAGO_CHANNEL",
           "surface_env": "FRAGO_SURFACE"
+        },
+        "multi_item_decision_doc_policy": {
+          "enabled": true,
+          "min_items_threshold": 3,
+          "min_decisions_threshold": 2,
+          "p2p_default_permission": "full_access",
+          "p2p_fallback_permission": "edit",
+          "group_default_permission": "edit",
+          "group_narrowed_permission": "view",
+          "group_irreversible_requires_strong_auth": true,
+          "group_doc_checkbox_grants_human_receipt": false,
+          "degrade_levels": [
+            "L1_full_interactive",
+            "L2_readonly_chat_reply",
+            "L3_attachment_fallback"
+          ],
+          "submit_signal_mode": "explicit_chat_confirmation",
+          "forbid_destructive_clear_after_create": true
         },
         "current_code_locations": [
           "src/frago/server/services/channel_policy.py",
@@ -5687,6 +5795,69 @@
         "side_effects": {
           "mutates": [
             "AgentSessionProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "sync_collaborative_decision_doc",
+      "lifecycle_status": "active",
+      "parameters": [
+        "operation",
+        "channel_name",
+        "chat_id",
+        "chat_type",
+        "session_secret_profile",
+        "requested_secret_profile",
+        "tenant_trust_tier",
+        "irreversible",
+        "destructive_clear_requested"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | AgentKernel | DomainEmployeeRole",
+        "target_range": "ExternalManagedAsset",
+        "input_types": {
+          "operation": "str",
+          "channel_name": "str",
+          "chat_id": "str",
+          "chat_type": "str",
+          "session_secret_profile": "str",
+          "requested_secret_profile": "str",
+          "tenant_trust_tier": "str",
+          "irreversible": "bool",
+          "destructive_clear_requested": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError",
+          "PostconditionViolationError",
+          "InvariantViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "operation MUST belong to {'create', 'read_decisions', 'update_item', 'attach_subdoc', 'status'}.",
+          "tenant_trust_tier MUST belong to ChannelTenantTrustTier.allowed_values.",
+          "Same-origin tenant & account isolation: when tenant_trust_tier is 'external_client' or 'unclassified', requested_secret_profile MUST NOT override session_secret_profile to another bot slot.",
+          "Post-create non-destructive write guard: destructive_clear_requested MUST be False for all update/migration operations."
+        ],
+        "postconditions": [
+          "When permission is blocked, result MUST include structured missing_scopes and degrade_level in {'L2_readonly_chat_reply', 'L3_attachment_fallback'} without leaving orphan blank docs.",
+          "When chat_type != 'p2p' and irreversible is True, document checkbox readback MUST NOT grant HumanDecisionReceipt and MUST mark requires_strong_auth=True."
+        ],
+        "invariants": [
+          "Same-origin tenant and secret_profile isolation MUST hold across create, read_decisions, update_item, and attach_subdoc.",
+          "Existing human checkboxes, highlight annotations, and user-added blocks MUST NEVER be cleared or overwritten after document creation.",
+          "Cross-section migration MUST verify newly copied blocks via readback before deleting old blocks, and MUST degrade to in-place receipt update if non-copyable composite blocks exist.",
+          "Result payload MUST NOT leak plaintext secrets, app_secret, tenant_access_token, or local /Users/ private paths."
+        ],
+        "side_effects": {
+          "mutates": [
+            "ExternalManagedAsset"
+          ],
+          "produces": [
+            "CollaborativeDocItemState"
           ]
         }
       }

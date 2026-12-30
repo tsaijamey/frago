@@ -129,6 +129,12 @@ class ChannelRenderingCapabilitySpec:
     supports_local_datetime_tag: bool = False
     countdown_patch_milestones_seconds: tuple[int, ...] = (60, 30, 10)
     countdown_patch_min_interval_seconds: int = 10
+    multi_item_doc_min_items: int = 3
+    multi_item_doc_min_decisions: int = 2
+    supports_docx_checkbox_readback: bool = False
+    supports_docx_highlight_readback: bool = False
+    supports_docx_comment_readback: bool = False
+    supports_block_level_author_identity: bool = False
 
     @property
     def supports_card_v2(self) -> bool:
@@ -145,6 +151,10 @@ class ChannelRenderingCapabilitySpec:
     @property
     def supports_interactive_decision_card(self) -> bool:
         return "interactive_decision_card" in self.supported_formats
+
+    @property
+    def supports_interactive_decision_doc(self) -> bool:
+        return "interactive_decision_doc" in self.optional_dynamic_formats
 
 
 @dataclass(frozen=True)
@@ -173,6 +183,17 @@ class ChannelDeliveryFormatPolicySpec:
     trailing_drop_empty_panel: bool = True
     trailing_interactive_cue_phrases: tuple[str, ...] = (
         DEFAULT_TRAILING_INTERACTIVE_CUE_PHRASES
+    )
+    multi_item_doc_enabled: bool = True
+    multi_item_doc_min_items: int = 3
+    multi_item_doc_min_decisions: int = 2
+    multi_item_doc_group_default_permission: str = "edit"
+    multi_item_doc_group_irreversible_requires_strong_auth: bool = True
+    multi_item_doc_group_doc_checkbox_grants_human_receipt: bool = False
+    multi_item_doc_degrade_levels: tuple[str, ...] = (
+        "L1_full_interactive",
+        "L2_readonly_chat_reply",
+        "L3_attachment_fallback",
     )
 
 
@@ -268,6 +289,12 @@ def _parse_capability(family: str, raw: dict[str, Any]) -> ChannelRenderingCapab
         countdown_patch_min_interval_seconds=int(
             raw.get("countdown_patch_min_interval_seconds", 10)
         ),
+        multi_item_doc_min_items=int(raw.get("multi_item_doc_min_items", 3 if family == "feishu" else 0)),
+        multi_item_doc_min_decisions=int(raw.get("multi_item_doc_min_decisions", 2 if family == "feishu" else 0)),
+        supports_docx_checkbox_readback=bool(raw.get("supports_docx_checkbox_readback", False)),
+        supports_docx_highlight_readback=bool(raw.get("supports_docx_highlight_readback", False)),
+        supports_docx_comment_readback=bool(raw.get("supports_docx_comment_readback", False)),
+        supports_block_level_author_identity=bool(raw.get("supports_block_level_author_identity", False)),
     )
 
 
@@ -276,6 +303,7 @@ def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicy
     gating = pol_cls.get("surface_rule_gating") or {}
     collapse = pol_cls.get("auto_collapse_policy") or {}
     trailing = collapse.get("trailing_interaction_guard") or {}
+    multi_doc = pol_cls.get("multi_item_decision_doc_policy") or {}
     return ChannelDeliveryFormatPolicySpec(
         render_mode_enum=tuple(str(x) for x in (pol_cls.get("render_mode_enum") or RENDER_MODE_VALUES)),
         actual_render_format_enum=tuple(
@@ -326,6 +354,29 @@ def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicy
             for x in (
                 trailing.get("interactive_cue_phrases")
                 or DEFAULT_TRAILING_INTERACTIVE_CUE_PHRASES
+            )
+        ),
+        multi_item_doc_enabled=bool(multi_doc.get("enabled", True)),
+        multi_item_doc_min_items=int(multi_doc.get("min_items_threshold", 3)),
+        multi_item_doc_min_decisions=int(multi_doc.get("min_decisions_threshold", 2)),
+        multi_item_doc_group_default_permission=str(
+            multi_doc.get("group_default_permission") or "edit"
+        ),
+        multi_item_doc_group_irreversible_requires_strong_auth=bool(
+            multi_doc.get("group_irreversible_requires_strong_auth", True)
+        ),
+        multi_item_doc_group_doc_checkbox_grants_human_receipt=bool(
+            multi_doc.get("group_doc_checkbox_grants_human_receipt", False)
+        ),
+        multi_item_doc_degrade_levels=tuple(
+            str(x)
+            for x in (
+                multi_doc.get("degrade_levels")
+                or (
+                    "L1_full_interactive",
+                    "L2_readonly_chat_reply",
+                    "L3_attachment_fallback",
+                )
             )
         ),
     )
@@ -462,6 +513,13 @@ def build_channel_system_prompt(channel: str | None = None) -> str:
                 "如需人类拍板选择，可按飞书交互决策卡标准流程发起（或在未启用决策卡时用清晰编号文字请对方回复序号），"
                 "严禁照搬 WebUI 专用指令。"
             ),
+            (
+                f"多事务信息同步与批量决策：当同批次存在 ≥{cap.multi_item_doc_min_items} 项并发待同步事务或 "
+                f"≥{cap.multi_item_doc_min_decisions} 项独立待拍板决策（或 >{cap.comfortable_read_chars} 字且需人类勾选/高亮批注并持续回写进展）时，"
+                "优先使用 `frago channel doc`（随包官方配方 `feishu_decision_doc`，自动继承当前机器人账号与对话上下文）创建三栏自动流转决策云文档，"
+                "聊天只发一屏极简入口；1v1 私聊自动向本人授编辑勾选权，群聊默认全群可编辑勾选且不可逆高危动作强制回落聊天文字确认或 `--assignee` 决策卡。"
+                "完整手册见 `frago book feishu-multisync-decision-doc`。"
+            ),
         ]
         return "\n".join(lines) + "\n"
 
@@ -481,6 +539,8 @@ def build_channel_reply_guide(
     *,
     pinned_doc_url: str | None = None,
     pinned_doc_title: str | None = None,
+    active_decision_doc_url: str | None = None,
+    active_decision_doc_title: str | None = None,
 ) -> str:
     """Dynamically render per-batch channel reply guide from ontology truth."""
     bundle = get_channel_policy(channel)
@@ -523,11 +583,78 @@ def build_channel_reply_guide(
             f"- 长文与固定群文档：超过 {cap.comfortable_read_chars} 字的深度汇报，正文只写 ≤{cap.overflow_summary_max_chars} 字精炼摘要，"
             "完整全文写入本群固定云文档（feishu_group_doc）或挂 PDF 附件；需人类拍板时按飞书决策卡标准流程或清晰编号选项请对方回复。"
         ),
+        (
+            f"- 多事务决策云文档：同批次 ≥{cap.multi_item_doc_min_items} 项并发事务或 ≥{cap.multi_item_doc_min_decisions} 项独立待拍板决策时，"
+            "改用 `frago channel doc`（`feishu_decision_doc`）创建三栏可勾选云文档并在聊天仅发一屏入口"
+            "（群聊不可逆高危项须回落聊天确认或 `--assignee` 决策卡；细则见 `frago book feishu-multisync-decision-doc`）。"
+        ),
     ]
     if pinned_doc_url:
         label = pinned_doc_title or "本群固定云文档"
         lines.append(f"- [本群固定承载文档] {label}: {pinned_doc_url}")
+    if active_decision_doc_url:
+        d_label = active_decision_doc_title or "当前活跃决策云文档"
+        lines.append(f"- [当前活跃决策云文档] {d_label}: {active_decision_doc_url}")
     return "\n".join(lines)
+
+
+def resolve_active_decision_doc_binding(
+    channel: str | None,
+    chat_id: str | None = None,
+    *,
+    frago_home: Path | None = None,
+) -> dict[str, Any] | None:
+    """Zero-config read-only lookup of the latest active decision cloud doc for ``chat_id``."""
+    target_chat = str(chat_id or "").strip()
+    if not target_chat or normalize_channel_family(channel) != "feishu":
+        return None
+    root = frago_home if frago_home is not None else FRAGO_HOME
+    candidates: list[Path] = []
+    # Standard recipe-data locations (owner user tree or legacy root)
+    users_dir = root / "users"
+    if users_dir.is_dir():
+        for user_dir in sorted(users_dir.iterdir()):
+            cand = user_dir / "recipe-data" / "feishu_decision_doc" / "ledger.json"
+            if cand.is_file():
+                candidates.append(cand)
+    direct = root / "recipe-data" / "feishu_decision_doc" / "ledger.json"
+    if direct.is_file():
+        candidates.append(direct)
+
+    target_channel = str(channel or "").strip()
+    best: dict[str, Any] | None = None
+    best_ts = ""
+    for ledger_path in candidates:
+        try:
+            data = json.loads(ledger_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        docs = data.get("docs") if isinstance(data, dict) else None
+        if not isinstance(docs, dict):
+            continue
+        for rec in docs.values():
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("chat_id") or "").strip() != target_chat:
+                continue
+            rec_ch = str(rec.get("channel_name") or "").strip()
+            if target_channel and rec_ch and rec_ch != target_channel:
+                continue
+            if str(rec.get("status") or "active").strip().lower() != "active":
+                continue
+            url = str(rec.get("doc_url") or "").strip()
+            if not url:
+                continue
+            updated = str(rec.get("updated_at") or rec.get("created_at") or "")
+            if best is None or updated >= best_ts:
+                best = {
+                    "doc_token": str(rec.get("doc_token") or "").strip(),
+                    "doc_url": url,
+                    "title": str(rec.get("title") or "").strip(),
+                    "updated_at": updated,
+                }
+                best_ts = updated
+    return best
 
 
 def diagnose_userdir_hook_rules(
