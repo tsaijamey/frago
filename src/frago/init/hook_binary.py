@@ -97,6 +97,32 @@ def get_hook_deploy_path() -> Path:
     return Path.home() / ".frago" / "bin"
 
 
+def resolve_core_binary_readonly() -> tuple[Path | None, str, str | None]:
+    """Read-only probe for the built-in frago-core binary without creating directories.
+
+    Single source of truth shared by ``frago.init.checker.check_frago_core``
+    and ``frago.agent_driver.startup_readiness.probe_coreagent_readiness`` so
+    diagnostics never emit contradictory installation verdicts on a fresh
+    machine.
+
+    Returns:
+        ``(path, source, error)`` where ``source`` is:
+        - ``"deployed"``: binary exists at ``~/.frago/bin/frago-core(.exe)``;
+        - ``"bundled"``: not yet deployed to ``~/.frago/bin``, but the bundled
+          platform binary inside the installed package is available;
+        - ``"missing"``: neither deployed nor bundled binary is available.
+    """
+    deployed = get_hook_deploy_path() / get_binary_name()
+    if deployed.is_file():
+        return deployed, "deployed", None
+
+    try:
+        bundled = get_bundled_binary_path()
+        return bundled, "bundled", None
+    except (FileNotFoundError, RuntimeError) as exc:
+        return None, "missing", str(exc)
+
+
 def get_hook_deploy_dir() -> Path:
     """Return ~/.frago/bin/, creating it if needed."""
     deploy_dir = get_hook_deploy_path()

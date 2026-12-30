@@ -13,7 +13,7 @@ import platform
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,16 @@ from frago.server.daemon import (
 )
 
 MIN_PYTHON_VERSION = (3, 13)
+_INITIAL_CONFIG_PATH = CONFIG_PATH
+_INITIAL_PROFILES_PATH = PROFILES_PATH
+_INITIAL_GUI_CONFIG_PATH = GUI_CONFIG_PATH
+
+
+def _current_frago_file(configured: Path, initial: Path, filename: str) -> Path:
+    """Resolve a ~/.frago file path read-only, respecting both HOME changes and test patches."""
+    if configured != initial:
+        return configured
+    return Path.home() / ".frago" / filename
 
 
 def _probe_command_version(cmd: list[str]) -> tuple[bool, str | None, str | None]:
@@ -104,12 +114,13 @@ def _check_frago_core_section() -> dict[str, Any]:
 
 
 def _check_profiles() -> dict[str, Any]:
-    exists = PROFILES_PATH.exists()
+    profiles_path = _current_frago_file(PROFILES_PATH, _INITIAL_PROFILES_PATH, "profiles.json")
+    exists = profiles_path.exists()
     count = 0
     error = None
     if exists:
         try:
-            data = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
+            data = json.loads(profiles_path.read_text(encoding="utf-8"))
             profiles = data.get("profiles") if isinstance(data, dict) else None
             if isinstance(profiles, list):
                 count = len(profiles)
@@ -122,19 +133,24 @@ def _check_profiles() -> dict[str, Any]:
         "required": True,
         "exists": exists,
         "configured_count": count,
-        "path": str(PROFILES_PATH),
+        "path": str(profiles_path),
         "error": error,
     }
 
 
 def _check_config_files() -> dict[str, Any]:
-    frago_dir = CONFIG_PATH.parent
+    config_path = _current_frago_file(CONFIG_PATH, _INITIAL_CONFIG_PATH, "config.json")
+    profiles_path = _current_frago_file(PROFILES_PATH, _INITIAL_PROFILES_PATH, "profiles.json")
+    gui_config_path = _current_frago_file(
+        GUI_CONFIG_PATH, _INITIAL_GUI_CONFIG_PATH, "gui_config.json"
+    )
+    frago_dir = config_path.parent
     return {
         "frago_dir": str(frago_dir),
         "frago_dir_exists": frago_dir.exists(),
-        "config_exists": CONFIG_PATH.exists(),
-        "profiles_exists": PROFILES_PATH.exists(),
-        "gui_config_exists": GUI_CONFIG_PATH.exists(),
+        "config_exists": config_path.exists(),
+        "profiles_exists": profiles_path.exists(),
+        "gui_config_exists": gui_config_path.exists(),
     }
 
 
@@ -407,7 +423,7 @@ def run_diagnostics(port: int | None = None) -> dict[str, Any]:
 
     return {
         "schema_version": 1,
-        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "checked_at": datetime.now(UTC).isoformat(),
         "platform": {
             "system": platform.system(),
             "release": platform.release(),

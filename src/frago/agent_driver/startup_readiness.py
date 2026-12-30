@@ -123,27 +123,52 @@ def match_startup_blocker(driver: AgentDriver, pane: str) -> StartupBlockerRule 
     return None
 
 
+_INITIAL_PROFILES_PATH: Path | None = None
+
+
+def _resolve_profiles_path_readonly() -> Path:
+    """纯只读定位 profiles.json（兼容单测 monkeypatch PROFILES_PATH 与动态切换 HOME）。"""
+    global _INITIAL_PROFILES_PATH
+    from frago.init import profile_manager
+
+    if _INITIAL_PROFILES_PATH is None:
+        _INITIAL_PROFILES_PATH = profile_manager.PROFILES_PATH
+    current = profile_manager.PROFILES_PATH
+    if current != _INITIAL_PROFILES_PATH:
+        return current
+    return Path.home() / ".frago" / "profiles.json"
+
+
 def probe_coreagent_readiness(
     cwd: str,
     *,
     profile_id: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """CoreAgent 纯只读启动前置就绪体检（零磁盘写入、零外部网络请求、零凭据暴露）。"""
-    from frago.agent_driver.kernel_backend import kernel_path
-    from frago.init.profile_manager import PROFILES_PATH
+    """CoreAgent 纯只读启动前置就绪体检（零磁盘写入、零外部网络请求、零凭据暴露）。
 
-    bin_path = kernel_path()
-    installed = bin_path.is_file()
+    与 ``frago.init.checker.check_frago_core()`` 共享同一只读解析真源
+    ``resolve_core_binary_readonly()``：
+    - 已部署至 ``~/.frago/bin/frago-core``（``deployed``）：二进制直接就绪；
+    - 仅随包内置存在、尚未落位至 ``~/.frago/bin``（``bundled``）：``installed=True``，
+      绝不误报 ``kernel_missing``，通过 ``auto_prepare_actions=["deploy_coreagent_binary"]``
+      与前提说明准确区分「待初始化/服务启动自动落位」；
+    - 两者均缺失（``missing``）：报告 ``installed=False`` 与 ``kernel_missing``。
+    """
+    from frago.init.hook_binary import resolve_core_binary_readonly
+
+    bin_path, binary_source, _binary_error = resolve_core_binary_readonly()
+    installed = bin_path is not None
+    profiles_path = _resolve_profiles_path_readonly()
 
     eff_env = env if env is not None else os.environ
     has_inline_key = bool(str(eff_env.get("FRAGO_KERNEL_API_KEY") or "").strip())
 
     profiles_list: list[dict[str, Any]] = []
     profiles_error: str | None = None
-    if PROFILES_PATH.is_file():
+    if profiles_path.is_file():
         try:
-            raw = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
+            raw = json.loads(profiles_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("profiles"), list):
                 profiles_list = [p for p in raw["profiles"] if isinstance(p, dict)]
             else:
@@ -171,14 +196,31 @@ def probe_coreagent_readiness(
             else (profiles_error or "尚未配置任何可用模型连接档案")
         )
 
-    prerequisites: list[dict[str, Any]] = [
-        {
+    if binary_source == "deployed":
+        binary_prereq: dict[str, Any] = {
             "kind": "binary_installed",
-            "satisfied": installed,
+            "satisfied": True,
             "tier": "fail_fast_human_required",
-            "detail": "已检测到内置 frago-core 二进制" if installed else "未检测到内置 frago-core 二进制",
-            **({} if installed else {"reason_code": "kernel_unavailable"}),
-        },
+            "detail": "已部署内置 frago-core 二进制",
+        }
+    elif binary_source == "bundled":
+        binary_prereq = {
+            "kind": "binary_installed",
+            "satisfied": True,
+            "tier": "idempotent_config_seed",
+            "detail": "已检测到随包内置 frago-core 二进制（待初始化或服务启动自动落位至 ~/.frago/bin）",
+        }
+    else:
+        binary_prereq = {
+            "kind": "binary_installed",
+            "satisfied": False,
+            "tier": "fail_fast_human_required",
+            "detail": "未检测到内置 frago-core 二进制",
+            "reason_code": "kernel_unavailable",
+        }
+
+    prerequisites: list[dict[str, Any]] = [
+        binary_prereq,
         {
             "kind": "auth_or_profile_ready",
             "satisfied": auth_ok,
@@ -200,6 +242,10 @@ def probe_coreagent_readiness(
         },
     ]
 
+    auto_prepare_actions: list[str] = (
+        ["deploy_coreagent_binary"] if binary_source == "bundled" else []
+    )
+
     blocking_reasons: list[str] = []
     if not installed:
         status = "kernel_missing"
@@ -207,6 +253,8 @@ def probe_coreagent_readiness(
     elif not auth_ok:
         status = "blocked_human_action"
         blocking_reasons.append("startup_auth_required")
+    elif binary_source == "bundled":
+        status = "needs_auto_prepare"
     else:
         status = "ready"
 
@@ -220,7 +268,7 @@ def probe_coreagent_readiness(
         "machine_fingerprint": machine_fingerprint(),
         "prerequisites": prerequisites,
         "blocking_reasons": blocking_reasons,
-        "auto_prepare_actions": [],
+        "auto_prepare_actions": auto_prepare_actions,
         "telemetry_enabled": False,
         "policy_version": KERNEL_STARTUP_POLICY_VERSION,
     }
@@ -287,12 +335,32 @@ def prepare_kernel_startup_readiness(
     effective_cwd = str(cwd or "").strip() or str(Path.home())
 
     if runs_on_kernel(kernel):
+        applied_core_actions: list[str] = []
+        if allow_config_seed:
+            from frago.init.hook_binary import deploy_hook_binary, resolve_core_binary_readonly
+
+            _, core_src, _ = resolve_core_binary_readonly()
+            if core_src == "bundled":
+                try:
+                    deploy_hook_binary()
+                    applied_core_actions.append("deploy_coreagent_binary")
+                except Exception:  # noqa: BLE001 — 写失败绝不阻断启动
+                    logger.warning(
+                        "startup_readiness Tier B coreagent binary deploy failed (non-blocking)",
+                        exc_info=True,
+                    )
         raw = probe_coreagent_readiness(
             effective_cwd,
             profile_id=profile_id,
             env=ctx.env if ctx is not None else None,
         )
         raw["policy_version"] = policy_version
+        if applied_core_actions:
+            existing_actions = list(raw.get("auto_prepare_actions") or ())
+            for act in applied_core_actions:
+                if act not in existing_actions:
+                    existing_actions.append(act)
+            raw["auto_prepare_actions"] = existing_actions
         return project_kernel_startup_readiness_dict(raw).to_public_dict()
 
     driver = load_driver(kernel)

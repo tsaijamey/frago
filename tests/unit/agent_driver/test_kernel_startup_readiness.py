@@ -25,6 +25,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -43,6 +44,7 @@ from frago.agent_driver.startup_readiness import (
     diagnose_harness_startup_block,
     prepare_kernel_startup_readiness,
     probe_all_kernels_readiness,
+    probe_coreagent_readiness,
 )
 from frago.agent_driver.tmux_session import (
     TmuxAgentSession,
@@ -1153,3 +1155,239 @@ class TestCodeReviewRegressionGuards:
 
         assert attempts["n"] == 1
         assert launch.error_code == "startup_auth_required"
+
+
+class TestContainerQaDefectFixes:
+    """阶段 2B 隔绝容器 AT-4 检出缺陷 DEFECT-1 与 DEFECT-2 专项回归单测。"""
+
+    @staticmethod
+    def _tree(root: Path) -> list[str]:
+        return [
+            ("D:" if p.is_dir() else "F:") + str(p.relative_to(root))
+            for p in sorted(root.rglob("*"))
+        ]
+
+    def test_defect1_empty_home_zero_disk_writes_across_all_readonly_probes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """空 $HOME 下所有只读体检入口 100% 零目录创建、零文件写入，且连续两次体检幂等。"""
+        empty_home = tmp_path / "empty-home"
+        empty_home.mkdir()
+        ws = tmp_path / "ws"
+        ws.mkdir()
+
+        monkeypatch.setenv("HOME", str(empty_home))
+        monkeypatch.setenv("USERPROFILE", str(empty_home))
+        monkeypatch.delenv("FRAGO_KERNEL_API_KEY", raising=False)
+        monkeypatch.delenv("FRAGO_AGY_APP_DIR", raising=False)
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        monkeypatch.setattr(Path, "home", lambda: empty_home)
+        monkeypatch.chdir(ws)
+
+        # 1. 单独调用 probe_coreagent_readiness()
+        core_snap = probe_coreagent_readiness(str(ws))
+        assert core_snap["kernel"] == "coreagent"
+        assert self._tree(empty_home) == []
+
+        # 2. 单独调用 probe_all_kernels_readiness()
+        all_snaps = probe_all_kernels_readiness(cwd=str(ws))
+        assert set(all_snaps.keys()) == {"claude", "codex", "opencode", "agy", "coreagent"}
+        assert self._tree(empty_home) == []
+
+        # 3. 连续两次 frago doctor --json（frago_dir_exists 两次均保持 False，零目录落盘）
+        runner = CliRunner()
+        r1 = runner.invoke(doctor_cli_cmd, ["--json"])
+        assert r1.exit_code == 0, r1.output
+        d1 = json.loads(r1.output)
+        assert d1["checks"]["config_files"]["frago_dir_exists"] is False
+        assert self._tree(empty_home) == []
+
+        r2 = runner.invoke(doctor_cli_cmd, ["--json"])
+        assert r2.exit_code == 0, r2.output
+        d2 = json.loads(r2.output)
+        assert d2["checks"]["config_files"]["frago_dir_exists"] is False
+        assert self._tree(empty_home) == []
+
+        # 4. 连续两次 GET /api/init/diagnostics（同样零目录落盘且 frago_dir_exists 保持 False）
+        client = TestClient(
+            create_app(),
+            base_url="http://127.0.0.1:8093",
+            client=("127.0.0.1", 50000),
+        )
+        for _ in range(2):
+            resp = client.get("/api/init/diagnostics")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["checks"]["config_files"]["frago_dir_exists"] is False
+            assert self._tree(empty_home) == []
+
+    def test_defect1_clean_subprocess_empty_home_doctor_twice_zero_writes(
+        self, tmp_path: Path
+    ) -> None:
+        """真实独立子进程（从冷 import 开始）空 $HOME 下连续两次 `frago doctor --json` 零写盘。"""
+        empty_home = tmp_path / "subproc-empty-home"
+        empty_home.mkdir()
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("FRAGO_")
+            and k not in {"CLAUDE_CONFIG_DIR", "CODEX_HOME"}
+        }
+        clean_env["HOME"] = str(empty_home)
+        clean_env["USERPROFILE"] = str(empty_home)
+        clean_env["FRAGO_ALLOW_CHECKOUT_CLI"] = "1"
+
+        reports: list[dict[str, Any]] = []
+        for _ in range(2):
+            proc = subprocess.run(
+                [sys.executable, "-m", "frago", "doctor", "--json"],
+                env=clean_env,
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            reports.append(json.loads(proc.stdout))
+            assert self._tree(empty_home) == []
+
+        assert reports[0]["checks"]["config_files"]["frago_dir_exists"] is False
+        assert reports[1]["checks"]["config_files"]["frago_dir_exists"] is False
+        # 同时在真实子进程验证 DEFECT-2：同一份报告双口径一致
+        for rep in reports:
+            core_check = rep["checks"]["frago_core"]
+            core_ready = rep["kernels_readiness"]["coreagent"]
+            assert core_check["installed"] is core_ready["installed"]
+            if core_check["installed"]:
+                assert core_ready["status"] != "kernel_missing"
+                assert "kernel_unavailable" not in core_ready["blocking_reasons"]
+                assert core_ready["binary_path"] == core_check["path"]
+
+    def test_defect2_bundled_coreagent_consistent_with_check_frago_core_and_distinguishes_deploy_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """空 $HOME + 随包内置二进制场景：双口径完全一致、绝不误报 kernel_missing、准确区分待落位与已部署。"""
+        from frago.init import hook_binary
+
+        empty_home = tmp_path / "home-bundled"
+        empty_home.mkdir()
+        bundled_bin = tmp_path / "pkg-bin" / hook_binary.get_binary_name()
+        bundled_bin.parent.mkdir(parents=True)
+        bundled_bin.write_bytes(b"#!/bin/sh\n")
+
+        monkeypatch.setenv("HOME", str(empty_home))
+        monkeypatch.setenv("USERPROFILE", str(empty_home))
+        monkeypatch.delenv("FRAGO_KERNEL_API_KEY", raising=False)
+        monkeypatch.setattr(Path, "home", lambda: empty_home)
+        monkeypatch.setattr(hook_binary, "get_bundled_binary_path", lambda: bundled_bin)
+
+        # 场景 A：空 HOME + 随包内置二进制 + 未配置 profiles.json
+        runner = CliRunner()
+        res = runner.invoke(doctor_cli_cmd, ["--json"])
+        assert res.exit_code == 0, res.output
+        report = json.loads(res.output)
+
+        core_check = report["checks"]["frago_core"]
+        core_ready = report["kernels_readiness"]["coreagent"]
+        assert core_check["ok"] is True
+        assert core_check["installed"] is True
+        assert core_check["path"] == str(bundled_bin)
+
+        assert core_ready["installed"] is True
+        assert core_ready["binary_path"] == str(bundled_bin)
+        assert core_ready["status"] == "blocked_human_action"
+        assert core_ready["blocking_reasons"] == ["startup_auth_required"]
+        assert core_ready["auto_prepare_actions"] == ["deploy_coreagent_binary"]
+        bin_prereq = next(p for p in core_ready["prerequisites"] if p["kind"] == "binary_installed")
+        assert bin_prereq["satisfied"] is True
+        assert bin_prereq["tier"] == "idempotent_config_seed"
+        assert "随包内置" in bin_prereq["detail"]
+        assert "未检测到内置 frago-core 二进制" not in bin_prereq["detail"]
+        # 严守零写盘红线
+        assert self._tree(empty_home) == []
+
+        # 场景 B：空 HOME + 随包内置二进制 + 已提供内联凭据 -> needs_auto_prepare（待自动落位）
+        snap_bundled_auth = probe_coreagent_readiness(
+            str(tmp_path), env={"FRAGO_KERNEL_API_KEY": "sk-inline-test"}
+        )
+        assert snap_bundled_auth["installed"] is True
+        assert snap_bundled_auth["binary_path"] == str(bundled_bin)
+        assert snap_bundled_auth["status"] == "needs_auto_prepare"
+        assert snap_bundled_auth["blocking_reasons"] == []
+        assert snap_bundled_auth["auto_prepare_actions"] == ["deploy_coreagent_binary"]
+        assert self._tree(empty_home) == []
+
+        # 场景 C：allow_config_seed=True 时幂等落位至 ~/.frago/bin，随后变为 ready / 无待落位项
+        deployed_snap = prepare_kernel_startup_readiness(
+            agent_kernel_id="coreagent",
+            cwd=str(tmp_path),
+            delivery_surface="native_terminal",
+            allow_config_seed=True,
+            policy_version=KERNEL_STARTUP_POLICY_VERSION,
+            ctx=LaunchCtx(
+                cwd=str(tmp_path),
+                session_id="core-seed-1",
+                env={"FRAGO_KERNEL_API_KEY": "sk-inline-test"},
+            ),
+        )
+        deployed_bin = empty_home / ".frago" / "bin" / hook_binary.get_binary_name()
+        assert deployed_bin.is_file()
+        assert deployed_snap["installed"] is True
+        assert deployed_snap["binary_path"] == str(deployed_bin)
+        assert deployed_snap["status"] == "ready"
+        assert deployed_snap["blocking_reasons"] == []
+        assert deployed_snap["auto_prepare_actions"] == ["deploy_coreagent_binary"]
+
+        # 落位后再次只读探测：已部署、无待自动落位项
+        after_deploy_probe = probe_coreagent_readiness(
+            str(tmp_path), env={"FRAGO_KERNEL_API_KEY": "sk-inline-test"}
+        )
+        assert after_deploy_probe["status"] == "ready"
+        assert after_deploy_probe["binary_path"] == str(deployed_bin)
+        assert after_deploy_probe["auto_prepare_actions"] == []
+        after_prereq = next(
+            p for p in after_deploy_probe["prerequisites"] if p["kind"] == "binary_installed"
+        )
+        assert after_prereq["satisfied"] is True
+        assert "已部署" in after_prereq["detail"]
+
+        # 场景 D：已部署 + 无 profiles.json -> blocked_human_action（无待自动落位项）
+        deployed_no_auth = probe_coreagent_readiness(str(tmp_path), env={})
+        assert deployed_no_auth["installed"] is True
+        assert deployed_no_auth["status"] == "blocked_human_action"
+        assert deployed_no_auth["blocking_reasons"] == ["startup_auth_required"]
+        assert deployed_no_auth["auto_prepare_actions"] == []
+
+    def test_defect2_truly_missing_binary_reports_kernel_missing_consistently(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """部署路径与随包内置均不存在时，checks.frago_core 与 kernels_readiness.coreagent 一致报缺失。"""
+        from frago.init import hook_binary
+
+        empty_home = tmp_path / "home-missing"
+        empty_home.mkdir()
+        monkeypatch.setenv("HOME", str(empty_home))
+        monkeypatch.setenv("USERPROFILE", str(empty_home))
+        monkeypatch.setattr(Path, "home", lambda: empty_home)
+
+        def _missing_bundled() -> Path:
+            raise FileNotFoundError("no bundled binary")
+
+        monkeypatch.setattr(hook_binary, "get_bundled_binary_path", _missing_bundled)
+
+        runner = CliRunner()
+        res = runner.invoke(doctor_cli_cmd, ["--json"])
+        assert res.exit_code == 0, res.output
+        report = json.loads(res.output)
+
+        assert report["checks"]["frago_core"]["installed"] is False
+        assert report["checks"]["frago_core"]["ok"] is False
+        core_ready = report["kernels_readiness"]["coreagent"]
+        assert core_ready["installed"] is False
+        assert core_ready["binary_path"] is None
+        assert core_ready["status"] == "kernel_missing"
+        assert core_ready["blocking_reasons"] == ["kernel_unavailable"]
+        assert core_ready["auto_prepare_actions"] == []
+        assert self._tree(empty_home) == []

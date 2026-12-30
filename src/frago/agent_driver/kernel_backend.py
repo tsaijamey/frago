@@ -139,15 +139,14 @@ def _notify_spawn(
 
 
 def kernel_path() -> Path:
-    """内核二进制在哪。
+    """内核二进制在哪（纯只读路径拼接，严禁触发 mkdir 写盘）。
 
     与 hook 引擎是同一个文件（见 ``frago.init.hook_binary`` 模块头）。路径知识住在那里，
-    这里只把它的两个出口拼起来——服务端那边（``coreagent_runner.binary``）也走同一对出口，
-    两边各报各的错（一个给页面看，一个给终端看），但"文件在哪"只有一份。
+    这里只把它的只读路径出口拼起来，保证任何调用方查询路径都不会在空 HOME 下偷偷建目录。
     """
-    from frago.init.hook_binary import get_binary_name, get_hook_deploy_dir
+    from frago.init.hook_binary import get_binary_name, get_hook_deploy_path
 
-    return get_hook_deploy_dir() / get_binary_name()
+    return get_hook_deploy_path() / get_binary_name()
 
 
 def new_session_id() -> str:
