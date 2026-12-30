@@ -280,6 +280,97 @@ def test_dispatches_endpoint_active_index_and_claim_jump_ready(isolated_env) -> 
     assert claimed_item["claimed_at"] is not None
 
 
+@pytest.mark.parametrize("command", ["show", "ask"])
+@pytest.mark.parametrize("short", [False, True])
+def test_read_claimed_worker_by_launch_handle(isolated_env, monkeypatch, command, short):
+    from click.testing import CliRunner
+
+    from frago.agent_driver.kernel_backend import KernelTurn
+    from frago.cli.session_commands import session_group
+    from frago.session import agy_store
+
+    _, records, tmp_path, _ = isolated_env
+    assert agy_store.put_binding(HANDLE_SID, CHILD_SID_1, str(tmp_path))
+    card = record_reader.SessionCard(CHILD_SID_1, "agy", "worker", str(tmp_path), 1000, 2000)
+    records[CHILD_SID_1] = [_make_record(1, "agent.say", {"text": "已完成"})]
+    monkeypatch.setattr(record_reader, "list_sessions", lambda: [card])
+    monkeypatch.setattr(
+        "frago.agent_driver.kernel_backend.run_chat_turn",
+        lambda *a, **kw: KernelTurn(text="已完成", status="ok", duration_ms=1),
+    )
+    args = [command, HANDLE_SID[:8] if short else HANDLE_SID, "--json"]
+    if command == "ask":
+        args.append("进展如何")
+    result = CliRunner().invoke(session_group, args)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert (payload["metadata"] if command == "show" else payload)["session_id"] == CHILD_SID_1
+
+
+def test_read_handle_only_when_unambiguous_and_after_native_lookup(isolated_env):
+    from frago.session.session_origin import session_read_candidates
+
+    first = _make_job(
+        "disp-claimed-first", target_sid=CHILD_SID_1, launch_handle=HANDLE_SID, session_jump_ready=True
+    )
+    async_dispatch.save_dispatch_job(first)
+    # A parent lookup may have primed the snapshot before the first handle lookup.
+    assert CHILD_SID_1 in async_dispatch.latest_dispatch_parents_by_target()
+    prefix = HANDLE_SID[:8]
+    assert list(session_read_candidates(prefix)) == [prefix, CHILD_SID_1]
+    second = _make_job(
+        "disp-claimed-second", target_sid=CHILD_SID_2, launch_handle=HANDLE_SID[:-1] + "4",
+        session_jump_ready=True,
+    )
+    async_dispatch.save_dispatch_job(second)
+    assert list(session_read_candidates(prefix)) == [prefix]
+    assert list(session_read_candidates(HANDLE_SID)) == [HANDLE_SID, CHILD_SID_1]
+
+
+@pytest.mark.parametrize("claim", ["hook", "turn"])
+def test_watcher_keeps_the_claim_that_arrived_during_a_worker_turn(
+    isolated_env, monkeypatch: pytest.MonkeyPatch, claim
+) -> None:
+    from frago.cli import agent_command
+    from frago.session import agy_store, session_origin
+
+    job = _make_job(
+        "disp-worker-claim",
+        kind="worker",
+        mode="new",
+        target_sid=HANDLE_SID,
+        session_jump_ready=False,
+    )
+    path = async_dispatch.save_dispatch_job(job)
+    assert session_origin.record_relation(
+        kind="dispatch", child_session_id=HANDLE_SID, parent_session_id=PARENT_SID,
+        agent_type=job.agent, cwd=job.cwd,
+    )
+    claims = []
+
+    def run_turn(prompt, **kwargs):
+        if claim == "hook":
+            assert agy_store.put_binding(HANDLE_SID, CHILD_SID_1, job.cwd)
+            claimed = async_dispatch.load_dispatch_job(path)
+            assert claimed is not None and claimed.session_jump_ready
+            claims.append(claimed.claimed_at)
+        return CHILD_SID_1, "ok", "完成任务"
+
+    monkeypatch.setattr(agent_command, "_run_worker_turn_sync", run_turn)
+    monkeypatch.setattr(async_dispatch, "deliver_callback_to_session", lambda *a, **kw: True)
+    async_dispatch.execute_dispatch_job(path)
+
+    finished = async_dispatch.load_dispatch_job(path)
+    assert finished is not None and finished.status == "completed"
+    assert finished.launch_handle == HANDLE_SID
+    assert finished.target_session_id == CHILD_SID_1
+    assert finished.session_jump_ready
+    assert finished.claimed_at
+    if claim == "hook":
+        assert claims == [finished.claimed_at]
+    assert session_origin.load_origin_index().handle_bindings[HANDLE_SID] == CHILD_SID_1
+
+
 def test_boundary_1_crash_stalled_pid_reuse_and_orphan_reap(
     isolated_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

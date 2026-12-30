@@ -1976,12 +1976,16 @@ def resolve_employee_worker_sessions(
         from frago.session import session_origin
         from frago.session.store import get_default_session_store
 
+        idx = session_origin.load_origin_index()
+        bindings = idx.handle_bindings
         for raw in get_default_session_store().list_relations():
             parsed = session_origin._parse_entry(raw)
             if parsed is not None:
+                child = parsed["child"]
+                parsed["child"] = bindings.get(child, child)
                 launch_entries.append(parsed)
-        idx = session_origin.load_origin_index()
-        origin_parents = dict(idx.parents)
+        # 索引为反查保留启动把手，续接池只列可用的原生 ID。
+        origin_parents = {child: parent for child, parent in idx.parents.items() if child not in bindings}
         for child_sid, parent_sid in origin_parents.items():
             rel = idx.relation_of(child_sid)
             if rel is not None and rel.kind == "branch" and parent_sid in own_parent_ids:
