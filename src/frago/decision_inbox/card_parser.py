@@ -616,6 +616,28 @@ def parse_human_answer_text(
     if not body:
         return None
 
+    # 优先识别 format_decision_answer(..., approved=False) 产出的「驳回：…」/「已驳回」载荷，
+    # 防止 text-answer / choice-and-text 将人类驳回反转为批准通过。
+    reject_parts = re.split(r"\n\s*\n", body, maxsplit=1)
+    reject_head = reject_parts[0].strip()
+    reject_tail = (
+        reject_parts[1].strip()
+        if len(reject_parts) > 1 and reject_parts[1].strip()
+        else None
+    )
+    if (
+        reject_head.startswith("驳回：")
+        or reject_head.startswith("驳回:")
+        or reject_head == "已驳回"
+    ):
+        return {
+            "approved": False,
+            "choice": None,
+            "choices": [],
+            "answer_text": None,
+            "note": reject_tail or reject_head,
+        }
+
     valid_keys = {
         str(o.get("key") or "").strip(): o
         for o in options

@@ -137,6 +137,7 @@ def _seed_feishu_card(
     session_id: str | None = "sess_e2e_1",
     external_message_id: str | None = "om_e2e_1",
     question: str = "接下来按哪个策略执行？",
+    action_type: str = "single-choice",
     options: list[dict[str, Any]] | None = None,
     recommended: str | None = "A",
     auto_select_after: int | None = None,
@@ -144,16 +145,20 @@ def _seed_feishu_card(
     now: float | None = None,
     turn_marker: str | None = None,
 ) -> dict[str, Any]:
-    opts = options or [
-        {"key": "A", "label": "按推荐继续", "effect": "仅修改隔离分支，可随时回滚", "recommended": True, "reversible": True},
-        {"key": "B", "label": "暂缓推进", "effect": "保持现状不动", "reversible": True},
-    ]
+    opts = (
+        options
+        if options is not None
+        else [
+            {"key": "A", "label": "按推荐继续", "effect": "仅修改隔离分支，可随时回滚", "recommended": True, "reversible": True},
+            {"key": "B", "label": "暂缓推进", "effect": "保持现状不动", "reversible": True},
+        ]
+    )
     card: dict[str, Any] = {
-        "action_type": "single-choice",
+        "action_type": action_type,
         "question": question,
         "why": "需要确认执行方向",
         "options": opts,
-        "recommended": recommended,
+        "recommended": recommended if opts else None,
     }
     if auto_select_after is not None:
         card["auto_select_after"] = auto_select_after
@@ -738,6 +743,70 @@ class TestGap2WebUICrossSurfaceFeishuFreeze:
         assert parse_human_answer_text("【answer】A、B", options=opts, action_type="single-choice") is None
         # 非法 key -> 拒绝解析
         assert parse_human_answer_text("【answer】Z · 不存在", options=opts, action_type="single-choice") is None
+        # 驳回格式：跨 single-choice / text-answer / choice-and-text 全部识别为 approved=False，绝不反转为批准
+        for atype in ("single-choice", "text-answer", "choice-and-text"):
+            pr1 = parse_human_answer_text("【answer】驳回：请给一句标语\n\n暂缓发布", options=opts, action_type=atype)
+            assert pr1 == {
+                "approved": False,
+                "choice": None,
+                "choices": [],
+                "answer_text": None,
+                "note": "暂缓发布",
+            }
+            pr2 = parse_human_answer_text("【answer】已驳回", options=opts, action_type=atype)
+            assert pr2 is not None and pr2.get("approved") is False and pr2.get("note") == "已驳回"
+
+    def test_sync_external_cards_reject_does_not_invert_to_resolved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Probe B 回归：WebUI 驳回【answer】驳回：… 对 text-answer / choice-and-text / single-choice 一律落盘 rejected 灰卡。"""
+        from frago.server.services import channel_card_coordinator as coord
+
+        svc = DecisionInboxService(DecisionInboxStore(root_dir=tmp_path))
+        monkeypatch.setattr(coord, "resolve_conv_key_for_session", lambda sid: "feishu:cli_a:oc_g1")
+
+        patched: list[dict[str, Any]] = []
+
+        async def _fake_patch(item: dict[str, Any], *, status: str, source_surface: str = "", **_kw: Any) -> dict[str, Any]:
+            patched.append({"proposal_id": item["proposal_id"], "status": status, "source_surface": source_surface})
+            return {"patched": True}
+
+        monkeypatch.setattr(coord, "patch_card_for_item", _fake_patch)
+
+        async def _run() -> None:
+            now_ts = time.time()
+            for idx, (atype, opts) in enumerate(
+                [
+                    ("text-answer", []),
+                    ("choice-and-text", [{"key": "A", "label": "甲", "effect": "效果A"}]),
+                    ("single-choice", [{"key": "A", "label": "甲", "effect": "效果A"}]),
+                ]
+            ):
+                patched.clear()
+                card = _seed_feishu_card(
+                    svc,
+                    action_type=atype,
+                    options=opts,
+                    external_message_id=f"om_rej_{idx}",
+                    now=now_ts + idx,
+                    turn_marker=f"m_rej_{idx}",
+                )
+                res = await coord.sync_external_cards_after_session_reply(
+                    "sess_e2e_1",
+                    text="【answer】驳回：请确认本次变更\n\n暂缓发版",
+                    is_decision_answer=True,
+                    svc=svc,
+                )
+                await asyncio.sleep(0.02)
+                assert res == {"resolved": 0, "rejected": 1, "superseded": 0}
+                stored = svc.get(card["proposal_id"])
+                assert stored["status"] == "rejected"
+                assert stored["resolution"]["note"] == "暂缓发版"
+                assert len(patched) == 1
+                assert patched[0]["status"] == "rejected"
+                assert patched[0]["source_surface"] == "webui"
+
+        asyncio.run(_run())
 
 
 # ============================================================================

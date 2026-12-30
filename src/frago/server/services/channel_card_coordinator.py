@@ -688,11 +688,13 @@ async def sync_external_cards_after_session_reply(
         return {"resolved": 0, "superseded": 0}
 
     resolved_count = 0
+    rejected_count = 0
     superseded_items: list[dict[str, Any]] = []
     resolved_item: dict[str, Any] | None = None
+    rejected_item: dict[str, Any] | None = None
 
     if is_decision_answer:
-        # 选取最新一条活跃渠道决策卡，尝试解析【answer】选项并正式落盘为 resolved
+        # 选取最新一条活跃渠道决策卡，尝试解析【answer】选项（含驳回）并正式落盘
         channel_cards = sorted(
             [c for c in candidates.values() if c.get("source") == "channel_card"],
             key=lambda x: float(x.get("created_at") or 0.0),
@@ -706,19 +708,39 @@ async def sync_external_cards_after_session_reply(
                 action_type=str(target.get("action_type") or "single-choice"),
             )
             if parsed is not None:
-                try:
-                    resolved_item = await asyncio.to_thread(
-                        inbox_svc.resolve,
-                        target["proposal_id"],
-                        choice=parsed.get("choice"),
-                        choices=parsed.get("choices") or None,
-                        answer_text=parsed.get("answer_text"),
-                        note=parsed.get("note"),
-                        actor=actor,
-                    )
-                    resolved_count = 1
-                except (DecisionConflictError, InvalidDecisionTransitionError, DecisionNotFoundError):
-                    resolved_item = None
+                if parsed.get("approved") is False:
+                    try:
+                        rejected_item = await asyncio.to_thread(
+                            inbox_svc.reject,
+                            target["proposal_id"],
+                            note=parsed.get("note"),
+                            actor=actor,
+                        )
+                        rejected_count = 1
+                    except (
+                        DecisionConflictError,
+                        InvalidDecisionTransitionError,
+                        DecisionNotFoundError,
+                    ):
+                        rejected_item = None
+                else:
+                    try:
+                        resolved_item = await asyncio.to_thread(
+                            inbox_svc.resolve,
+                            target["proposal_id"],
+                            choice=parsed.get("choice"),
+                            choices=parsed.get("choices") or None,
+                            answer_text=parsed.get("answer_text"),
+                            note=parsed.get("note"),
+                            actor=actor,
+                        )
+                        resolved_count = 1
+                    except (
+                        DecisionConflictError,
+                        InvalidDecisionTransitionError,
+                        DecisionNotFoundError,
+                    ):
+                        resolved_item = None
 
     if resolved_item is not None:
         trigger_patch_card_for_items(
@@ -733,6 +755,26 @@ async def sync_external_cards_after_session_reply(
             reason="已在工作台完成决策，更早挂起旧卡自动失效",
             actor="system",
             exclude_proposal_id=resolved_item["proposal_id"],
+        )
+        if superseded_items:
+            trigger_patch_card_for_items(
+                superseded_items,
+                status="superseded",
+                source_surface="new_decision",
+            )
+    elif rejected_item is not None:
+        trigger_patch_card_for_items(
+            [rejected_item],
+            status="rejected",
+            source_surface="webui",
+        )
+        superseded_items = await asyncio.to_thread(
+            inbox_svc.supersede_pending_for_conv,
+            conv_key=conv_key,
+            session_id=clean_sid,
+            reason="已在工作台驳回同会话决策，更早挂起旧卡自动失效",
+            actor="system",
+            exclude_proposal_id=rejected_item["proposal_id"],
         )
         if superseded_items:
             trigger_patch_card_for_items(
@@ -756,22 +798,34 @@ async def sync_external_cards_after_session_reply(
                 source_surface="webui",
             )
 
-    if resolved_count > 0 or superseded_items:
+    if resolved_count > 0 or rejected_count > 0 or superseded_items:
         with contextlib.suppress(Exception):
             from frago.server.websocket import broadcast_decision_inbox_update
 
+            if resolved_count > 0:
+                ws_action = "resolve"
+                ws_pid = resolved_item["proposal_id"] if resolved_item is not None else None
+            elif rejected_count > 0:
+                ws_action = "reject"
+                ws_pid = rejected_item["proposal_id"] if rejected_item is not None else None
+            else:
+                ws_action = "supersede"
+                ws_pid = superseded_items[0]["proposal_id"]
+
             await broadcast_decision_inbox_update(
                 None,
-                action="resolve" if resolved_count > 0 else "supersede",
-                proposal_id=(
-                    resolved_item["proposal_id"]
-                    if resolved_item is not None
-                    else superseded_items[0]["proposal_id"]
-                ),
+                action=ws_action,
+                proposal_id=ws_pid,
                 session_id=clean_sid,
             )
 
-    return {"resolved": resolved_count, "superseded": len(superseded_items)}
+    result: dict[str, int] = {
+        "resolved": resolved_count,
+        "superseded": len(superseded_items),
+    }
+    if rejected_count > 0:
+        result["rejected"] = rejected_count
+    return result
 
 
 async def handle_card_action(
