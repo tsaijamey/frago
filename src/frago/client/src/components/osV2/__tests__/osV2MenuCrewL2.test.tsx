@@ -569,6 +569,9 @@ describe('模块二：双形态班底视野轨、1680px 统一断点、L2 路由
 
 describe('模块三：新版主从 L2 单员工看板、手风琴并发待拍板、未读青点与后端权威预留钩子', () => {
   it('L2 主舞台直接展开首条待拍板、第 2 条渲染手风琴队列条可点击切换，并支持就地确认提交；右历史轻清单按日期分组且联动 24h 切换', async () => {
+    // 固定在当天 14:00，确保「昨天 20:00」在任意运行时刻都同时落在「昨天」与「近 24h」窗口内
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(localStartOfDayMs() + 14 * 60 * 60 * 1000);
     const todayTs = localStartOfDayMs() + 11 * 60 * 60 * 1000;
     const yesterdayTs = localStartOfDayMs() - 4 * 60 * 60 * 1000;
     const oldTs = localStartOfDayMs() - 6 * 24 * 60 * 60 * 1000;

@@ -2712,4 +2712,99 @@ describe('v2.9.0 Gate 1 & Gate 3: Top-1/Top-2 readonly projections and anti-regr
     expect(shouldHideGuardRaw(secretGuard)).toBe(true);
     expect(shouldHideGuardCallArgs(secretGuard)).toBe(true);
   });
+
+  it('cross-stream merge guard: projectSessionWithRealtimeOverlay & employee work_summary honor suspect_stalled unless explicit optimistic intent overrides', () => {
+    const stalled = {
+      session_id: 's-stalled-overlay',
+      status: 'running',
+      running: true,
+      lifecycle_state: 'running',
+      need_decision: false,
+      last_active_at: 5_000,
+      liveness_tier: 'suspect_stalled' as const,
+    };
+
+    // Realtime runtime slice alone does NOT override suspect_stalled liveness_tier
+    const runtimeOnly = projectSessionWithRealtimeOverlay(
+      stalled,
+      {
+        runtime: { running: true, needDecision: false, status: 'running', realtimeUpdatedAtMs: 8_000 },
+      },
+      10_000
+    );
+    expect(runtimeOnly.liveness_tier).toBe('suspect_stalled');
+    expect(isSessionRunningProjection(runtimeOnly)).toBe(false);
+
+    // Explicit local in-flight intent temporarily upgrades suspect_stalled to active_running
+    const withOptimistic = projectSessionWithRealtimeOverlay(
+      stalled,
+      {
+        optimistic: [mkIntent({ sessionId: 's-stalled-overlay', createdAt: 9_000 })],
+      },
+      10_000
+    );
+    expect(withOptimistic.liveness_tier).toBe('active_running');
+    expect(isSessionRunningProjection(withOptimistic)).toBe(true);
+
+    // Employee work_summary with overlaysBySessionId drops non-overridden suspect_stalled tasks
+    // while preserving realtime overlay clearing on healthy pending-decision tasks
+    const summary = projectEmployeeWorkSummaryWithOptimistic(
+      {
+        activity_state: 'awaiting_decision',
+        active_task_count: 2,
+        pending_decision_count: 1,
+        total_session_count: 4,
+        running_worker_count: 0,
+        running_collab_count: 0,
+        active_source_counts: { human: 2, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+        active_tasks: [
+          {
+            session_id: 's-stalled-overlay',
+            title: 'Stalled task',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'human',
+            work_source_label: '',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: 5_000,
+            liveness_tier: 'suspect_stalled',
+          },
+          {
+            session_id: 's-healthy-dec',
+            title: 'Healthy pending task',
+            status: 'done',
+            lifecycle_state: 'awaiting_input',
+            need_decision: true,
+            work_source: 'human',
+            work_source_label: '',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: 5_000,
+          },
+        ],
+      },
+      {},
+      {
+        overlaysBySessionId: {
+          's-healthy-dec': {
+            runtime: {
+              running: true,
+              needDecision: false,
+              status: 'running',
+              realtimeUpdatedAtMs: 8_000,
+            },
+          },
+        },
+        nowMs: 10_000,
+      }
+    );
+    expect(summary.active_tasks.map((t) => t.session_id)).toEqual(['s-healthy-dec']);
+    expect(summary.active_tasks[0].status).toBe('running');
+    expect(summary.active_tasks[0].need_decision).toBe(false);
+    expect(summary.pending_decision_count).toBe(0);
+    expect(summary.active_task_count).toBe(1);
+    expect(summary.activity_state).toBe('running');
+  });
 });
