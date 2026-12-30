@@ -180,6 +180,28 @@ def test_form_a_dual_quiet_60s_converges_and_task_log_resets_quiet(
     assert v_readonly.stop_reason == "stale_bg_abandoned_complete"
 
 
+@pytest.mark.parametrize("tool", ["manage_task", "command_status", "schedule", "update_steps"])
+def test_generic_poll_result_does_not_finish_a_running_command(
+    tool: str, isolated_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = 10_000.0
+    records = _form_a_records()
+    records[3]["tool_calls"] = [{"name": tool, "args": {"task_id": f"{SID}/task-2198"}}]
+    records[4]["content"] = f"Task: {SID}/task-2198\nStatus: RUNNING"
+    records[5]["content"] = "Still running, waiting for completion."
+    _write_transcript(isolated_agy, SID, records, mtime=t0)
+    _write_task_log(isolated_agy, SID, "task-2198", "progress 30%", mtime=t0)
+    adapter = get_kernel_session_adapter("agy")
+
+    monkeypatch.setattr(agy_store.time, "time", lambda: t0 + 65)
+    verdict = adapter.probe_turn_completion(SID)
+    assert not verdict.done
+    assert verdict.pending_bg_tasks
+
+    monkeypatch.setattr(agy_store.time, "time", lambda: t0 + 600)
+    assert adapter.probe_turn_completion(SID).stop_reason == "stale_bg_idle_complete"
+
+
 def test_subagent_and_workflow_never_use_form_a_60s(
     isolated_agy: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
