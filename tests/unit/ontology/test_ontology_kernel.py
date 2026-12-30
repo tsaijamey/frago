@@ -4786,12 +4786,12 @@ class TestKernelStartupReadinessOntologyV190:
             assert AGENT_CAPABILITY_MATRIX[tui_kernel]["startup_readiness"] == CAPABILITY_ADAPTED
         assert AGENT_CAPABILITY_MATRIX["coreagent"]["startup_readiness"] == CAPABILITY_NATIVE
 
-        # HarnessProbeCapability 8 probes
+        # HarnessProbeCapability 10 probes (6 base + 2 Top-1 liveness + 2 Startup Readiness)
         probe_spec = introspector.get_domain_class("HarnessProbeCapability")
         assert probe_spec is not None
         assert "pre_ready_modal_handler" in probe_spec["probes"]
         assert "startup_blocker_probe" in probe_spec["probes"]
-        assert len(probe_spec["probes"]) == 8
+        assert len(probe_spec["probes"]) == 10
 
         # KernelStartupReadinessState (~R)
         ksr_spec = introspector.get_domain_class("KernelStartupReadinessState")
