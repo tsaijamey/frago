@@ -35,9 +35,13 @@ from frago.server.services.channel_policy import (
 PA_SYSTEM_PROMPT = build_channel_system_prompt(None)
 
 
-def build_pa_system_prompt(channel: str | None = None) -> str:
-    """按消息渠道从本体策略真源动态生成投递约束提示词。"""
-    return build_channel_system_prompt(channel)
+def build_pa_system_prompt(
+    channel: str | None = None,
+    *,
+    reply_style: str | None = None,
+) -> str:
+    """按消息渠道与生效回复风格从本体策略真源动态生成投递约束提示词。"""
+    return build_channel_system_prompt(channel, reply_style=reply_style)
 
 
 # --------------------------------------------------------------------------
@@ -281,14 +285,17 @@ def build_pa_queue_feishu_reply_guide(
     pinned_doc_title: str | None = None,
     active_decision_doc_url: str | None = None,
     active_decision_doc_title: str | None = None,
+    channel: str | None = "feishu",
+    reply_style: str | None = None,
 ) -> str:
-    """从本体策略真源生成当批飞书回复须知（含可选本群固定承载云文档与当前活跃决策云文档入口）。"""
+    """从本体策略真源生成当批飞书回复须知（含可选本群固定承载云文档、当前活跃决策云文档入口与生效风格）。"""
     return build_channel_reply_guide(
-        "feishu",
+        channel or "feishu",
         pinned_doc_url=pinned_doc_url,
         pinned_doc_title=pinned_doc_title,
         active_decision_doc_url=active_decision_doc_url,
         active_decision_doc_title=active_decision_doc_title,
+        reply_style=reply_style,
     )
 
 

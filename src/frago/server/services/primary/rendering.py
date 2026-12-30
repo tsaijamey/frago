@@ -13,6 +13,7 @@ from typing import Any
 
 from frago.server.services.channel_policy import (
     resolve_active_decision_doc_binding,
+    resolve_channel_reply_style,
     resolve_pinned_doc_binding,
 )
 from frago.server.services.pa_prompts import (
@@ -81,16 +82,24 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
             if binding_doc:
                 pinned_url = str(binding_doc.get("pinned_doc_url") or "").strip() or None
                 pinned_title = str(binding_doc.get("pinned_doc_title") or "").strip() or None
+        first_ch_name = str(first_feishu.get("channel") or "feishu")
         active_dec_url = str(first_ctx.get("active_decision_doc_url") or "").strip() or None
         active_dec_title = str(first_ctx.get("active_decision_doc_title") or "").strip() or None
         if not active_dec_url and first_chat_id:
             dec_doc = resolve_active_decision_doc_binding(
-                str(first_feishu.get("channel") or "feishu"),
+                first_ch_name,
                 first_chat_id,
             )
             if dec_doc:
                 active_dec_url = str(dec_doc.get("doc_url") or "").strip() or None
                 active_dec_title = str(dec_doc.get("title") or "").strip() or None
+        first_emp_id = str(first_feishu.get("employee_id") or "").strip() or None
+        explicit_style = str(first_feishu.get("reply_style") or "").strip() or None
+        eff_style = resolve_channel_reply_style(
+            first_ch_name,
+            employee_id=first_emp_id,
+            explicit_style=explicit_style,
+        )
         msg_parts.append("")
         msg_parts.append(
             build_pa_queue_feishu_reply_guide(
@@ -98,6 +107,8 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
                 pinned_doc_title=pinned_title,
                 active_decision_doc_url=active_dec_url,
                 active_decision_doc_title=active_dec_title,
+                channel=first_ch_name,
+                reply_style=eff_style,
             )
         )
 

@@ -227,6 +227,7 @@ class ResolvedChannelRoute:
     fingerprint: str = ""
     business_context_block: str = ""
     tenant_trust_tier: str = "unclassified"
+    reply_style: str = "card"
 
 
 def _compute_fingerprint(
@@ -237,6 +238,7 @@ def _compute_fingerprint(
     cwd: str,
     skills: list[str],
     tenant_trust_tier: str = "unclassified",
+    reply_style: str = "card",
 ) -> str:
     payload = {
         "employee_id": employee_id or "",
@@ -245,6 +247,7 @@ def _compute_fingerprint(
         "cwd": cwd,
         "skills": sorted(skills),
         "tenant_trust_tier": tenant_trust_tier,
+        "reply_style": reply_style,
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -330,6 +333,15 @@ class ChannelRouteResolver:
         ch = self._find_channel(config, channel_name)
         if ch is None:
             raise ChannelNotFoundError(f"Channel '{channel_name}' not found")
+        from frago.channel_outbound_guard import resolve_employee_audience
+        from frago.ontology.runtime import resolve_effective_reply_style
+
+        emp_aud = resolve_employee_audience(ch.default_employee_id)
+        eff_style = resolve_effective_reply_style(
+            ch.reply_style,
+            tenant_trust_tier=ch.tenant_trust_tier,
+            employee_audience=emp_aud,
+        )
         return {
             "channel": ch.name,
             "default_employee_id": ch.default_employee_id,
@@ -337,6 +349,8 @@ class ChannelRouteResolver:
             "default_profile_id": ch.default_profile_id,
             "tenant_trust_tier": ch.tenant_trust_tier,
             "tenant_label": ch.tenant_label,
+            "reply_style": ch.reply_style,
+            "effective_reply_style": eff_style,
             "bindings": [b.model_dump() for b in ch.bindings],
         }
 
@@ -434,10 +448,16 @@ class ChannelRouteResolver:
         default_profile_id: str | None = None,
         tenant_trust_tier: str | None = None,
         tenant_label: str | None = None,
+        reply_style: str | None = None,
         bindings: list[dict[str, Any] | ChannelSessionBinding] | None = None,
     ) -> dict[str, Any]:
         """校验、原子落盘到 ``config.json`` 并立即热重载路由。"""
-        from frago.ontology.runtime import CHANNEL_TENANT_TRUST_TIERS
+        from frago.channel_outbound_guard import resolve_employee_audience
+        from frago.ontology.runtime import (
+            CHANNEL_REPLY_STYLES,
+            CHANNEL_TENANT_TRUST_TIERS,
+            resolve_effective_reply_style,
+        )
 
         config = config_manager.load_config()
         ch = self._find_channel(config, channel_name)
@@ -465,6 +485,17 @@ class ChannelRouteResolver:
             ch.tenant_trust_tier = clean_tier  # type: ignore[assignment]
         if tenant_label is not None:
             ch.tenant_label = str(tenant_label).strip() or None
+        if reply_style is not None:
+            clean_style = str(reply_style).strip().lower()
+            if not clean_style or clean_style == "auto":
+                ch.reply_style = None
+            elif clean_style in CHANNEL_REPLY_STYLES:
+                ch.reply_style = clean_style  # type: ignore[assignment]
+            else:
+                raise ChannelRouteError(
+                    f"Unknown reply_style {reply_style!r}; "
+                    f"expected 'auto' or one of {list(CHANNEL_REPLY_STYLES)}"
+                )
 
         ch.default_employee_id = clean_emp
         ch.default_agent_kernel = clean_kernel
@@ -483,6 +514,12 @@ class ChannelRouteResolver:
         except Exception:  # noqa: BLE001
             logger.debug("Notify PrimaryAgentService on binding reload skipped", exc_info=True)
 
+        emp_aud = resolve_employee_audience(ch.default_employee_id)
+        eff_style = resolve_effective_reply_style(
+            ch.reply_style,
+            tenant_trust_tier=ch.tenant_trust_tier,
+            employee_audience=emp_aud,
+        )
         return {
             "channel": ch.name,
             "default_employee_id": ch.default_employee_id,
@@ -490,6 +527,8 @@ class ChannelRouteResolver:
             "default_profile_id": ch.default_profile_id,
             "tenant_trust_tier": ch.tenant_trust_tier,
             "tenant_label": ch.tenant_label,
+            "reply_style": ch.reply_style,
+            "effective_reply_style": eff_style,
             "bindings": [b.model_dump() for b in ch.bindings],
             "reloaded": True,
         }
@@ -626,7 +665,11 @@ class ChannelRouteResolver:
                 profile_id = ""
 
         # 计算租户信任分级（通道配置 ∩ 员工受众最严交集，缺省 Fail-Closed 为 unclassified）
-        from frago.ontology.runtime import effective_tenant_trust_tier
+        # 以及生效回复风格（显式单通道覆盖 > 受众差异化默认预设）
+        from frago.ontology.runtime import (
+            effective_tenant_trust_tier,
+            resolve_effective_reply_style,
+        )
 
         emp_rp = getattr(emp_record, "reporting_profile", None) if emp_record is not None else None
         emp_audience = (
@@ -637,6 +680,12 @@ class ChannelRouteResolver:
         raw_ch_tier = getattr(ch, "tenant_trust_tier", None) if ch is not None else None
         eff_trust_tier = effective_tenant_trust_tier(
             raw_ch_tier,
+            employee_audience=emp_audience,
+        )
+        raw_ch_style = getattr(ch, "reply_style", None) if ch is not None else None
+        eff_reply_style = resolve_effective_reply_style(
+            raw_ch_style,
+            tenant_trust_tier=eff_trust_tier,
             employee_audience=emp_audience,
         )
 
@@ -650,6 +699,7 @@ class ChannelRouteResolver:
             env["FRAGO_CHANNEL"] = normalize_channel_family(ch_name)
             env["FRAGO_CHANNEL_INSTANCE"] = ch_name
             env["FRAGO_TENANT_TRUST_TIER"] = eff_trust_tier
+            env["FRAGO_REPLY_STYLE"] = eff_reply_style
             env["FRAGO_SURFACE"] = "channel"
             eff_secret_profile = (
                 (ch.secret_profile if ch is not None and ch.secret_profile else "")
@@ -693,6 +743,7 @@ class ChannelRouteResolver:
             cwd=cwd,
             skills=skills,
             tenant_trust_tier=eff_trust_tier,
+            reply_style=eff_reply_style,
         )
 
         return ResolvedChannelRoute(
@@ -710,6 +761,7 @@ class ChannelRouteResolver:
             fingerprint=fingerprint,
             business_context_block=business_context_block,
             tenant_trust_tier=eff_trust_tier,
+            reply_style=eff_reply_style,
         )
 
 

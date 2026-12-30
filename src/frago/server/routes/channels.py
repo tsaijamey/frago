@@ -106,6 +106,7 @@ class ChannelBindingsUpdatePayload(BaseModel):
     default_profile_id: str | None = None
     tenant_trust_tier: str | None = None
     tenant_label: str | None = None
+    reply_style: str | None = None
     bindings: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -183,6 +184,7 @@ def put_channel_bindings(
             default_profile_id=body.default_profile_id,
             tenant_trust_tier=body.tenant_trust_tier,
             tenant_label=body.tenant_label,
+            reply_style=body.reply_style,
             bindings=body.bindings,
         )
     except ChannelNotFoundError as exc:

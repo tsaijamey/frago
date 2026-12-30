@@ -1273,7 +1273,8 @@ def test_feishu_reply_guide_rendered_outside_msg_once_and_not_for_other_channels
     first_msg_pos = rendered_feishu.index("<msg ")
     assert guide_pos < first_msg_pos
     assert "frago agent attach" in rendered_feishu
-    assert "feishu_send_message" in rendered_feishu
+    assert "frago reply" in rendered_feishu
+    assert "feishu_send_message" not in rendered_feishu
     assert "Card 2.0" in rendered_feishu
     assert "feishu_group_doc" in rendered_feishu
     assert "何时查上下文" in rendered_feishu

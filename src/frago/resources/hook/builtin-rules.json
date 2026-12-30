@@ -1464,17 +1464,64 @@
               "name": "FRAGO_CHANNEL",
               "value": "feishu"
             }
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_REPLY_STYLE",
+            "value": "chat"
           }
         ]
       },
       "action": {
         "type": "inject_literal",
-        "text": "---\n【飞书渠道阅读与交付契约 MUST】\n\n本会话运行在飞书外部消息渠道（覆写内核默认的 file:// 链接与宽表习惯）：\n1. 自动排版分层：≤120 字且 ≤2 行且无 Markdown 语法的简短回复自动走清爽纯文本；结构化汇报由系统自动编译为飞书 Card 2.0 精致阅读卡（先用 1–2 句给结论，再分 2–4 个清晰小节，每段 ≤3–4 行）。\n2. 严禁不可用语法：NEVER 输出 `[显示名](file:///...)`、本机 `/Users/...` 私有绝对路径、GFM `[^N]` 脚注，也 NEVER 调用 WebUI 专属的 `frago app image`。\n3. 手机窄屏表格红线：原生表格仅限 2–3 列且 ≤12 行且单元格简短的对照表；≥4 列或 >12 行的宽表 MUST 改写为「小标题 + 缩进要点」分层列表。\n4. 长文与制品交付：产出任何文档、表格或图片一律使用 `frago agent attach --files '[...]'` 随本轮挂附件（图片自动合卡图文混排或发原生图）；超过 1,800 字的长篇报告，正文只写 ≤600 字精炼摘要，完整全文写入本群固定云文档（`feishu_group_doc`）或优先转 PDF 附件交付。\n5. 需要拍板时：按飞书交互决策卡标准流程发起，或直接给清晰编号选项请对方回复序号。\n6. 多事务同步与批量决策：同批次 ≥3 项并发事务或 ≥2 项独立待拍板决策，改用 `frago channel doc`（`feishu_decision_doc`）建三栏可勾选云文档（群聊高危不可逆项须聊天确认或 `--assignee` 强授权决策卡），细则见 `frago book feishu-multisync-decision-doc`。\n---"
+        "text": "---\n【飞书渠道阅读与交付契约 MUST】\n\n本会话运行在飞书外部消息渠道·结构化卡片模式（覆写内核默认的 file:// 链接与宽表习惯）：\n1. 自动排版分层：≤120 字且 ≤2 行且无 Markdown 语法的简短回复自动走清爽纯文本；结构化汇报由系统自动编译为飞书 Card 2.0 精致阅读卡（先用 1–2 句给结论，再分 2–4 个清晰小节，每段 ≤3–4 行）。\n2. 严禁不可用语法：NEVER 输出 `[显示名](file:///...)`、本机 `/Users/...` 私有绝对路径、GFM `[^N]` 脚注，也 NEVER 调用 WebUI 专属的 `frago app image`。\n3. 手机窄屏表格红线：原生表格仅限 2–3 列且 ≤12 行且单元格简短的对照表；≥4 列或 >12 行的宽表 MUST 改写为「小标题 + 缩进要点」分层列表。\n4. 长文与制品交付：产出任何文档、表格或图片一律使用 `frago agent attach --files '[...]'` 随本轮挂附件（图片自动合卡图文混排或发原生图）；超过 1,800 字的长篇报告，正文只写 ≤600 字精炼摘要，完整全文写入本群固定云文档（`feishu_group_doc`）或优先转 PDF 附件交付；长任务中途需先报进展时可用免拆参 `frago reply \"<一句进展>\"`。\n5. 需要拍板时：按飞书交互决策卡标准流程发起，或直接给清晰编号选项请对方回复序号。\n6. 多事务同步与批量决策：同批次 ≥3 项并发事务或 ≥2 项独立待拍板决策，改用 `frago channel doc`（`feishu_decision_doc`）建三栏可勾选云文档（群聊高危不可逆项须聊天确认或 `--assignee` 强授权决策卡），细则见 `frago book feishu-multisync-decision-doc`。\n---"
       },
       "dedup_scope": "session",
       "priority": 160,
       "created_at": "2026-12-20T00:00:00",
-      "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE: Session-start Feishu reading experience and delivery contract, gated on FRAGO_SESSION_ORIGIN=channel and FRAGO_CHANNEL=feishu."
+      "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE & PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1: Session-start Feishu Card 2.0 reading contract, gated on FRAGO_SESSION_ORIGIN=channel, FRAGO_CHANNEL=feishu, and FRAGO_REPLY_STYLE!=chat."
+    },
+    {
+      "id": "builtin-session-start-channel-feishu-chat-guide",
+      "source": "builtin",
+      "event": "SessionStart",
+      "match": {
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_SESSION_ORIGIN",
+              "value": "channel"
+            }
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_CHANNEL",
+              "value": "feishu"
+            }
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_REPLY_STYLE",
+              "value": "chat"
+            }
+          }
+        ]
+      },
+      "action": {
+        "type": "inject_literal",
+        "text": "---\n【飞书渠道对话气泡契约 MUST】\n\n本会话运行在飞书外部消息渠道·对话气泡模式（chat）：\n1. 自然分段对话：照常一次性写出清晰、口语化、自然分段的完整回复，系统会在回合结束时确定性按自然段落自动拆为 2–4 条短气泡依次发出，无需手动多次调用 `frago reply` 拆段。\n2. 结构与多模态完整保留：紧凑表格、Mermaid 流程图、长代码块会自动整块保留不被撕碎；产出文件与图片一律使用 `frago agent attach` 随末条气泡按序交付；超过 1,800 字长文只写 ≤600 字摘要并自动走固定群云文档或 PDF 附件。\n3. 严禁不可用语法：NEVER 输出 `[显示名](file:///...)`、本机 `/Users/...` 私有绝对路径、GFM `[^N]` 脚注、≥4 列宽表或 WebUI 专属 `frago app image`。\n4. 长任务中途播报：仅在任务耗时较久需中途先告知进展时，调用免拆参 `frago reply \"<一句进展>\"`（自动继承当前机器人与会话）。\n5. 需要拍板时：按飞书交互决策卡标准流程发起（自动压轴发在最后），或给清晰编号选项请对方回复序号。\n---"
+      },
+      "dedup_scope": "session",
+      "priority": 160,
+      "created_at": "2026-12-30T23:30:00",
+      "description": "PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1: Session-start Feishu Chat Bubble mode contract, gated on FRAGO_SESSION_ORIGIN=channel, FRAGO_CHANNEL=feishu, and FRAGO_REPLY_STYLE=chat."
     },
     {
       "id": "builtin-prompt-channel-feishu-contract",
@@ -1498,17 +1545,64 @@
               "name": "FRAGO_CHANNEL",
               "value": "feishu"
             }
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_REPLY_STYLE",
+            "value": "chat"
           }
         ]
       },
       "action": {
         "type": "inject_literal",
-        "text": "【飞书阅读契约】本轮回复发往飞书：严禁输出 `file://`、`/Users/...` 本机绝对路径、GFM `[^N]` 脚注、≥4 列宽表与 `frago app image`；结构化回复由系统自动成 Card 2.0 阅读卡（先给结论再分层，短确认≤120字保纯文本，>1,800字长文写≤600字摘要并将全文入固定群云文档或 PDF 附件），图片与文件一律用 `frago agent attach` 交付。\n多事务同步（≥3 项）或批量拍板（≥2 项）改用 `frago channel doc` 建三栏可勾选决策云文档（群聊不可逆高危项须聊天确认或 `--assignee` 决策卡），手册见 `frago book feishu-multisync-decision-doc`。"
+        "text": "【飞书阅读契约】本轮回复发往飞书（结构化卡片模式）：严禁输出 `file://`、`/Users/...` 本机绝对路径、GFM `[^N]` 脚注、≥4 列宽表与 `frago app image`；结构化回复由系统自动成 Card 2.0 阅读卡（先给结论再分层，短确认≤120字保纯文本，>1,800字长文写≤600字摘要并将全文入固定群云文档或 PDF 附件），图片与文件一律用 `frago agent attach` 交付。\n多事务同步（≥3 项）或批量拍板（≥2 项）改用 `frago channel doc` 建三栏可勾选决策云文档（群聊不可逆高危项须聊天确认或 `--assignee` 决策卡），手册见 `frago book feishu-multisync-decision-doc`。"
       },
       "dedup_scope": "always",
       "priority": 92,
       "created_at": "2026-12-20T00:00:00",
-      "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE: Per-turn Feishu channel reading contract overriding kernel file:// habits."
+      "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE & PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1: Per-turn Feishu Card 2.0 reading contract (FRAGO_REPLY_STYLE!=chat)."
+    },
+    {
+      "id": "builtin-prompt-channel-feishu-chat-contract",
+      "source": "builtin",
+      "event": "UserPromptSubmit",
+      "match": {
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_SESSION_ORIGIN",
+              "value": "channel"
+            }
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_CHANNEL",
+              "value": "feishu"
+            }
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_REPLY_STYLE",
+              "value": "chat"
+            }
+          }
+        ]
+      },
+      "action": {
+        "type": "inject_literal",
+        "text": "【飞书对话气泡契约】本轮回复发往飞书（对话气泡模式）：严禁输出 `file://`、`/Users/...` 本机绝对路径、GFM `[^N]` 脚注、≥4 列宽表与 `frago app image`；请照常一次性写出清晰、自然分段的口语化完整回复，系统会自动拆成 2–4 条短气泡依次发出（表格/Mermaid/长代码/交互卡自动保结构完整保留），图片与文件用 `frago agent attach` 交付，长任务中途播报可用免拆参 `frago reply \"<一句进展>\"`。"
+      },
+      "dedup_scope": "always",
+      "priority": 92,
+      "created_at": "2026-12-30T23:30:00",
+      "description": "PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1: Per-turn Feishu Chat Bubble mode contract (FRAGO_REPLY_STYLE=chat)."
     },
     {
       "id": "builtin-prompt-whisper-message-guard",

@@ -438,6 +438,24 @@
         </select>
         <div class="help">可选给这个机器人单独指定一套模型。</div>
       </div>
+      <div class="field">
+        <label for="botTenantTrustTierSelect">租户信任分级</label>
+        <select id="botTenantTrustTierSelect">
+          <option value="unclassified">未分类（默认锁死当前会话）</option>
+          <option value="owner_internal">自有内部企业</option>
+          <option value="external_client">外部客户企业（锁死当前会话）</option>
+        </select>
+        <div class="help">外部客户与未分类通道物理锁定仅可回复当前来源会话，禁止跨账号发信。</div>
+      </div>
+      <div class="field">
+        <label for="botReplyStyleSelect">飞书回复风格</label>
+        <select id="botReplyStyleSelect">
+          <option value="">自动按受众预设（外部客户气泡 / 自有内部卡片）</option>
+          <option value="chat">对话气泡模式（自然分段 2–4 条短消息）</option>
+          <option value="card">结构化卡片模式（Card 2.0 深度汇报卡）</option>
+        </select>
+        <div class="help">单通道显式选择优先于默认预设，保存后立即可切换。</div>
+      </div>
       <div class="field" style="justify-content: flex-end;">
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
           <label style="display:flex;align-items:center;gap:6px;margin:0;white-space:nowrap;">
@@ -742,6 +760,8 @@
     $("botEmployeeSelect").value = "";
     $("botAgentSelect").value = "claude";
     if ($("botProfileSelect")) $("botProfileSelect").value = "";
+    if ($("botTenantTrustTierSelect")) $("botTenantTrustTierSelect").value = "unclassified";
+    if ($("botReplyStyleSelect")) $("botReplyStyleSelect").value = "";
     $("botEnabledChk").checked = true;
   }
 
@@ -765,10 +785,14 @@
         ? `<div><strong>${esc(b.display_name)}</strong>${b.is_default ? ' <span class="pill pill-gray">默认</span>' : ''}</div><div style="font-size:12px;color:var(--muted);margin-top:2px;"><code>${esc(fallbackId)}</code></div>`
         : `<div><code>${esc(fallbackId)}</code>${b.is_default ? ' <span class="pill pill-gray">默认</span>' : ''}</div>`;
       const empText = b.default_employee_id ? `@${esc(b.default_employee_id)}` : '未指定员工';
+      const styleLabel = b.effective_reply_style === "chat" ? "对话气泡" : "结构化卡片";
+      const styleSuffix = b.reply_style ? "" : "·预设";
+      const tierMap = { owner_internal: "自有内部", external_client: "外部客户·已锁", unclassified: "未分类·已锁" };
+      const tierLabel = tierMap[b.tenant_trust_tier] || "未分类·已锁";
       return `<tr>
         <td>${titleHtml}</td>
         <td>${credPill}</td>
-        <td>${empText} · <code>${esc(b.default_agent_kernel || 'claude')}</code></td>
+        <td>${empText} · <code>${esc(b.default_agent_kernel || 'claude')}</code><div style="font-size:12px;color:var(--muted);margin-top:2px;"><span class="pill pill-gray">${esc(styleLabel)}${styleSuffix}</span> <span class="pill pill-gray">${esc(tierLabel)}</span></div></td>
         <td>${statePill}</td>
         <td><button type="button" class="btn btn-sm" data-edit-bot="${esc(b.channel_name)}">编辑</button> <button type="button" class="btn btn-sm btn-danger" data-del-bot="${esc(b.channel_name)}">删除</button></td>
       </tr>`;
@@ -789,6 +813,8 @@
         $("botEmployeeSelect").value = target.default_employee_id || "";
         $("botAgentSelect").value = target.default_agent_kernel || "claude";
         if ($("botProfileSelect")) $("botProfileSelect").value = target.default_profile_name || "";
+        if ($("botTenantTrustTierSelect")) $("botTenantTrustTierSelect").value = target.tenant_trust_tier || "unclassified";
+        if ($("botReplyStyleSelect")) $("botReplyStyleSelect").value = target.reply_style || "";
         $("botEnabledChk").checked = Boolean(target.enabled);
         $("botAppIdInput").value = "";
         $("botAppSecretInput").value = "";
@@ -1076,6 +1102,8 @@
         employee_id: $("botEmployeeSelect").value,
         agent_type: $("botAgentSelect").value,
         profile_name: $("botProfileSelect") ? $("botProfileSelect").value : "",
+        tenant_trust_tier: $("botTenantTrustTierSelect") ? $("botTenantTrustTierSelect").value : "unclassified",
+        reply_style: $("botReplyStyleSelect") ? $("botReplyStyleSelect").value : "",
         app_id: appId,
         app_secret: appSecret,
         enabled: $("botEnabledChk").checked,

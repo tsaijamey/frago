@@ -3992,6 +3992,54 @@ RESTRICTED_TENANT_TRUST_TIERS: frozenset[str] = frozenset(
 )
 CHANNEL_REPLY_SCOPES: tuple[str, ...] = ("in_session", "cross_context")
 
+
+class ChannelReplyStyle(StrEnum):
+    """Channel-native reply presentation style (v1.9.0 Step 2)."""
+
+    CARD = "card"
+    CHAT = "chat"
+
+
+CHANNEL_REPLY_STYLES: tuple[str, ...] = (
+    ChannelReplyStyle.CARD.value,
+    ChannelReplyStyle.CHAT.value,
+)
+DEFAULT_CHANNEL_REPLY_STYLE: str = ChannelReplyStyle.CARD.value
+
+
+def normalize_reply_style(raw: object) -> str | None:
+    """Normalize an explicit channel reply_style override ('card' | 'chat' | None)."""
+    text = str(raw or "").strip().lower()
+    if not text or text == "auto":
+        return None
+    if text in CHANNEL_REPLY_STYLES:
+        return text
+    return None
+
+
+def resolve_effective_reply_style(
+    configured_style: object = None,
+    *,
+    tenant_trust_tier: object = None,
+    employee_audience: object = None,
+) -> str:
+    """Resolve effective channel reply_style (explicit override > audience preset).
+
+    PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1 Decision #3:
+    - Explicit channel ``reply_style`` (``'chat'`` or ``'card'``) always wins.
+    - External client channel (``tenant_trust_tier == 'external_client'``) or
+      external client employee (``employee_audience == 'external_client'``) -> ``'chat'``.
+    - Owner internal or unclassified channel with non-external employee -> ``'card'``.
+    """
+    explicit = normalize_reply_style(configured_style)
+    if explicit is not None:
+        return explicit
+    tier = normalize_tenant_trust_tier(tenant_trust_tier)
+    aud = str(employee_audience or "").strip().lower()
+    if tier == ChannelTenantTrustTier.EXTERNAL_CLIENT.value or aud == "external_client":
+        return ChannelReplyStyle.CHAT.value
+    return ChannelReplyStyle.CARD.value
+
 _TENANT_TRUST_RANK: dict[str, int] = {
     ChannelTenantTrustTier.EXTERNAL_CLIENT.value: 0,
     ChannelTenantTrustTier.UNCLASSIFIED.value: 1,

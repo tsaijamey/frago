@@ -877,7 +877,7 @@ async def dispatch_group_tmux(
     )
 
     effective_system_prompt = (
-        build_pa_system_prompt(channel)
+        build_pa_system_prompt(channel, reply_style=resolved.reply_style)
         if system_prompt == PA_SYSTEM_PROMPT
         else system_prompt
     )

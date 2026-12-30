@@ -135,6 +135,8 @@ class ChannelRenderingCapabilitySpec:
     supports_docx_highlight_readback: bool = False
     supports_docx_comment_readback: bool = False
     supports_block_level_author_identity: bool = False
+    supported_reply_styles: tuple[str, ...] = ("card", "chat")
+    default_reply_style: str = "card"
 
     @property
     def supports_card_v2(self) -> bool:
@@ -171,6 +173,14 @@ class ChannelDeliveryFormatPolicySpec:
     origin_env: str
     channel_env: str
     surface_env: str
+    reply_style_env: str = "FRAGO_REPLY_STYLE"
+    reply_style_enum: tuple[str, ...] = ("card", "chat")
+    chat_bubble_min_chunks: int = 2
+    chat_bubble_max_chunks: int = 4
+    chat_bubble_target_max_chars: int = 240
+    chat_bubble_delay_min_seconds: float = 0.3
+    chat_bubble_delay_max_seconds: float = 0.6
+    chat_bubble_default_delay_seconds: float = 0.4
     collapse_secondary_sections_by_length: bool = False
     auto_collapse_allowed_triggers: tuple[str, ...] = DEFAULT_AUTO_COLLAPSE_TRIGGERS
     collapsible_detail_heading_keywords: tuple[str, ...] = (
@@ -295,6 +305,10 @@ def _parse_capability(family: str, raw: dict[str, Any]) -> ChannelRenderingCapab
         supports_docx_highlight_readback=bool(raw.get("supports_docx_highlight_readback", False)),
         supports_docx_comment_readback=bool(raw.get("supports_docx_comment_readback", False)),
         supports_block_level_author_identity=bool(raw.get("supports_block_level_author_identity", False)),
+        supported_reply_styles=tuple(
+            str(x) for x in (raw.get("supported_reply_styles") or ("card", "chat"))
+        ),
+        default_reply_style=str(raw.get("default_reply_style") or "card"),
     )
 
 
@@ -304,6 +318,7 @@ def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicy
     collapse = pol_cls.get("auto_collapse_policy") or {}
     trailing = collapse.get("trailing_interaction_guard") or {}
     multi_doc = pol_cls.get("multi_item_decision_doc_policy") or {}
+    style_pol = pol_cls.get("reply_style_policy") or {}
     return ChannelDeliveryFormatPolicySpec(
         render_mode_enum=tuple(str(x) for x in (pol_cls.get("render_mode_enum") or RENDER_MODE_VALUES)),
         actual_render_format_enum=tuple(
@@ -322,6 +337,14 @@ def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicy
         origin_env=str(gating.get("origin_env") or "FRAGO_SESSION_ORIGIN"),
         channel_env=str(gating.get("channel_env") or "FRAGO_CHANNEL"),
         surface_env=str(gating.get("surface_env") or "FRAGO_SURFACE"),
+        reply_style_env=str(gating.get("reply_style_env") or "FRAGO_REPLY_STYLE"),
+        reply_style_enum=tuple(str(x) for x in (pol_cls.get("reply_style_enum") or ("card", "chat"))),
+        chat_bubble_min_chunks=int(style_pol.get("chat_bubble_min_chunks", 2)),
+        chat_bubble_max_chunks=int(style_pol.get("chat_bubble_max_chunks", 4)),
+        chat_bubble_target_max_chars=int(style_pol.get("chat_bubble_target_max_chars", 240)),
+        chat_bubble_delay_min_seconds=float(style_pol.get("chat_bubble_delay_min_seconds", 0.3)),
+        chat_bubble_delay_max_seconds=float(style_pol.get("chat_bubble_delay_max_seconds", 0.6)),
+        chat_bubble_default_delay_seconds=float(style_pol.get("chat_bubble_default_delay_seconds", 0.4)),
         collapse_secondary_sections_by_length=bool(
             collapse.get("collapse_secondary_sections_by_length", False)
         ),
@@ -481,17 +504,94 @@ def _format_detail_keyword_preview(policy: ChannelDeliveryFormatPolicySpec) -> s
     return "/".join(picked) if picked else "细节/附录/日志/参考文件"
 
 
-def build_channel_system_prompt(channel: str | None = None) -> str:
+def resolve_channel_reply_style(
+    channel: str | None,
+    *,
+    employee_id: str | None = None,
+    explicit_style: str | None = None,
+    config_path: Path | None = None,
+) -> str:
+    """Resolve effective channel reply style (``'card'`` | ``'chat'``) from config & audience presets.
+
+    Zero-config safe: returns ``'card'`` if config does not exist and no external_client
+    audience is detected.
+    """
+    from frago.channel_outbound_guard import (
+        find_channel_dict,
+        load_channels_from_config,
+        resolve_employee_audience,
+    )
+    from frago.ontology.runtime import (
+        normalize_reply_style,
+        resolve_effective_reply_style,
+    )
+
+    if explicit_style is not None:
+        norm = normalize_reply_style(explicit_style)
+        if norm is not None:
+            return norm
+
+    cfg_file = config_path if config_path is not None else DEFAULT_CONFIG_FILE
+    channels = load_channels_from_config(config_path=cfg_file)
+    ch_dict = find_channel_dict(channels, channel)
+    ch_style = ch_dict.get("reply_style") if isinstance(ch_dict, dict) else None
+    ch_tier = ch_dict.get("tenant_trust_tier") if isinstance(ch_dict, dict) else None
+    eff_emp = str(
+        employee_id
+        or (ch_dict.get("default_employee_id") if isinstance(ch_dict, dict) else "")
+        or ""
+    ).strip() or None
+    emp_audience = resolve_employee_audience(eff_emp)
+    return resolve_effective_reply_style(
+        ch_style,
+        tenant_trust_tier=ch_tier,
+        employee_audience=emp_audience,
+    )
+
+
+def build_channel_system_prompt(
+    channel: str | None = None,
+    *,
+    reply_style: str | None = None,
+) -> str:
     """Dynamically render system-level channel delivery constraints from ontology truth."""
     bundle = get_channel_policy(channel)
     cap = bundle.capability
     pol = bundle.format_policy
 
     if bundle.channel_family == "feishu":
+        eff_style = (reply_style or "").strip().lower()
+        if eff_style not in ("card", "chat"):
+            eff_style = resolve_channel_reply_style(channel) if channel else "card"
+        if eff_style == "chat":
+            lines = [
+                "[渠道投递约束]",
+                "本会话的消息来源是飞书，当前通道已启用「对话气泡模式（chat）」。",
+                (
+                    f"自然分段对话契约：请照常一次性自然输出完整回复（口语清晰、自然分段落，每段精炼），"
+                    f"回合结束时系统出站管线会确定性按自然段落自动拆为 {pol.chat_bubble_min_chunks}–{pol.chat_bubble_max_chunks} 条短气泡依次发出，"
+                    "无需手动多次调用 `frago reply` 拆段；遇到紧凑表格、Mermaid 流程图、长代码块或交互决策卡会自动保结构完整呈现，"
+                    f">{cap.comfortable_read_chars} 字超长报告正文只写 ≤{cap.overflow_summary_max_chars} 字摘要并自动走固定群云文档或 PDF 附件交付。"
+                ),
+                (
+                    "长任务中途播报：仅在耗时较久、需要中途先告知进展时，调用免拆参的 `frago reply \"<一句进展>\"`"
+                    "（自动继承当前机器人与会话，无需拼 channel / secret_profile / chat_id）。"
+                ),
+                (
+                    "严禁输出本机 file:// 链接、/Users/... 私有绝对路径、GFM [^N] 脚注或调用 WebUI 专属组件"
+                    "（如 frago app image）；产出文档、图表或图片请使用 frago agent attach 随本轮挂附件交付（随末条气泡按序发送）。"
+                ),
+                (
+                    "如需人类拍板选择，可按飞书交互决策卡标准流程发起（决策卡自动压轴发在最后），"
+                    "或在未启用决策卡时用清晰编号文字请对方回复序号。"
+                ),
+            ]
+            return "\n".join(lines) + "\n"
+
         detail_preview = _format_detail_keyword_preview(pol)
         lines = [
             "[渠道投递约束]",
-            "本会话的消息来源是飞书，你的最终回复文本会经系统出站排版管线发回来源飞书会话。",
+            "本会话的消息来源是飞书，当前通道采用「结构化卡片模式（card）」，你的最终回复文本会经系统出站排版管线发回来源飞书会话。",
             (
                 f"排版与阅读契约：≤{cap.short_text_max_chars} 字且 ≤{cap.short_text_max_lines} 行的简短确认"
                 "自动保持轻量纯文本；结构化汇报自动编排为飞书 Card 2.0 精致阅读卡"
@@ -507,7 +607,8 @@ def build_channel_system_prompt(channel: str | None = None) -> str:
             ),
             (
                 "严禁输出本机 file:// 链接、/Users/... 私有绝对路径、GFM [^N] 脚注或调用 WebUI 专属组件"
-                "（如 frago app image）；产出文档、图表或图片请使用 frago agent attach 随本轮挂附件交付。"
+                "（如 frago app image）；产出文档、图表或图片请使用 frago agent attach 随本轮挂附件交付；"
+                "长任务中途需先报进展时可用免拆参 `frago reply \"<一句进展>\"`。"
             ),
             (
                 "如需人类拍板选择，可按飞书交互决策卡标准流程发起（或在未启用决策卡时用清晰编号文字请对方回复序号），"
@@ -541,6 +642,7 @@ def build_channel_reply_guide(
     pinned_doc_title: str | None = None,
     active_decision_doc_url: str | None = None,
     active_decision_doc_title: str | None = None,
+    reply_style: str | None = None,
 ) -> str:
     """Dynamically render per-batch channel reply guide from ontology truth."""
     bundle = get_channel_policy(channel)
@@ -553,6 +655,46 @@ def build_channel_reply_guide(
             "- 回复方式：直接输出清晰结构化回复，系统会自动发回来源会话；严禁输出本机 file:// 链接或调用 WebUI 专属组件。\n"
             "- 发文件与图片：产出文档、表格或图片一律用 frago agent attach <绝对路径> 随本轮交付。"
         )
+
+    eff_style = (reply_style or "").strip().lower()
+    if eff_style not in ("card", "chat"):
+        eff_style = resolve_channel_reply_style(channel) if channel else "card"
+
+    if eff_style == "chat":
+        lines = [
+            "[飞书回复须知 · 对话气泡模式]",
+            (
+                f"- 自然分段输出：照常一次性写出清晰、分自然段的口语化完整回复，系统会自动拆分为"
+                f" {pol.chat_bubble_min_chunks}–{pol.chat_bubble_max_chunks} 条短气泡依次发出（无需手动拆段调用 frago reply）。"
+            ),
+            (
+                "- 结构与多模态完整保留：紧凑表格、Mermaid 流程图、长代码块会自动整块保留不被撕碎；"
+                "文件与图片随末条气泡按序发出，交互决策卡自动压轴发在最后。"
+            ),
+            (
+                f"- 严禁不可用语法：严禁输出 [名](file:///...)、本机 /Users/... 绝对路径、GFM [^N] 脚注、"
+                f"≥{cap.max_native_table_cols + 1} 列宽 Markdown 表格（改用简洁分层要点）及 WebUI 专属 frago app image。"
+            ),
+            (
+                "- 何时查上下文：遇到仅 @ 你、指代前文（「刚才那个 / 上面的 / 整理一下」）或缺少前情时，"
+                "先用下方本群命令只拉最近部分消息（不必全量）。"
+            ),
+            (
+                "- 长任务中途播报与附件：产出文档、表格或图片一律用 frago agent attach <绝对路径> 随本轮交付；"
+                "仅当任务耗时较久需中途先告知进展时，调用免拆参 `frago reply \"<一句进展>\"`（自动继承来源会话与机器人账号，严禁绕道直调底层发信配方串号）。"
+            ),
+            (
+                f"- 长文与固定群文档：超过 {cap.comfortable_read_chars} 字的深度汇报，正文只写 ≤{cap.overflow_summary_max_chars} 字精炼摘要，"
+                "完整全文写入本群固定云文档（feishu_group_doc）或挂 PDF 附件；需人类拍板时按飞书决策卡标准流程或清晰编号选项请对方回复。"
+            ),
+        ]
+        if pinned_doc_url:
+            label = pinned_doc_title or "本群固定云文档"
+            lines.append(f"- [本群固定承载文档] {label}: {pinned_doc_url}")
+        if active_decision_doc_url:
+            d_label = active_decision_doc_title or "当前活跃决策云文档"
+            lines.append(f"- [当前活跃决策云文档] {d_label}: {active_decision_doc_url}")
+        return "\n".join(lines)
 
     detail_preview = _format_detail_keyword_preview(pol)
     lines = [
@@ -575,9 +717,9 @@ def build_channel_reply_guide(
             "先用下方本群命令只拉最近部分消息（不必全量）。"
         ),
         (
-            "- 发文件与图片：产出文档、表格或图片优先用 frago agent attach <绝对路径> 随本轮交付"
+            "- 发文件与图片、长任务中途播报：产出文档、表格或图片一律用 frago agent attach <绝对路径> 随本轮交付"
             "（图片可随卡片图文混排或发飞书原生图，长文优先写入本群固定云文档，缺权时优先转 PDF 附件交付）；"
-            "如需手动指定目标，可调 feishu_send_message（多机器人带 secret_profile）。"
+            "长任务耗时较久需中途先报进展时，直接调用免拆参 `frago reply \"<一句进展>\"`（自动继承当前机器人与会话，严禁绕道手拼底层发信配方）。"
         ),
         (
             f"- 长文与固定群文档：超过 {cap.comfortable_read_chars} 字的深度汇报，正文只写 ≤{cap.overflow_summary_max_chars} 字精炼摘要，"

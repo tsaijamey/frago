@@ -306,6 +306,9 @@ class TaskLifecycle:
         *,
         reply_context: dict[str, Any] | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        bubble_segments: list[dict[str, Any]] | None = None,
+        bubble_delay_seconds: float = 0.0,
+        sleep_fn: Any = None,
         task_id: str = "",  # noqa: ARG002 — accepted for call-site compat, unused
         msg_id: str = "",  # noqa: ARG002
     ) -> dict[str, Any]:
@@ -366,9 +369,66 @@ class TaskLifecycle:
             )
             remaining_attachments: list[dict[str, Any]] = list(attachments or [])
             promoted_images: list[dict[str, Any]] = []
+            trailing_decision_anchor: dict[str, Any] | None = None
+            delivered_bubbles: int = 0
 
-            # 先发文本正文和/或结构化决策卡（允许 text 为空但 decision_card 或直传媒体非空）。
-            if has_text or has_card or has_inline_media:
+            # Chat Bubble Mode (Step 2): sequentially deliver content bubbles with gentle pacing,
+            # then deliver real attachments after the last bubble, and anchor any decision_card LAST.
+            if bubble_segments:
+                import time as _time
+
+                do_sleep = sleep_fn if callable(sleep_fn) else _time.sleep
+                delay_s = max(0.0, float(bubble_delay_seconds or 0.0))
+                content_bubbles: list[dict[str, Any]] = []
+                for raw_seg in bubble_segments:
+                    if not isinstance(raw_seg, dict):
+                        continue
+                    if raw_seg.get("_is_decision_card_anchor"):
+                        trailing_decision_anchor = {
+                            k: v for k, v in raw_seg.items() if not k.startswith("_")
+                        }
+                    else:
+                        content_bubbles.append(
+                            {k: v for k, v in raw_seg.items() if not k.startswith("_")}
+                        )
+
+                for b_idx, seg_raw in enumerate(content_bubbles):
+                    if b_idx > 0 and delay_s > 0.0:
+                        do_sleep(delay_s)
+                    seg_merged = (
+                        self._merge_reply_context(seg_raw, reply_context)
+                        if reply_context
+                        else dict(seg_raw)
+                    )
+                    seg_params, neg_degraded, neg_reason = self._negotiate_formatting_params(
+                        runner, notify_recipe, seg_merged
+                    )
+                    if neg_degraded:
+                        degraded = True
+                        degrade_reason = degrade_reason or neg_reason
+                    run_res = self._invoke_runner(
+                        runner,
+                        notify_recipe,
+                        params=seg_params,
+                        secret_profile=secret_profile,
+                        allow_default_secret_profile=allow_default_slot,
+                    )
+                    text_delivered = True
+                    delivered_bubbles += 1
+                    seg_ext_id = self._extract_external_message_id(run_res)
+                    if seg_ext_id:
+                        external_message_id = seg_ext_id
+                    seg_fmt, seg_deg, seg_reason = self._extract_render_telemetry(
+                        run_res,
+                        send_params=seg_params,
+                        negotiated_degraded=neg_degraded,
+                        negotiated_reason=neg_reason,
+                    )
+                    actual_render_format = seg_fmt
+                    degraded = degraded or seg_deg
+                    if seg_reason:
+                        degrade_reason = degrade_reason or seg_reason
+            elif has_text or has_card or has_inline_media:
                 send_params, neg_degraded, neg_reason = self._negotiate_formatting_params(
                     runner,
                     notify_recipe,
@@ -603,6 +663,52 @@ class TaskLifecycle:
                     len(attachments), len(sent_attachments), len(failed_attachments), channel,
                 )
 
+            # Chat Bubble Mode: interactive decision card ALWAYS anchors LAST (after bubbles & attachments)
+            if trailing_decision_anchor is not None:
+                dc_merged = (
+                    self._merge_reply_context(trailing_decision_anchor, reply_context)
+                    if reply_context
+                    else dict(trailing_decision_anchor)
+                )
+                dc_card = dc_merged.get("decision_card")
+                if isinstance(dc_card, dict) and not self._recipe_supports_decision_card(runner, notify_recipe):
+                    dc_merged = self._degrade_decision_card_to_text(dc_merged)
+                    degraded = True
+                    degrade_reason = degrade_reason or "recipe_missing_decision_card"
+                dc_res = self._invoke_runner(
+                    runner,
+                    notify_recipe,
+                    params=dc_merged,
+                    secret_profile=secret_profile,
+                    allow_default_secret_profile=allow_default_slot,
+                )
+                text_delivered = True
+                delivered_bubbles += 1
+                dc_ext_id = self._extract_external_message_id(dc_res)
+                if dc_ext_id:
+                    external_message_id = dc_ext_id
+                actual_render_format = "decision_card"
+                if isinstance(dc_card, dict) and dc_ext_id:
+                    proposal_id = str(
+                        dc_card.get("proposal_id") or dc_card.get("correlation_id") or ""
+                    ).strip()
+                    if proposal_id:
+                        try:
+                            from frago.decision_inbox.service import get_decision_inbox_service
+
+                            get_decision_inbox_service().bind_delivery_result(
+                                proposal_id,
+                                external_message_id=dc_ext_id,
+                                channel=channel,
+                                reply_context=reply_context if isinstance(reply_context, dict) else None,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "bind_delivery_result skipped/failed for %s",
+                                proposal_id,
+                                exc_info=True,
+                            )
+
             if failed_attachments:
                 parts = [
                     f"附件部分/全部投递失败（成功 {len(sent_attachments)} / 失败 {len(failed_attachments)}，"
@@ -634,6 +740,8 @@ class TaskLifecycle:
                 "actual_render_format": actual_render_format,
                 "degraded": degraded,
             }
+            if delivered_bubbles:
+                out["delivered_bubbles"] = delivered_bubbles
             if degrade_reason:
                 out["degrade_reason"] = degrade_reason
             if external_message_id:

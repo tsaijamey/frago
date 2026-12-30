@@ -39,6 +39,8 @@ FEISHU_DECISION_DOC_RECIPE = "feishu_decision_doc"
 FEISHU_DOC_SHARED_RECIPES = (FEISHU_GROUP_DOC_RECIPE, FEISHU_DECISION_DOC_RECIPE)
 
 VALID_WHITELIST_MODES = ("open", "whitelist_only")
+VALID_REPLY_STYLES = ("card", "chat")
+VALID_TENANT_TRUST_TIERS = ("unclassified", "owner_internal", "external_client")
 VALID_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 LOOKS_LIKE_PATH_RE = re.compile(r"^(/|~/|\.{1,2}/|[A-Za-z]:\\)")
 
@@ -361,6 +363,12 @@ class FeishuConsole(Recipe):
             raw_pid = str(ch.get("default_profile_id") or "").strip()
             bmeta = bot_meta_map.get(cname) if isinstance(bot_meta_map, dict) else None
             dname = str((bmeta or {}).get("display_name") or "").strip()
+            raw_tier = str(ch.get("tenant_trust_tier") or "unclassified").strip().lower()
+            if raw_tier not in VALID_TENANT_TRUST_TIERS:
+                raw_tier = "unclassified"
+            raw_style = str(ch.get("reply_style") or "").strip().lower()
+            explicit_style = raw_style if raw_style in VALID_REPLY_STYLES else ""
+            effective_style = explicit_style or ("chat" if raw_tier == "external_client" else "card")
             bots.append({
                 "channel_name": cname,
                 "display_name": dname,
@@ -370,6 +378,10 @@ class FeishuConsole(Recipe):
                 "default_employee_id": str(ch.get("default_employee_id") or "").strip(),
                 "default_agent_kernel": str(ch.get("default_agent_kernel") or "").strip() or "claude",
                 "default_profile_name": id_to_name.get(raw_pid, raw_pid),
+                "tenant_trust_tier": raw_tier,
+                "tenant_label": str(ch.get("tenant_label") or "").strip(),
+                "reply_style": explicit_style,
+                "effective_reply_style": effective_style,
                 "credentials_ready": bool(cred.get("ready")),
                 "app_id_configured": bool(cred.get("app_id_configured")),
                 "app_secret_configured": bool(cred.get("app_secret_configured")),
@@ -1070,6 +1082,22 @@ class FeishuConsole(Recipe):
         target_ch["default_employee_id"] = employee_id or None
         target_ch["default_agent_kernel"] = agent_type
         target_ch["default_profile_id"] = resolved_profile_id
+
+        if "tenant_trust_tier" in self.params:
+            raw_tier = str(self.params.get("tenant_trust_tier") or "").strip().lower() or "unclassified"
+            if raw_tier not in VALID_TENANT_TRUST_TIERS:
+                raise self.fail(f"tenant_trust_tier 格式无效：{raw_tier!r}（仅支持 unclassified / owner_internal / external_client）")
+            target_ch["tenant_trust_tier"] = raw_tier
+        if "tenant_label" in self.params:
+            target_ch["tenant_label"] = str(self.params.get("tenant_label") or "").strip() or None
+        if "reply_style" in self.params:
+            raw_style = str(self.params.get("reply_style") or "").strip().lower()
+            if not raw_style or raw_style == "auto":
+                target_ch["reply_style"] = None
+            elif raw_style in VALID_REPLY_STYLES:
+                target_ch["reply_style"] = raw_style
+            else:
+                raise self.fail(f"reply_style 格式无效：{raw_style!r}（仅支持 auto / card / chat）")
 
         top_enabled = bool(current.get("enabled", False)) or enabled
         put_code, put_body = self._hub_request(

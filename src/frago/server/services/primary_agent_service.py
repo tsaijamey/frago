@@ -655,7 +655,7 @@ class PrimaryAgentService:
                 bootstrap, _ = self._build_bootstrap_prompt(
                     thread_id=conv_key, create_reason="preheat"
                 )
-                parts = [build_pa_system_prompt(ch_name)]
+                parts = [build_pa_system_prompt(ch_name, reply_style=resolved.reply_style)]
                 if resolved.business_context_block:
                     parts.append(resolved.business_context_block)
                 parts.append(bootstrap)

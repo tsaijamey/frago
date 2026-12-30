@@ -142,6 +142,7 @@ class TaskIngestionChannel(BaseModel):
     secret_profile: str | None = None
     tenant_trust_tier: Literal["unclassified", "owner_internal", "external_client"] = "unclassified"
     tenant_label: str | None = None
+    reply_style: Literal["card", "chat"] | None = None
     bindings: list[ChannelSessionBinding] = Field(default_factory=list)
 
     @field_validator(
@@ -166,6 +167,16 @@ class TaskIngestionChannel(BaseModel):
             return "unclassified"
         s = str(v).strip().lower()
         return s or "unclassified"
+
+    @field_validator("reply_style", mode="before")
+    @classmethod
+    def _normalize_reply_style(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        if not s or s == "auto":
+            return None
+        return s
 
     @field_validator("default_agent_kernel")
     @classmethod

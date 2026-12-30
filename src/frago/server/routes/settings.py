@@ -1821,6 +1821,7 @@ class TaskIngestionChannelDTO(BaseModel):
     secret_profile: str | None = None
     tenant_trust_tier: str = "unclassified"
     tenant_label: str | None = None
+    reply_style: str | None = None
     bindings: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -1903,6 +1904,7 @@ async def put_task_ingestion(
         "secret_profile",
         "tenant_trust_tier",
         "tenant_label",
+        "reply_style",
         "bindings",
     )
 

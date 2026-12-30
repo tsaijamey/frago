@@ -276,8 +276,21 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
                     session_id=session_id,
                 )
 
-    from frago.server.services.channel_policy import get_channel_policy
+    import inspect
+    import os
+
+    from frago.server.services.channel_policy import (
+        get_channel_policy,
+        resolve_channel_reply_style,
+    )
     from frago.server.services.primary.outbound_formatter import format_outbound_reply
+
+    explicit_route_style = str(route.get("reply_style") or "").strip() or None
+    effective_reply_style = resolve_channel_reply_style(
+        channel,
+        employee_id=employee_id,
+        explicit_style=explicit_route_style,
+    )
 
     plan = await asyncio.to_thread(
         format_outbound_reply,
@@ -286,10 +299,12 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
         attachments=attachments,
         decision_card=outbound_card,
         reply_context=reply_context if isinstance(reply_context, dict) else None,
+        reply_style=effective_reply_style,
         is_fallback_session=is_fallback,
     )
 
-    capability = get_channel_policy(channel).capability
+    policy_bundle = get_channel_policy(channel)
+    capability = policy_bundle.capability
     supports_file_uri = bool(getattr(capability, "supports_file_uri", False))
     sanitized_text = _sanitize_external_payload_paths(
         str(plan.reply_params.get("text") or ""),
@@ -297,6 +312,22 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
     )
     if sanitized_text != str(plan.reply_params.get("text") or ""):
         plan.reply_params["text"] = sanitized_text
+
+    if plan.bubble_segments:
+        for seg in plan.bubble_segments:
+            seg_raw = str(seg.get("text") or "")
+            seg_san = _sanitize_external_payload_paths(
+                seg_raw, supports_file_uri=supports_file_uri
+            )
+            if seg_san != seg_raw:
+                seg["text"] = seg_san
+        guard_combined_text = "\n\n".join(
+            str(seg.get("text") or "")
+            for seg in plan.bubble_segments
+            if str(seg.get("text") or "")
+        ) or sanitized_text
+    else:
+        guard_combined_text = sanitized_text
 
     source_channel_id = str(
         route.get("source_channel_id")
@@ -312,7 +343,7 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
         _guard_reply_to_inbound_channel(
             channel_id=str(channel).strip(),
             inbound_message_id=effective_inbound_msg_id,
-            reply_payload=sanitized_text,
+            reply_payload=guard_combined_text,
             source_channel_id=source_channel_id,
             conv_key=(str(conv_key) if conv_key else None),
             is_fallback_session=is_fallback,
@@ -334,15 +365,39 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
             "error": str(guard_exc),
         }
 
+    deliver_kwargs: dict[str, Any] = {
+        "reply_context": reply_context,
+        "attachments": plan.attachments,
+        "task_id": task_id,
+        "msg_id": msg_id,
+    }
+    if plan.bubble_segments:
+        raw_delay = route.get("bubble_delay_seconds")
+        if raw_delay is not None:
+            bubble_delay = max(0.0, float(raw_delay))
+        elif os.environ.get("PYTEST_CURRENT_TEST"):
+            bubble_delay = 0.0
+        else:
+            bubble_delay = float(policy_bundle.format_policy.chat_bubble_default_delay_seconds)
+        try:
+            sig = inspect.signature(svc._lifecycle.deliver)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if has_varkw or "bubble_segments" in sig.parameters:
+                deliver_kwargs["bubble_segments"] = plan.bubble_segments
+            if has_varkw or "bubble_delay_seconds" in sig.parameters:
+                deliver_kwargs["bubble_delay_seconds"] = bubble_delay
+        except (TypeError, ValueError):
+            deliver_kwargs["bubble_segments"] = plan.bubble_segments
+            deliver_kwargs["bubble_delay_seconds"] = bubble_delay
+
     try:
         result = await asyncio.to_thread(
             svc._lifecycle.deliver,
             channel,
             plan.reply_params,
-            reply_context=reply_context,
-            attachments=plan.attachments,
-            task_id=task_id,
-            msg_id=msg_id,
+            **deliver_kwargs,
         )
     finally:
         plan.cleanup_staging()
@@ -385,6 +440,8 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
             "msg_id": msg_id or "",
             "channel": channel or "",
             "reply_text": reply_text_summary,
+            "reply_style": plan.reply_style,
+            "bubble_count": len(plan.bubble_segments) if plan.bubble_segments else 1,
             "requested_format": plan.requested_format,
             "actual_render_format": actual_render_format,
             "degraded": degraded_flag,

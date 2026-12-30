@@ -49,6 +49,7 @@ class ChannelConfig:
     secret_profile: str | None = None
     tenant_trust_tier: str = "unclassified"
     tenant_label: str | None = None
+    reply_style: str | None = None
     bindings: list[Any] = field(default_factory=list)
 
 

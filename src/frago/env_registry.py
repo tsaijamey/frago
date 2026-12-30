@@ -202,6 +202,7 @@ _SPECS: tuple[EnvVarSpec, ...] = (
     _id("FRAGO_CHANNEL", "frago.cli.propose_commands", "当前消息渠道归类标识（family，如 feishu）"),
     _id("FRAGO_CHANNEL_INSTANCE", "frago.server.services.routing.channel_route_resolver", "当前消息渠道具体实例标识（如 feishu 或 feishu:<app_id>）"),
     _id("FRAGO_TENANT_TRUST_TIER", "frago.channel_outbound_guard", "当前外部渠道租户信任分级（unclassified/owner_internal/external_client，Fail-Closed）"),
+    _id("FRAGO_REPLY_STYLE", "frago.server.services.routing.channel_route_resolver", "当前外部渠道生效回复风格（card 结构化卡片 | chat 对话气泡）"),
     _id("FRAGO_SURFACE", "frago.ontology.projectors", "当前交互入口平面（webui/cli/channel）"),
     _id("FRAGO_REPLY_CONTEXT_JSON", "frago.cli.propose_commands", "回复上下文 JSON 载荷"),
     _id("FRAGO_SCHEDULE_OWNER_EMPLOYEE_ID", "frago.server.services.schedule_executor", "定时任务归属员工 ID"),
