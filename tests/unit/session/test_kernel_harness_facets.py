@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from frago.session.adapters.kernel_adapters import (
     AgySessionAdapter,
     CodexSessionAdapter,
@@ -95,6 +97,28 @@ def test_agy_adapter_detects_busy_generating() -> None:
         verdict = adapter.probe_harness_idle("test-agy-sid", pane_text=busy_pane)
         assert verdict.is_busy is True
         assert verdict.is_terminal_idle is False
+
+
+def test_agy_idle_probe_needs_a_ready_pane_when_the_turn_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path))
+    adapter = AgySessionAdapter()
+    quiet = adapter.probe_harness_idle("missing", pane_text="○ Thought for 5m 18s")
+    assert not quiet.is_terminal_idle and not quiet.awaiting_input
+    ready = adapter.probe_harness_idle("missing", pane_text=">\n? for shortcuts")
+    assert ready.is_terminal_idle and ready.awaiting_input
+
+
+@pytest.mark.parametrize("pane", ["○ Thought for 5m 18s", ">\n? for shortcuts"])
+def test_agy_running_turn_is_busy_even_without_a_spinner(tmp_path, monkeypatch, pane):
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path))
+    sid = "e5dd2928-3b41-4096-9427-d56498f523d9"
+    logs = tmp_path / "brain" / sid / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript.jsonl").write_text(
+        '{"step_index":0,"type":"USER_INPUT","content":"Run tests"}\n', encoding="utf-8"
+    )
+    verdict = AgySessionAdapter().probe_harness_idle(sid, pane_text=pane)
+    assert verdict.is_busy and not verdict.is_terminal_idle and not verdict.awaiting_input
 
 
 def test_coreagent_adapter_idle_when_done() -> None:

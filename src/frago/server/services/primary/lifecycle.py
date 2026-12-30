@@ -242,6 +242,8 @@ async def evict_idle_sessions(svc: Any) -> None:
     now = datetime.now(UTC)
 
     def idle_age(session: Any) -> float | None:
+        if getattr(session, "_in_flight", False):
+            return None
         driver_type = getattr(getattr(session, "driver", None), "agent_type", None)
         if driver_type is None or driver_type == "claude":
             if not is_truly_idle(session, silence_s=silence):

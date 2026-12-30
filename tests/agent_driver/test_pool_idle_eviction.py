@@ -8,6 +8,10 @@ spec 20260625-webui-session-lifecycle-mediator / Phase 2。验证：
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
+import pytest
+
 from frago.agent_driver.pool import WarmSessionPool
 
 
@@ -18,6 +22,9 @@ class FakeSession:
         self.session_id = session_id
         self.cwd = "/tmp"
         self.closed = False
+        self.status = "idle"
+        self._in_flight = False
+        self.last_active_at = None
 
     def close(self) -> None:
         self.closed = True
@@ -73,3 +80,47 @@ def test_idle_eviction_coexists_with_count_lru():
 
     assert evicted == ["b"]
     assert pool.has("a") and pool.has("c") and not pool.has("b")
+
+
+@pytest.mark.parametrize("status", ["busy", "timed_out"])
+def test_stale_age_cannot_evict_a_busy_session(status):
+    session = FakeSession("s")
+    session.status = status
+    pool = _pool_with({"s": session})
+
+    assert pool.evict_idle(lambda _s: 700, timeout_s=600) == []
+    assert pool.has("s") and not session.closed
+
+
+@pytest.mark.parametrize("change", ["sending", "finished", "protected", "replaced"])
+def test_recheck_the_probed_session_before_closing(change):
+    original = FakeSession("s")
+    replacement = FakeSession("s")
+    pool = _pool_with({"s": original})
+
+    def probe(session):
+        if change == "sending":
+            session._in_flight = True
+        elif change == "finished":
+            session.last_active_at = datetime.now(UTC)
+        elif change == "protected":
+            pool._protected_until["s"] = float("inf")
+        else:
+            pool._sessions["s"] = replacement
+        return 700
+
+    assert pool.evict_idle(probe, timeout_s=600) == []
+    assert pool.has("s") and not original.closed and not replacement.closed
+
+
+def test_recovered_timeout_can_still_be_evicted():
+    session = FakeSession("s")
+    session.status = "timed_out"
+    pool = _pool_with({"s": session})
+
+    def confirmed_idle(s):
+        s.status = "idle"
+        return 700
+
+    assert pool.evict_idle(confirmed_idle, timeout_s=600) == ["s"]
+    assert session.closed
