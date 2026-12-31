@@ -280,6 +280,118 @@ def _status_from_ontology_state(state: str) -> SessionStatus:
     return mapping.get(str(state or "").strip().lower(), SessionStatus.RUNNING)
 
 
+#: 本体会话出身（`SessionOriginState`）→ 会话来源枚举的映射。两边是同构的一一对应；
+#: 认不出的出身按 `UNKNOWN` 读，绝不猜成某一家的。
+_SESSION_SOURCE_BY_ORIGIN: dict[str, SessionSource] = {
+    "terminal": SessionSource.TERMINAL,
+    "web": SessionSource.WEB,
+    "worker": SessionSource.WORKER,
+    "schedule": SessionSource.SCHEDULE,
+    "channel": SessionSource.CHANNEL,
+}
+
+
+def _session_source_from_origin(raw_origin: Any) -> SessionSource:
+    """本体会话出身 → 会话来源枚举。认不出的按 ``UNKNOWN``（老数据/判不出来）。"""
+    key = str(raw_origin or "").strip().lower()
+    return _SESSION_SOURCE_BY_ORIGIN.get(key, SessionSource.UNKNOWN)
+
+
+def _agent_type_from_kernel_name(raw: str) -> AgentType:
+    """内核名（本体 ``agent_kernel`` / 历史别名）→ ``AgentType``。"""
+    low = str(raw or "").strip().lower()
+    if low in {"claude", "claude-code"}:
+        return AgentType.CLAUDE
+    for member in AgentType:
+        if member.value == low:
+            return member
+    return AgentType.CLAUDE
+
+
+def _include_native_sessions() -> bool:
+    """清单是否合并「本体索引 + 原生转录视图」这一层（与 ``list_sessions`` 共用一口径）。"""
+    legacy_only = os.environ.get("FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY", "").strip() == "1"
+    custom_dir_env = (os.environ.get("FRAGO_SESSION_DIR") or "").strip()
+    return (not legacy_only) and (
+        not custom_dir_env
+        or os.environ.get("FRAGO_INCLUDE_NATIVE_IN_CUSTOM_DIR", "").strip() == "1"
+    )
+
+
+def _native_transcript_session_ids(agent_type: AgentType | None = None) -> set[str]:
+    """没进本体索引的原生转录编号集合（AGY WAL 摘要库 + CoreAgent JSONL）。
+
+    只读两家的清单，不解析正文；任何一家读不动就当它没会话，绝不让计数抛错。
+    """
+    ids: set[str] = set()
+    if agent_type in (None, AgentType.AGY):
+        with contextlib.suppress(Exception):
+            from frago.session import agy_store
+
+            for conv in agy_store.list_conversations():
+                if conv.conversation_id:
+                    ids.add(conv.conversation_id)
+    if agent_type in (None, AgentType.COREAGENT):
+        with contextlib.suppress(Exception):
+            from frago.session import coreagent_store
+
+            for path in coreagent_store.iter_session_files():
+                if path.stem:
+                    ids.add(path.stem)
+    return ids
+
+
+def _build_ontology_indexed_session(
+    sid: str,
+    onto_rec: Any,
+    *,
+    now: datetime,
+    onto_map: dict[str, Any],
+    live_tmux_ids: set[str] | None,
+    core_alive: dict[str, bool] | None,
+    probes: Any,
+) -> MonitoredSession:
+    """本体索引里的一条记录 → 一张会话卡（状态走同一套五态收口，不落盘回写）。"""
+    a_type = _agent_type_from_kernel_name(getattr(onto_rec, "agent_kernel", "claude"))
+    lc = str(getattr(onto_rec, "lifecycle_state", "completed") or "completed").lower()
+    rec_status = _status_from_ontology_state(lc)
+    raw_created = getattr(onto_rec, "created_at", None)
+    raw_updated = getattr(onto_rec, "updated_at", None)
+    created_ts = (
+        _epoch_from_number(raw_created)
+        or _epoch_from_iso(raw_created)
+        or now.timestamp()
+    )
+    updated_ts = (
+        _epoch_from_number(raw_updated)
+        or _epoch_from_iso(raw_updated)
+        or created_ts
+    )
+    candidate = MonitoredSession(
+        session_id=sid,
+        agent_type=a_type,
+        source=_session_source_from_origin(getattr(onto_rec, "origin", None)),
+        status=rec_status,
+        project_path=str(getattr(onto_rec, "cwd", "") or ""),
+        started_at=datetime.fromtimestamp(created_ts),
+        last_activity=datetime.fromtimestamp(updated_ts),
+        step_count=int(getattr(onto_rec, "step_count", 0) or 0),
+        tool_call_count=int(getattr(onto_rec, "tool_calls", 0) or 0),
+        source_file=str(getattr(onto_rec, "transcript_uri", "") or ""),
+        name=str(getattr(onto_rec, "prompt_head", "") or "")[:100] or None,
+    )
+    candidate.status = _reconcile_monitored_status(
+        candidate,
+        now,
+        onto_map=onto_map,
+        live_tmux_ids=live_tmux_ids,
+        core_alive=core_alive,
+        probes=probes,
+        persist_reconciliation=False,
+    )
+    return candidate
+
+
 def _activity_idle_seconds(last_activity: datetime, now: datetime) -> float:
     current = now
     activity = last_activity
@@ -1192,19 +1304,21 @@ def count_sessions(
     """
     base_dir = get_session_base_dir()
 
-    if not base_dir.exists():
-        return 0
-
     count = 0
+    counted_ids: set[str] = set()
 
-    # Determine agent directories to search
-    if agent_type:
-        agent_dirs = [base_dir / agent_type.value]
+    # Determine agent directories to search —— 归档目录整体不存在时不清零返回，
+    # 下方 Top-1 直读合并层（本体索引 + 原生转录视图）仍会把盘上的会话数出来。
+    if base_dir.exists():
+        if agent_type:
+            agent_dirs = [base_dir / agent_type.value]
+        else:
+            agent_dirs = [d for d in base_dir.iterdir() if d.is_dir()]
     else:
-        agent_dirs = [d for d in base_dir.iterdir() if d.is_dir()]
+        agent_dirs = []
 
     now = datetime.now()
-    onto_map = _load_ontology_index() if status else {}
+    onto_map = _load_ontology_index()
     live_tmux_ids = _live_tmux_session_ids() if status else None
     core_alive = _live_coreagent_states() if status else None
     probes = None
@@ -1236,6 +1350,7 @@ def count_sessions(
 
                 if not status:
                     count += 1
+                    counted_ids.add(entry.name)
                     continue
 
                 if running_cutoff is not None and mtime < running_cutoff:
@@ -1267,6 +1382,41 @@ def count_sessions(
                     continue
 
                 count += 1
+                counted_ids.add(entry.name)
+
+    if not _include_native_sessions():
+        return count
+
+    # 归档目录里没落地、只在本体索引里记着的会话（空归档目录 / 原生会话尚未镜像）
+    # 必须一并计入，否则「清单看得见、总数却少一场」两边对不上。
+    for sid, onto_rec in onto_map.items():
+        if sid in counted_ids:
+            continue
+        candidate = _build_ontology_indexed_session(
+            sid,
+            onto_rec,
+            now=now,
+            onto_map=onto_map,
+            live_tmux_ids=live_tmux_ids,
+            core_alive=core_alive,
+            probes=probes,
+        )
+        if agent_type is not None and candidate.agent_type != agent_type:
+            continue
+        if status is not None and candidate.status != status:
+            continue
+        counted_ids.add(sid)
+        count += 1
+
+    # 本体索引也没收下的原生转录（CoreAgent / AGY）按编号去重补计入。
+    # 只在不带状态筛选时补：带状态筛选要逐份读原文判生死，代价太高，交回
+    # `list_sessions` 的实时视图去判。
+    if status is None:
+        for sid in _native_transcript_session_ids(agent_type):
+            if sid in counted_ids:
+                continue
+            counted_ids.add(sid)
+            count += 1
 
     return count
 
@@ -1289,17 +1439,19 @@ def list_sessions(
     """
     base_dir = get_session_base_dir()
 
-    if not base_dir.exists():
-        return []
-
     if limit <= 0:
         return []
 
     # Determine agent directories to search
-    if agent_type:
-        agent_dirs = [base_dir / agent_type.value]
+    # 归档目录整体不存在（全新机器、从未同步过归档）时不早退：下方 Top-1 直读合并层
+    # （本体索引 + 原生转录视图）照样能把盘上的会话列出来。
+    if base_dir.exists():
+        if agent_type:
+            agent_dirs = [base_dir / agent_type.value]
+        else:
+            agent_dirs = [d for d in base_dir.iterdir() if d.is_dir()]
     else:
-        agent_dirs = [d for d in base_dir.iterdir() if d.is_dir()]
+        agent_dirs = []
 
     now = datetime.now()
     onto_map = _load_ontology_index()
@@ -1445,76 +1597,36 @@ def list_sessions(
     # Top-1 实时读层归一化（PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）：
     # 合并 session-ontology.db 主索引 + 轻量原生视图（agy WAL 摘要库 / coreagent / claude / codex / opencode）
     # 与 ~/.frago/sessions/ 冷档案，按 session_id 去重；设 FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY=1 可秒级回滚。
-    legacy_only = os.environ.get("FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY", "").strip() == "1"
-    custom_dir_env = (os.environ.get("FRAGO_SESSION_DIR") or "").strip()
-    include_native = (not legacy_only) and (
-        not custom_dir_env or os.environ.get("FRAGO_INCLUDE_NATIVE_IN_CUSTOM_DIR", "").strip() == "1"
-    )
+    include_native = _include_native_sessions()
     if include_native:
         merged_by_id: dict[str, MonitoredSession] = {s.session_id: s for s in sessions}
-
-        def _agent_type_from_str(raw: str) -> AgentType:
-            low = str(raw or "").strip().lower()
-            if low in {"claude", "claude-code"}:
-                return AgentType.CLAUDE
-            for member in AgentType:
-                if member.value == low:
-                    return member
-            return AgentType.CLAUDE
 
         # 1) 合并 session-ontology.db 主索引记录（零扫盘）
         for sid, onto_rec in onto_map.items():
             if sid in merged_by_id:
                 continue
-            a_type = _agent_type_from_str(getattr(onto_rec, "agent_kernel", "claude"))
-            if agent_type is not None and a_type != agent_type:
-                continue
-            lc = str(getattr(onto_rec, "lifecycle_state", "completed") or "completed").lower()
-            rec_status = _status_from_ontology_state(lc)
-            raw_created = getattr(onto_rec, "created_at", None)
-            raw_updated = getattr(onto_rec, "updated_at", None)
-            created_ts = (
-                _epoch_from_number(raw_created)
-                or _epoch_from_iso(raw_created)
-                or now.timestamp()
-            )
-            updated_ts = (
-                _epoch_from_number(raw_updated)
-                or _epoch_from_iso(raw_updated)
-                or created_ts
-            )
-            candidate = MonitoredSession(
-                session_id=sid,
-                agent_type=a_type,
-                source=SessionSource.DIRECT,
-                status=rec_status,
-                project_path=str(getattr(onto_rec, "cwd", "") or ""),
-                started_at=datetime.fromtimestamp(created_ts),
-                last_activity=datetime.fromtimestamp(updated_ts),
-                step_count=int(getattr(onto_rec, "step_count", 0) or 0),
-                tool_call_count=int(getattr(onto_rec, "tool_calls", 0) or 0),
-                source_file=str(getattr(onto_rec, "transcript_uri", "") or ""),
-                name=str(getattr(onto_rec, "prompt_head", "") or "")[:100] or None,
-            )
-            candidate.status = _reconcile_monitored_status(
-                candidate,
-                now,
+            candidate = _build_ontology_indexed_session(
+                sid,
+                onto_rec,
+                now=now,
                 onto_map=onto_map,
                 live_tmux_ids=live_tmux_ids,
                 core_alive=core_alive,
                 probes=probes,
-                persist_reconciliation=False,
             )
+            if agent_type is not None and candidate.agent_type != agent_type:
+                continue
             if status is not None and candidate.status != status:
                 continue
             merged_by_id[sid] = candidate
 
-        # 2) 轻量原生视图兜底（agy WAL conversation_summaries.db / coreagent / record_reader）
+        # 2) 轻量原生视图兜底（agy WAL conversation_summaries.db / coreagent 原生转录）
+        native_limit = max(limit * 3, 50)
         with contextlib.suppress(Exception):
             from frago.session import agy_store
 
             if agent_type in (None, AgentType.AGY):
-                for conv in agy_store.list_conversations()[: max(limit * 3, 50)]:
+                for conv in agy_store.list_conversations()[:native_limit]:
                     cid = conv.conversation_id
                     if not cid or cid in merged_by_id:
                         continue
@@ -1527,7 +1639,7 @@ def list_sessions(
                     merged_by_id[cid] = MonitoredSession(
                         session_id=cid,
                         agent_type=AgentType.AGY,
-                        source=SessionSource.DIRECT,
+                        source=SessionSource.UNKNOWN,
                         status=cand_status,
                         project_path=str(conv.workspace or ""),
                         started_at=datetime.fromtimestamp(mod_ts),
@@ -1536,6 +1648,46 @@ def list_sessions(
                         tool_call_count=0,
                         name=str(conv.title or conv.preview or "")[:100] or None,
                     )
+
+        # 3) CoreAgent 原生转录兜底：还没镜像进本体索引的 core_*.jsonl 也要出现在清单里
+        with contextlib.suppress(Exception):
+            from frago.session import coreagent_store
+
+            if agent_type in (None, AgentType.COREAGENT):
+                for rec_path in coreagent_store.iter_session_files()[:native_limit]:
+                    cid = rec_path.stem
+                    if not cid or cid in merged_by_id:
+                        continue
+                    stats = coreagent_store.inspect_session_file(rec_path, now=now)
+                    if stats is None:
+                        continue
+                    fallback_dt = stats.last_activity or stats.started_at or now
+                    candidate = MonitoredSession(
+                        session_id=cid,
+                        agent_type=AgentType.COREAGENT,
+                        source=SessionSource.UNKNOWN,
+                        status=stats.status,
+                        project_path=stats.project_path,
+                        started_at=stats.started_at or fallback_dt,
+                        last_activity=fallback_dt,
+                        ended_at=stats.ended_at,
+                        step_count=stats.step_count,
+                        tool_call_count=stats.tool_call_count,
+                        source_file=str(rec_path),
+                        name=stats.name,
+                    )
+                    candidate.status = _reconcile_monitored_status(
+                        candidate,
+                        now,
+                        onto_map=onto_map,
+                        live_tmux_ids=live_tmux_ids,
+                        core_alive=core_alive,
+                        probes=probes,
+                        persist_reconciliation=False,
+                    )
+                    if status is not None and candidate.status != status:
+                        continue
+                    merged_by_id[cid] = candidate
 
         sessions = sorted(
             merged_by_id.values(),

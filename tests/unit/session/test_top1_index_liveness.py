@@ -698,3 +698,145 @@ def test_employee_sessions_and_system_status_contract_alignment(
     assert "server_boot_id" in status["session_index_sync"]
     assert "sync_rev" in status["session_index_sync"]
 
+
+
+# ---------------------------------------------------------------------------
+# 7. 会话清单索引缝隙回归（#229 / #205 / B-01B Top-1）
+# ---------------------------------------------------------------------------
+
+
+def _patch_session_sources(monkeypatch: pytest.MonkeyPatch, onto_records: dict[str, Any]) -> None:
+    """把会话清单的外部信号换成本地桩：不碰宿主机 tmux / 本体库 / 原生会话。"""
+    from frago.session import storage
+
+    monkeypatch.setattr(storage, "_load_ontology_index", lambda: dict(onto_records))
+    monkeypatch.setattr(storage, "_live_tmux_session_ids", lambda: set())
+    monkeypatch.setattr(storage, "_live_coreagent_states", lambda: {})
+    monkeypatch.setattr(
+        "frago.session.service.collect_live_runtime_probes",
+        lambda **_kw: SimpleNamespace(
+            live_drive_pids=set(),
+            live_drive_tmux={},
+            live_core_markers=set(),
+            live_dispatch_targets=set(),
+            live_dispatch_callers=set(),
+            latest_dispatch_by_target={},
+        ),
+    )
+
+
+def _onto_rec(sid: str, **kw: Any) -> SimpleNamespace:
+    base: dict[str, Any] = {
+        "session_id": sid,
+        "agent_kernel": "agy",
+        "origin": "web",
+        "lifecycle_state": "completed",
+        "created_at": int(time.time()) - 3600,
+        "updated_at": int(time.time()) - 3600,
+        "cwd": "/tmp/proj",
+        "step_count": 4,
+        "tool_calls": 2,
+        "transcript_uri": "",
+        "prompt_head": "未镜像会话",
+        "turn_seq": 0,
+    }
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_list_sessions_survives_missing_archive_dir_and_reads_ontology_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_home: Path
+) -> None:
+    """场景 ①：`~/.frago/sessions/` 整个不存在时清单照样出得来（本体索引直读）。"""
+    from frago.session import storage
+
+    missing_dir = tmp_path / "no-archive-sessions"
+    monkeypatch.setenv("FRAGO_SESSION_DIR", str(missing_dir))
+    monkeypatch.setenv("FRAGO_INCLUDE_NATIVE_IN_CUSTOM_DIR", "1")
+    monkeypatch.delenv("FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY", raising=False)
+    _patch_session_sources(
+        monkeypatch,
+        {"sess-unmirrored": _onto_rec("sess-unmirrored", origin="worker")},
+    )
+
+    assert not missing_dir.exists()
+    sessions = storage.list_sessions(limit=50)
+    hit = next((s for s in sessions if s.session_id == "sess-unmirrored"), None)
+    assert hit is not None
+    assert hit.agent_type.value == "agy"
+    # 出身映射到合法来源枚举（旧代码此处引用不存在的 SessionSource.DIRECT 直接崩）
+    assert hit.source.value == "worker"
+    assert storage.count_sessions() == 1
+
+
+def test_list_sessions_includes_unmirrored_coreagent_native_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_home: Path
+) -> None:
+    """场景 ②：未镜像进本体索引、档案目录也没有的原生 CoreAgent 转录，清单照样列得出。"""
+    from frago.session import coreagent_store, storage
+    from frago.session.models import AgentType, SessionStatus
+
+    monkeypatch.setenv("FRAGO_SESSION_DIR", str(tmp_path / "empty-archive"))
+    monkeypatch.setenv("FRAGO_INCLUDE_NATIVE_IN_CUSTOM_DIR", "1")
+    monkeypatch.delenv("FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY", raising=False)
+    _patch_session_sources(monkeypatch, {})
+
+    sid = "core_native_only_01"
+    rec_dir = coreagent_store.sessions_root() / "-tmp-work"
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps({
+            "type": "user",
+            "cwd": "/tmp/work",
+            "timestamp": "2026-11-05T15:00:00.000Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "原生未镜像会话"}]},
+        }, ensure_ascii=False),
+        json.dumps({
+            "type": "assistant",
+            "cwd": "/tmp/work",
+            "timestamp": "2026-11-05T15:00:05.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "完成"}]},
+        }, ensure_ascii=False),
+        json.dumps({
+            "type": "system",
+            "subtype": "turn_duration",
+            "cwd": "/tmp/work",
+            "timestamp": "2026-11-05T15:00:05.100Z",
+            "durationMs": 5100,
+            "finished": True,
+        }, ensure_ascii=False),
+    ]
+    (rec_dir / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    sessions = storage.list_sessions(agent_type=AgentType.COREAGENT, limit=50)
+    hit = next((s for s in sessions if s.session_id == sid), None)
+    assert hit is not None
+    assert hit.agent_type is AgentType.COREAGENT
+    assert hit.status is SessionStatus.COMPLETED
+    assert storage.count_sessions(agent_type=AgentType.COREAGENT) >= 1
+
+
+def test_count_and_list_agree_on_unmirrored_ontology_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_home: Path
+) -> None:
+    """场景 ③：陈列目录空、本体索引有记录时，清单与总数都不崩且不漏列。"""
+    from frago.session import storage
+    from frago.session.models import AgentType
+
+    archive = tmp_path / "sessions"
+    archive.mkdir()
+    monkeypatch.setenv("FRAGO_SESSION_DIR", str(archive))
+    monkeypatch.setenv("FRAGO_INCLUDE_NATIVE_IN_CUSTOM_DIR", "1")
+    monkeypatch.delenv("FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY", raising=False)
+    _patch_session_sources(
+        monkeypatch,
+        {
+            "sess-a": _onto_rec("sess-a"),
+            "sess-b": _onto_rec("sess-b", agent_kernel="coreagent", origin="schedule"),
+        },
+    )
+
+    sessions = storage.list_sessions(limit=50)
+    assert {s.session_id for s in sessions} == {"sess-a", "sess-b"}
+    assert storage.count_sessions() == 2
+    assert storage.count_sessions(agent_type=AgentType.COREAGENT) == 1
