@@ -1286,16 +1286,100 @@ def bump_caller_dispatch_rev(caller_session_id: str) -> int:
         return next_rev
 
 
+#: 跨进程搬运「落盘被脱敏掉的真凭据」的短命通道名（#183）。
+#: 值只经子进程环境（内存）传一次，绝不落盘；被消费后立刻从当前进程环境弹出，不传给孙进程。
+DISPATCH_ENV_HANDOFF_ENV = "FRAGO_DISPATCH_ENV_HANDOFF"
+
+#: 主服务事件循环托管路径的内存交接槽（job_id → 真实 env 条目）。进程重启即失效：
+#: 宁可让那一单拿不到凭据而失败，也绝不把真凭据写进磁盘。
+_ENV_HANDOFF_STASH: dict[str, list[str]] = {}
+_ENV_HANDOFF_STASH_MAX = 64
+
+
+def _redact_env_entries_for_disk(env_list: list[str] | None) -> list[str]:
+    """落盘前对 ``env_list`` 逐条做高置信度脱敏（没命中凭据形状的变量原样保留）。"""
+    if not env_list:
+        return []
+    from frago.security.redaction import redact_string
+
+    return [redact_string(str(item)) for item in env_list]
+
+
+def _secret_env_entries(env_list: list[str] | None) -> list[str]:
+    """挑出会被脱敏器改写（即携带高置信凭据）的 ``env_list`` 条目。"""
+    if not env_list:
+        return []
+    from frago.security.redaction import redact_text
+
+    out: list[str] = []
+    for item in env_list:
+        text = str(item)
+        _redacted, hits, _cats = redact_text(text)
+        if hits:
+            out.append(text)
+    return out
+
+
+def register_dispatch_env_handoff(job_id: str, entries: list[str] | None) -> None:
+    """登记某一单的真凭据 env 条目（只驻内存，供同机执行时还原落盘占位）。"""
+    clean_id = str(job_id or "").strip()
+    clean_entries = [str(e) for e in (entries or []) if isinstance(e, str) and "=" in e]
+    if not clean_id or not clean_entries:
+        return
+    if len(_ENV_HANDOFF_STASH) >= _ENV_HANDOFF_STASH_MAX and clean_id not in _ENV_HANDOFF_STASH:
+        for stale in list(_ENV_HANDOFF_STASH)[: len(_ENV_HANDOFF_STASH) - _ENV_HANDOFF_STASH_MAX + 1]:
+            _ENV_HANDOFF_STASH.pop(stale, None)
+    _ENV_HANDOFF_STASH[clean_id] = clean_entries
+
+
+def hydrate_dispatch_job_env(job: AsyncDispatchJob) -> int:
+    """把任务单里被脱敏成占位的 env 条目还原成真值，返回还原条数。
+
+    还原不到（跨进程交接已失效）就保持占位原样——绝不让占位串冒充凭据混进子进程。
+    """
+    entries = _ENV_HANDOFF_STASH.pop(str(getattr(job, "job_id", "") or "").strip(), None)
+    if not entries or not job.env_list:
+        return 0
+    real: dict[str, str] = {}
+    for item in entries:
+        key, sep, value = item.partition("=")
+        if sep and key:
+            real[key] = value
+    restored = 0
+    hydrated: list[str] = []
+    for item in job.env_list:
+        text = str(item)
+        key, sep, _value = text.partition("=")
+        if sep and "[REDACTED:" in text and key in real:
+            hydrated.append(f"{key}={real[key]}")
+            restored += 1
+            continue
+        hydrated.append(text)
+    if restored:
+        job.env_list = hydrated
+    return restored
+
+
 def save_dispatch_job(job: AsyncDispatchJob) -> Path:
-    """持久化异步派发任务单（fsync 原子写盘、更新活跃索引与水标并写通内存快照）。"""
+    """持久化异步派发任务单（fsync 原子写盘、更新活跃索引与水标并写通内存快照）。
+
+    ``env_list`` 与失败详情落盘前一律过高置信脱敏（#183）：内存里的 ``job`` 保持真值不清洗，
+    同机同进程执行不受影响；真值跨进程只走短命环境通道，不落盘。
+    """
     job.updated_at = _utc_now()
     path = dispatch_store_dir() / f"{job.job_id}.json"
     before_dir_mtime_ns: int | None = None
     with contextlib.suppress(OSError):
         before_dir_mtime_ns = os.stat(path.parent).st_mtime_ns
+    payload = job.to_dict()
+    payload["env_list"] = _redact_env_entries_for_disk(payload.get("env_list"))
+    if payload.get("error"):
+        from frago.security.redaction import redact_string
+
+        payload["error"] = redact_string(str(payload["error"]))
     atomic_write_text(
         path,
-        json.dumps(job.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         save_lkg=False,
     )
     after_dir_mtime_ns: int | None = None
@@ -5114,6 +5198,7 @@ def _evaluate_background_dispatch_admission(
 
 def execute_dispatch_turn_in_process(job: AsyncDispatchJob) -> tuple[int, str, str]:
     """在主服务事件循环线程池内执行单轮目标回合（严禁修改全局 ``os.environ``，保证多线程并发安全）。"""
+    hydrate_dispatch_job_env(job)
     if job.kind == "clone":
         return _execute_clone_job(job)
     if job.kind == "employee":
@@ -5130,6 +5215,8 @@ def _try_handoff_to_server_event_loop(job_path: Path) -> bool:
     job = load_dispatch_job(job_path)
     if job is None:
         return False
+    # 同机托管的任一分支都可能读到落盘后已被脱敏的 env_list，先把真值留在进程内存交接槽里。
+    register_dispatch_env_handoff(job.job_id, _secret_env_entries(job.env_list))
 
     # 1. 同进程内主服务事件循环正在运行：直接投递协程（0 子进程、0 网络开销）
     with contextlib.suppress(Exception):
@@ -5158,6 +5245,8 @@ def _try_handoff_to_server_event_loop(job_path: Path) -> bool:
             {
                 "job_id": job.job_id,
                 "run_in_server_loop": True,
+                # 真凭据只在本机回环内存里转交一次，由服务端事件循环执行前还原（不落盘，#183）。
+                "env_handoff": _secret_env_entries(job.env_list),
             },
             ensure_ascii=False,
         ).encode("utf-8")
@@ -5203,6 +5292,11 @@ def _spawn_detached_watcher(
         target_employee_id=target_employee_id,
         clone_depth=clone_depth,
     )
+    # 落盘的 env_list 已脱敏，真凭据只经这个短命环境通道交给子进程，消费后即弹出（#183）。
+    source_job = load_dispatch_job(job_path)
+    handoff_entries = _secret_env_entries(getattr(source_job, "env_list", None))
+    if handoff_entries:
+        child_env[DISPATCH_ENV_HANDOFF_ENV] = json.dumps(handoff_entries, ensure_ascii=False)
     log_file = dispatch_logs_dir() / f"{job_path.stem}.log"
     with open(log_file, "a", encoding="utf-8") as log_fp:
         popen_kwargs: dict[str, Any] = {
@@ -5918,6 +6012,10 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         exc_detail = ""
         try:
             real_sid, turn_status, answer_text = fn(job.agent, job.prompt, **kwargs)
+        except PermissionError:
+            # 确定性权限异常：重试一次还是同一个结果，直接快败，
+            # 不进 agy 空退兜底、不套误导文案（#186 缺陷 2）。
+            raise
         except Exception as exc:
             if not is_agy or (attempt > 0 and retries_done == 0):
                 raise
@@ -6128,6 +6226,9 @@ def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         exc_detail = ""
         try:
             real_sid, turn_status, answer_text = fn(job.agent, job.prompt, **kwargs)
+        except PermissionError:
+            # 确定性权限异常：直接快败，不重试、不套 agy 空退文案（#186）。
+            raise
         except Exception as exc:
             if not is_agy or (attempt > 0 and retries_done == 0):
                 raise
@@ -6303,6 +6404,9 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         exc_detail = ""
         try:
             real_sid, turn_status, answer_text = fn(job.prompt, **worker_kwargs)
+        except PermissionError:
+            # 确定性权限异常：直接快败，不重试、不套 agy 空退文案（#186）。
+            raise
         except Exception as exc:
             if not is_agy or (attempt > 0 and retries_done == 0):
                 raise
@@ -6519,6 +6623,7 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
     job = load_dispatch_job(job_path)
     if job is None:
         return None
+    hydrate_dispatch_job_env(job)
 
     superseded, sup_by = is_job_superseded(job)
     if superseded:
@@ -8139,6 +8244,43 @@ register_hot_cache(
 )
 
 
+class _RedactingLogStream:
+    """把写进 watcher 日志的文本按高置信脱敏规则改写后再落盘（#183）。"""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, data: Any) -> Any:
+        text = data if isinstance(data, str) else str(data)
+        try:
+            from frago.security.redaction import redact_string
+
+            text = redact_string(text)
+        except Exception:  # noqa: BLE001
+            pass
+        return self._stream.write(text)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        with contextlib.suppress(Exception):
+            self._stream.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _install_redacting_watcher_logs() -> None:
+    """离线 watcher 子进程：stdout/stderr 一律先脱敏再进日志文件。"""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None or isinstance(stream, _RedactingLogStream):
+            continue
+        setattr(sys, name, _RedactingLogStream(stream))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(argv if argv is not None else sys.argv[1:])
     job_file: str | None = None
@@ -8151,6 +8293,14 @@ def main(argv: list[str] | None = None) -> int:
             i += 1
     if not job_file:
         return 2
+    _install_redacting_watcher_logs()
+    # 父进程交来的真凭据条目只在本进程内存里还原，读完立刻从环境弹出，不再传给孙进程。
+    handoff_blob = os.environ.pop(DISPATCH_ENV_HANDOFF_ENV, "").strip()
+    if handoff_blob:
+        with contextlib.suppress(ValueError, TypeError):
+            handoff_entries = json.loads(handoff_blob)
+            if isinstance(handoff_entries, list):
+                register_dispatch_env_handoff(Path(job_file).stem, handoff_entries)
     job = execute_dispatch_job(Path(job_file))
     return 0 if job is not None else 1
 

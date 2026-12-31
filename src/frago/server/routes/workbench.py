@@ -5831,6 +5831,8 @@ class DispatchNotifyRequest(BaseModel):
     job_id: str | None = None
     dispatch_rev: int | None = None
     run_in_server_loop: bool = False
+    # 落盘已脱敏的真凭据 env 条目，由发起进程经本机回环内存交一次（#183，绝不落盘）。
+    env_handoff: list[str] | None = None
 
 
 @router.post("/workbench/sessions/{sid}/dispatches/notify")
@@ -5849,6 +5851,8 @@ async def notify_workbench_session_dispatches(
     )
     job_id = body.job_id if body is not None else None
     hosted_in_server_loop = False
+    if body is not None and job_id and body.env_handoff:
+        async_dispatch.register_dispatch_env_handoff(job_id, body.env_handoff)
     if (
         body is not None
         and body.run_in_server_loop
