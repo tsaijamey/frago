@@ -607,6 +607,12 @@ _BG_POLL_ONLY_RECORD_TYPES = frozenset(
         "GREP_SEARCH",
         "FIND_BY_NAME",
         "LIST_DIR",
+        # agy 把**所有**同步工具调用的返回都落成 `type: "GENERIC"`（收尾工具也是）。
+        # 回执上的工具名只出现在上一条 PLANNER_RESPONSE 的 tool_calls 里，这一条
+        # 记录本身不带名字——所以它不能单独算「模型又推进了一步」，否则 5 个只读/查询类
+        # 工具的同步回执会把形态 B 误判成形态 A，60s 就抢跑收敛。
+        # 是否真的推进由 planner 那条按工具名（_BG_POLL_ONLY_TOOLS）判。
+        "GENERIC",
     }
 )
 

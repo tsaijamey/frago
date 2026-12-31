@@ -97,7 +97,7 @@ def _form_a_records(sid: str = SID, tid: str = "task-2198") -> list[dict]:
             "step_index": 3,
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
-            "tool_calls": [{"id": "c2", "name": "read_file", "args": {"Path": "/tmp/payload.json"}}],
+            "tool_calls": [{"id": "c2", "name": "write_file", "args": {"Path": "/tmp/payload.json"}}],
         },
         {
             "step_index": 4,
@@ -256,6 +256,69 @@ def test_form_b_pure_transition_does_not_preempt_at_120s_or_300s_converges_at_60
     assert v600.done is True
     assert v600.stop_reason == "stale_bg_idle_complete"
     assert v600.stale_bg_converged is True
+
+
+@pytest.mark.parametrize(
+    "poll_tool",
+    ["manage_task", "command_status", "schedule", "update_steps", "read_file"],
+)
+def test_poll_tool_generic_done_receipt_never_triggers_60s_form_a(
+    isolated_agy: Path, monkeypatch: pytest.MonkeyPatch, poll_tool: str
+) -> None:
+    """5 个只读/查询类工具的同步回执（agy 一律落成 ``type=GENERIC, status=DONE``）
+    不得把形态 B 误判成形态 A——否则 60s 就抢跑收敛、把还在等的轮次判死。
+    """
+    t0 = 50_000.0
+    records = [
+        {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>查后台任务状态</USER_REQUEST>"},
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"id": "c1", "name": "run_command", "args": {"CommandLine": "pytest -q"}}],
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {SID}/task-500\n",
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"id": "c2", "name": poll_tool, "args": {}}],
+        },
+        {
+            "step_index": 4,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "tool result payload",
+        },
+        {
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "后台任务仍在跑，完成后我再汇总。",
+        },
+    ]
+    _write_transcript(isolated_agy, SID, records, mtime=t0)
+    _write_task_log(isolated_agy, SID, "task-500", "running\n", mtime=t0)
+    adapter = get_kernel_session_adapter("agy")
+
+    # 120s 远超形态 A 的 60s，仍旧不得收敛（只读回执不算推进）
+    monkeypatch.setattr(agy_store.time, "time", lambda: t0 + 120.0)
+    v120 = adapter.probe_turn_completion(SID, pane_text=READY_PANE)
+    assert v120.done is False, f"{poll_tool} generic DONE receipt must not converge at 120s"
+    assert v120.pending_bg_tasks is True
+
+    # 满 600s 双静默后才按形态 B 兜底收敛
+    monkeypatch.setattr(agy_store.time, "time", lambda: t0 + 601.0)
+    v601 = adapter.probe_turn_completion(SID, pane_text=READY_PANE)
+    assert v601.done is True
+    assert v601.stop_reason == "stale_bg_idle_complete"
 
 
 def test_five_callers_share_single_adapter_truth_without_tmux_subprocess(
