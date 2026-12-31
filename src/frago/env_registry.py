@@ -183,6 +183,12 @@ _SPECS: tuple[EnvVarSpec, ...] = (
     _id("FRAGO_EMPLOYEE_ID", "frago.employee.service", "当前会话绑定的数字员工 ID"),
     _id("FRAGO_EMPLOYEE_ROLE_TYPE", "frago.employee.service", "当前员工角色类型（execution/management）"),
     _id("FRAGO_ASYNC_DISPATCH_CHILD", "frago.session.async_dispatch", "异步派发子进程标识"),
+    _id(
+        "FRAGO_DISPATCH_ENV_HANDOFF",
+        "frago.session.async_dispatch",
+        "离线派发 watcher 子进程一次性搬运落盘被脱敏的真凭据 env 条目（消费后即弹出，绝不落盘）",
+        session_identity=False,
+    ),
     _id("FRAGO_AGENT_ROLE", "frago.agent_driver.tmux_session", "当前会话代理角色（employee/employee_clone/worker）"),
     _id("FRAGO_CLI_AGENT", "frago.session.self_id", "显式声明当前命令所属 CLI 内核以收窄身份采信"),
     _id("ANTIGRAVITY_AGENT", "frago.session.self_id", "Antigravity CLI 隐式运行标识", kernel="agy"),
