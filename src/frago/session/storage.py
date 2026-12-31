@@ -16,8 +16,10 @@ import os
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from frago.session.models import (
@@ -1177,6 +1179,54 @@ def read_steps_paginated(
     }
 
 
+def _iter_session_candidates(
+    agent_type: AgentType | None,
+) -> Iterator[tuple[float, Path, Path | None]]:
+    """Yield mirrored sessions and native-only CoreAgent transcripts.
+
+    A native transcript is only a fallback when its session has no nonempty
+    mirror or metadata. The third field is its source path, not a new directory
+    or another backup to write. Both list and count use the same inventory.
+    """
+    base_dir = get_session_base_dir()
+    if agent_type is not None:
+        agent_dirs = [base_dir / agent_type.value]
+    else:
+        agent_dirs = [d for d in base_dir.iterdir() if d.is_dir()] if base_dir.is_dir() else []
+
+    native_fallback = agent_type in (None, AgentType.COREAGENT)
+    mirrored_core_ids: set[str] = set()
+    for agent_dir in agent_dirs:
+        if not agent_dir.is_dir():
+            continue
+        with os.scandir(agent_dir) as entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                mtime = _session_mtime(entry.path)
+                if mtime is None:
+                    continue
+                if native_fallback and agent_dir.name == AgentType.COREAGENT.value:
+                    mirrored_core_ids.add(entry.name)
+                yield mtime, Path(entry.path), None
+
+    if native_fallback:
+        from frago.session import coreagent_store
+
+        for source in coreagent_store.iter_session_files():
+            session_id = source.stem
+            if session_id in mirrored_core_ids:
+                continue
+            try:
+                stat = source.stat()
+            except OSError:
+                continue
+            if not S_ISREG(stat.st_mode) or stat.st_size == 0:
+                continue
+            mirrored_core_ids.add(session_id)
+            yield stat.st_mtime, base_dir / AgentType.COREAGENT.value / session_id, source
+
+
 def count_sessions(
     agent_type: AgentType | None = None,
     status: SessionStatus | None = None,
@@ -1190,18 +1240,7 @@ def count_sessions(
     Returns:
         Session count
     """
-    base_dir = get_session_base_dir()
-
-    if not base_dir.exists():
-        return 0
-
     count = 0
-
-    # Determine agent directories to search
-    if agent_type:
-        agent_dirs = [base_dir / agent_type.value]
-    else:
-        agent_dirs = [d for d in base_dir.iterdir() if d.is_dir()]
 
     now = datetime.now()
     onto_map = _load_ontology_index() if status else {}
@@ -1222,51 +1261,42 @@ def count_sessions(
         if status == SessionStatus.RUNNING
         else None
     )
-    for agent_dir in agent_dirs:
-        if not agent_dir.is_dir():
+    for mtime, session_dir, native_path in _iter_session_candidates(agent_type):
+        if not status:
+            count += 1
             continue
 
-        with os.scandir(agent_dir) as entries:
-            for entry in entries:
-                if not entry.is_dir():
-                    continue
-                mtime = _session_mtime(entry.path)
-                if mtime is None:
-                    continue
+        if running_cutoff is not None and mtime < running_cutoff:
+            continue
 
-                if not status:
-                    count += 1
-                    continue
+        effective_filter = None if session_dir.name in onto_map else status
+        if native_path is not None:
+            session = _derive_session_from_raw(
+                session_dir,
+                AgentType.COREAGENT,
+                native_path,
+                now,
+                status_filter=effective_filter,
+                onto_rec=onto_map.get(session_dir.name),
+            )
+        else:
+            session = _load_session_from_dir(session_dir, now, status_filter=effective_filter)
+        if session is None:
+            continue
+        # 状态判据必须与 list_sessions 同一套，走 SessionOntologyService 五态收口。
+        session_status = _reconcile_monitored_status(
+            session,
+            now,
+            onto_map=onto_map,
+            live_tmux_ids=live_tmux_ids,
+            core_alive=core_alive,
+            probes=probes,
+            persist_reconciliation=False,
+        )
+        if session_status != status:
+            continue
 
-                if running_cutoff is not None and mtime < running_cutoff:
-                    continue
-
-                effective_filter = (
-                    None
-                    if (status is not None and entry.name in onto_map)
-                    else status
-                )
-                session = _load_session_from_dir(
-                    Path(entry.path),
-                    now,
-                    status_filter=effective_filter,
-                )
-                if session is None:
-                    continue
-                # 状态判据必须与 list_sessions 同一套，走 SessionOntologyService 五态收口。
-                session_status = _reconcile_monitored_status(
-                    session,
-                    now,
-                    onto_map=onto_map,
-                    live_tmux_ids=live_tmux_ids,
-                    core_alive=core_alive,
-                    probes=probes,
-                    persist_reconciliation=False,
-                )
-                if session_status != status:
-                    continue
-
-                count += 1
+        count += 1
 
     return count
 
@@ -1287,19 +1317,8 @@ def list_sessions(
         Session list, sorted by session start time descending. The start time is
         fixed when the session is created; later activity never changes it.
     """
-    base_dir = get_session_base_dir()
-
-    if not base_dir.exists():
-        return []
-
     if limit <= 0:
         return []
-
-    # Determine agent directories to search
-    if agent_type:
-        agent_dirs = [base_dir / agent_type.value]
-    else:
-        agent_dirs = [d for d in base_dir.iterdir() if d.is_dir()]
 
     now = datetime.now()
     onto_map = _load_ontology_index()
@@ -1325,42 +1344,33 @@ def list_sessions(
     # Phase 1: Collect (session_dir, mtime) pairs. 目录里有内容就算一场会话——原文副本
     # （同步进来的、frago 没监控过的会话）或 metadata 二者有其一即可。mtime 取两份文件
     # 里新的那个，粗筛时才不会漏掉刚写过原文的会话。
-    candidates: list[tuple[float, Path]] = []
+    candidates: list[tuple[float, Path, Path | None]] = []
     stale_onto_heals: list[tuple[str, str, str | None]] = []
-    for agent_dir in agent_dirs:
-        if not agent_dir.is_dir():
-            continue
-
-        with os.scandir(agent_dir) as entries:
-            for entry in entries:
-                if not entry.is_dir():
-                    continue
-                mtime = _session_mtime(entry.path)
-                if mtime is None:
-                    continue
-                if running_cutoff is not None and mtime < running_cutoff:
-                    onto_rec = onto_map.get(entry.name)
-                    physically_up = (
-                        (live_tmux_ids is not None and entry.name in live_tmux_ids)
-                        or (core_alive is not None and entry.name in core_alive)
-                        or (
-                            probes is not None
-                            and (
-                                entry.name in probes.live_drive_pids
-                                or entry.name in probes.live_core_markers
-                                or entry.name in probes.live_dispatch_targets
-                            )
-                        )
+    for mtime, session_dir, native_path in _iter_session_candidates(agent_type):
+        sid = session_dir.name
+        if running_cutoff is not None and mtime < running_cutoff:
+            onto_rec = onto_map.get(sid)
+            physically_up = (
+                (live_tmux_ids is not None and sid in live_tmux_ids)
+                or (core_alive is not None and sid in core_alive)
+                or (
+                    probes is not None
+                    and (
+                        sid in probes.live_drive_pids
+                        or sid in probes.live_core_markers
+                        or sid in probes.live_dispatch_targets
                     )
-                    if (
-                        onto_rec is not None
-                        and str(getattr(onto_rec, "lifecycle_state", "") or "").lower()
-                        in {"running", "queued"}
-                        and not physically_up
-                    ):
-                        stale_onto_heals.append((entry.name, "completed", None))
-                    continue
-                candidates.append((mtime, Path(entry.path)))
+                )
+            )
+            if (
+                onto_rec is not None
+                and str(getattr(onto_rec, "lifecycle_state", "") or "").lower()
+                in {"running", "queued"}
+                and not physically_up
+            ):
+                stale_onto_heals.append((sid, "completed", None))
+            continue
+        candidates.append((mtime, session_dir, native_path))
     if stale_onto_heals:
         with contextlib.suppress(Exception):
             from frago.session.service import can_write_ontology_store, get_default_session_service
@@ -1385,14 +1395,23 @@ def list_sessions(
 
     def _extend_to(target: int) -> None:
         nonlocal scanned
-        for _mtime, session_dir in candidates[scanned:target]:
+        for _mtime, session_dir, native_path in candidates[scanned:target]:
             onto_rec = onto_map.get(session_dir.name)
             effective_filter = (
                 None
                 if (status is not None and onto_rec is not None)
                 else status
             )
-            if onto_rec is not None:
+            if native_path is not None:
+                session = _derive_session_from_raw(
+                    session_dir,
+                    AgentType.COREAGENT,
+                    native_path,
+                    now,
+                    status_filter=effective_filter,
+                    onto_rec=onto_rec,
+                )
+            elif onto_rec is not None:
                 session = _load_session_from_dir(
                     session_dir,
                     now,
