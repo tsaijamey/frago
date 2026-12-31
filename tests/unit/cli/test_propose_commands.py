@@ -286,3 +286,136 @@ class TestProposeJsonOptionReversible:
         assert by_key["A"]["recommended"] is True
         assert by_key["B"]["reversible"] is False
         assert by_key["B"]["recommended"] is False
+
+
+class TestProposeRequireAll:
+    @pytest.mark.parametrize(
+        ("subcmd", "base_args", "flag"),
+        [
+            ("single-choice", ["-q", "是否发布？", "-o", "A|发布|执行发布"], "--require-all"),
+            ("multi-choice", ["-q", "同步哪些？", "-o", "A|飞书|发飞书", "-o", "B|邮件|发邮件"], "--countersign"),
+            ("binary", ["-q", "批准切流？"], "--require-all"),
+            ("text-answer", ["-q", "请各自填写意见"], "--countersign"),
+            ("choice-and-text", ["-q", "请确认方案并批注", "-o", "A|执行|立即执行"], "--require-all"),
+        ],
+    )
+    def test_require_all_and_countersign_across_all_propose_subcommands(
+        self, subcmd: str, base_args: list[str], flag: str
+    ) -> None:
+        runner = CliRunner()
+        res = runner.invoke(
+            propose_group,
+            [
+                subcmd,
+                *base_args,
+                "--assignee",
+                "ou_wt|汪婷",
+                "--allowed-operator",
+                "ou_jhw|纪宏伟",
+                flag,
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        out = json.loads(res.output)
+        assert out["require_all"] is True
+        assert out["allowed_operators"] == ["ou_wt", "ou_jhw"]
+        assert out["allowed_operator_labels"] == ["汪婷", "纪宏伟"]
+
+        saved = get_decision_inbox_service().get(out["proposal_id"])
+        rc = saved["reply_context"]
+        assert rc["require_all"] is True
+        assert rc["countersign_records"] == []
+        assert rc["allowed_operators"] == ["ou_wt", "ou_jhw"]
+        assert rc["allowed_operator_labels"] == ["汪婷", "纪宏伟"]
+
+    @pytest.mark.parametrize(
+        ("subcmd", "base_args", "flag"),
+        [
+            ("single-choice", ["-q", "是否发布？", "-o", "A|发布|执行发布"], "--require-all"),
+            ("binary", ["-q", "批准切流？"], "--countersign"),
+            ("text-answer", ["-q", "请填写意见"], "--require-all"),
+        ],
+    )
+    def test_require_all_without_assignee_rejected(
+        self, subcmd: str, base_args: list[str], flag: str
+    ) -> None:
+        runner = CliRunner()
+        res = runner.invoke(propose_group, [subcmd, *base_args, flag])
+        assert res.exit_code != 0
+        assert "--assignee" in res.output
+        assert f"frago app propose {subcmd}" in res.output
+
+    def test_without_require_all_omits_field_and_dedup_preserves_signed_records(self) -> None:
+        runner = CliRunner()
+        res_plain = runner.invoke(
+            propose_group,
+            [
+                "binary",
+                "-q",
+                "普通指定人提案",
+                "--assignee",
+                "ou_wt|汪婷",
+            ],
+        )
+        assert res_plain.exit_code == 0, res_plain.output
+        plain_out = json.loads(res_plain.output)
+        assert "require_all" not in plain_out
+        plain_saved = get_decision_inbox_service().get(plain_out["proposal_id"])
+        assert "require_all" not in (plain_saved.get("reply_context") or {})
+
+        # 同 dedup_key 再次 propose 不应清空已签记录
+        res_cs1 = runner.invoke(
+            propose_group,
+            [
+                "single-choice",
+                "-q",
+                "会签去重测试",
+                "--dedup-key",
+                "cs:dedup:test",
+                "-o",
+                "A|同意|通过",
+                "--assignee",
+                "ou_wt|汪婷",
+                "--assignee",
+                "ou_jhw|纪宏伟",
+                "--require-all",
+            ],
+        )
+        assert res_cs1.exit_code == 0, res_cs1.output
+        pid = json.loads(res_cs1.output)["proposal_id"]
+        svc = get_decision_inbox_service()
+        rec = svc.store.record_countersign_submission(
+            pid,
+            operator_id="ou_wt",
+            operator_label="汪婷",
+            selected_keys=["A"],
+            text="",
+            idempotency_key="idem-dedup-1",
+        )
+        assert rec.outcome == "ok"
+
+        res_cs2 = runner.invoke(
+            propose_group,
+            [
+                "single-choice",
+                "-q",
+                "会签去重测试",
+                "--dedup-key",
+                "cs:dedup:test",
+                "-o",
+                "A|同意|通过",
+                "--assignee",
+                "ou_wt|汪婷",
+                "--assignee",
+                "ou_jhw|纪宏伟",
+                "--require-all",
+            ],
+        )
+        assert res_cs2.exit_code == 0, res_cs2.output
+        cs2_out = json.loads(res_cs2.output)
+        assert cs2_out["proposal_id"] == pid
+        assert cs2_out["deduped"] is True
+        saved_after = svc.get(pid)
+        assert saved_after["reply_context"]["require_all"] is True
+        assert len(saved_after["reply_context"]["countersign_records"]) == 1
+        assert saved_after["reply_context"]["countersign_records"][0]["operator_id"] == "ou_wt"

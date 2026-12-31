@@ -422,12 +422,15 @@ class WarmSessionPool:
         model: str | None = None,
         origin: Literal["human", "worker"] | None = None,
         on_stage: Callable[[str], None] | None = None,
+        on_submitted: Callable[[], None] | None = None,
         require_existing_session: bool = False,
     ) -> TurnResult:
         """取活会话 → 投喂一轮；会话保活留待复用。
 
         ``timeout_s`` 缺省 None = 这一轮不设时间上限（见 ``TmuxAgentSession.send``）；
         调用方要墙钟上限就自己传一个正数。
+        ``on_submitted`` 在消息投喂并确认落盘后立即回调，供调用方秒级释放注入排他锁，
+        严禁横跨整轮同步等待持续持锁。
         """
         if on_stage is not None:
             with contextlib.suppress(Exception):
@@ -464,6 +467,9 @@ class WarmSessionPool:
                 on_stage=on_stage,
             )
         if cold_anchor is not None:
+            if on_submitted is not None:
+                with contextlib.suppress(Exception):
+                    on_submitted()
             baseline_marker, pre_snapshot = cold_anchor
             return session.await_cold_start_turn(
                 prompt,
@@ -471,9 +477,24 @@ class WarmSessionPool:
                 pre_snapshot=pre_snapshot,
                 timeout_s=timeout_s,
             )
-        if on_stage is not None:
-            with contextlib.suppress(Exception):
-                on_stage("submitting")
+        if on_stage is not None or on_submitted is not None:
+            if on_stage is not None:
+                with contextlib.suppress(Exception):
+                    on_stage("submitting")
+            submitted_fired = False
+
+            def _notify_submitted() -> None:
+                nonlocal submitted_fired
+                if submitted_fired:
+                    return
+                submitted_fired = True
+                if on_stage is not None:
+                    with contextlib.suppress(Exception):
+                        on_stage("claiming")
+                if on_submitted is not None:
+                    with contextlib.suppress(Exception):
+                        on_submitted()
+
             supports_on_submitted = False
             with contextlib.suppress(TypeError, ValueError):
                 sig = inspect.signature(session.send)
@@ -485,11 +506,10 @@ class WarmSessionPool:
                 return session.send(
                     prompt,
                     timeout_s=timeout_s,
-                    on_submitted=lambda: on_stage("claiming"),
+                    on_submitted=_notify_submitted,
                 )
             result = session.send(prompt, timeout_s=timeout_s)
-            with contextlib.suppress(Exception):
-                on_stage("claiming")
+            _notify_submitted()
             return result
         return session.send(prompt, timeout_s=timeout_s)
 
@@ -553,8 +573,8 @@ class WarmSessionPool:
                 evicted.append(session_id)
         return evicted
 
-    def shutdown(self) -> None:
-        """关闭全部会话。"""
+    def shutdown(self, *, detach_live_tmux: bool = False) -> None:
+        """关闭全部会话；``detach_live_tmux=True`` 时仅脱管句柄不杀在活 tmux 会话。"""
         with self._lock:
             self._shutdown_requested = True
             self._evict_pending = False
@@ -562,6 +582,8 @@ class WarmSessionPool:
             self._sessions.clear()
             self._aliases.clear()
             self._protected_until.clear()
+        if detach_live_tmux:
+            return
         for session in sessions:
             self._safe_close(session)
 
@@ -585,16 +607,39 @@ class WarmSessionPool:
             consume_cold_start()
         session.last_active_at = datetime.now(UTC)
 
-        # 先看一眼输入框：空的就什么都不用做。清空动作本身要发键、打探针字符、再轮询
-        # 确认重绘，最坏能耗掉好几秒——那是这条路上唯一新增的等待，只该花在真有残留的
-        # 时候。会话正忙着的时候框本来就是空的，走的也是这条免费的路。
+        # 先看一眼窗格：
+        # 1. 若会话正处于推理/工具调用忙态（例如刚执行完 8093 重启的活跃回合），严禁发清空键，
+        #    标为 busy 后立刻无损接管返回；
+        # 2. 若输入框本身已就绪为空，同样零按键直接返回；
+        # 3. 仅在非忙态且输入框有残留草稿时执行 clear_input。
         try:
-            if session.driver.ready_signal.matches(session.capture_pane()):
-                return
+            pane_text = session.capture_pane()
         except Exception:
-            # 读屏失败就当框里有东西，照常清一遍：多清一次是几百毫秒，漏清一次是把
-            # 别人的半句话拼在用户消息前面发出去。
+            pane_text = None
             logger.debug("could not read pane of %s before adopting", session.tmux_name)
+
+        if pane_text is not None:
+            is_busy_fn = getattr(session.driver, "is_busy", None)
+            if callable(is_busy_fn):
+                try:
+                    if is_busy_fn(pane_text):
+                        session.status = "busy"
+                        return
+                except Exception:
+                    logger.debug(
+                        "is_busy probe failed for %s during adopt",
+                        session.tmux_name,
+                        exc_info=True,
+                    )
+            try:
+                if session.driver.ready_signal.matches(pane_text):
+                    return
+            except Exception:
+                logger.debug(
+                    "ready_signal probe failed for %s during adopt",
+                    session.tmux_name,
+                    exc_info=True,
+                )
 
         clear = session.driver.clear_input
         if clear is None:

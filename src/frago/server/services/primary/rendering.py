@@ -129,6 +129,18 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
                     if chat_name else ""
                 )
 
+            decision_pid = str(msg.get("decision_proposal_id") or "").strip()
+            if decision_pid:
+                card_parts = [f"编号: {decision_pid}"]
+                decision_q = str(msg.get("decision_question") or "").strip()
+                if decision_q:
+                    card_parts.append(f"问题: {decision_q}")
+                decision_op = str(msg.get("decision_operator") or "").strip()
+                if decision_op:
+                    card_parts.append(f"提交人: {decision_op}")
+                card_line = f"[对应决策卡] {' | '.join(card_parts)}\n"
+                group_line = f"{group_line}{card_line}" if group_line else card_line
+
             msg_parts.append(PA_MESSAGE_TEMPLATE.format(
                 channel=channel_name,
                 channel_message_id=msg.get("channel_message_id", msg.get("msg_id", "?")),

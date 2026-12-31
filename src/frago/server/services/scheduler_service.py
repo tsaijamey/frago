@@ -961,6 +961,9 @@ class SchedulerService:
                     if schedule.get("overlap", "skip") == "skip" and schedule["id"] in self._active_schedule_ids:
                         continue
                     self._spawn_due_execution(schedule)
+            # 唤醒已排队且资源水位允许的 P4 定时任务（同 schedule_id 自动去重覆盖）
+            with contextlib.suppress(Exception):
+                await self.drain_queued_schedules()
             # Wait for tick or stop
             try:
                 await asyncio.wait_for(
@@ -970,8 +973,146 @@ class SchedulerService:
             except TimeoutError:
                 continue
 
-    async def _execute(self, schedule: dict[str, Any]) -> None:
-        """到期执行。按 schedule_id 加锁防并发重入，四种形态都由调度器自己拉起、自己收结果。"""
+    def _check_schedule_resource_admission(
+        self,
+        schedule: dict[str, Any],
+        *,
+        bypass_admission: bool = False,
+    ) -> tuple[bool, dict[str, Any]]:
+        """P4 无人值守定时任务资源边界准入检查（系统自保轻配方白名单走 P0 豁免）。"""
+        if bypass_admission or os.environ.get("FRAGO_RESOURCE_ADMISSION_ENABLED", "1").strip() == "0":
+            return True, {"decision": "admit", "priority": "P0", "reason": "bypassed"}
+        from frago.resource_boundary.admission import (
+            classify_admission_priority,
+            count_active_background_runs,
+            evaluate_dispatch_admission,
+            is_system_self_protect_schedule,
+            resolve_current_pressure_context,
+        )
+
+        is_whitelist = is_system_self_protect_schedule(schedule)
+        priority = classify_admission_priority(
+            origin="schedule",
+            unattended_schedule=True,
+            is_self_protect_whitelist=is_whitelist,
+        )
+        if priority == "P0":
+            return True, {"decision": "admit", "priority": "P0", "reason": "self_protect_whitelist"}
+
+        pressure_ctx = resolve_current_pressure_context()
+        active_bg = count_active_background_runs(
+            extra_active_schedules=max(0, len(self._active_schedule_ids) - 1)
+        )
+        decision = evaluate_dispatch_admission(
+            priority=priority,
+            pressure_ctx=pressure_ctx,
+            active_background_count=active_bg,
+            reuses_idle_resident=False,
+            job_id=f"schedule:{schedule.get('id', 'unknown')}",
+        )
+        return decision.decision == "admit", {
+            "decision": decision.decision,
+            "priority": decision.priority,
+            "pressure_state": decision.pressure_state,
+            "reason": decision.reason,
+            "self_memory_ratio": decision.self_memory_ratio,
+        }
+
+    def _enqueue_schedule_admission_sync(
+        self,
+        schedule: dict[str, Any],
+        adm_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """将受控 P4 定时任务写入本体持久化等待队列（同 schedule_id 自动去重覆盖）。"""
+        from frago.session.store import get_default_session_store
+
+        sid = str(schedule["id"])
+        res = get_default_session_store().enqueue_resource_admission_item(
+            queue_id=f"schq-{sid}",
+            dedup_key=f"schedule:{sid}",
+            item_kind="schedule",
+            priority="P4",
+            payload={"schedule_id": sid, "schedule_name": str(schedule.get("name") or sid)},
+            enqueued_memory_ratio=float(adm_meta.get("self_memory_ratio") or 0.0),
+            queue_reason=str(adm_meta.get("reason") or "resource_boundary_queue"),
+        )
+        logger.info(
+            "[scheduler] Schedule %s (%s) queued by resource boundary "
+            "(pressure=%s, reason=%s, dedup_replaced=%s)",
+            sid,
+            schedule.get("name") or sid,
+            adm_meta.get("pressure_state"),
+            adm_meta.get("reason"),
+            res.get("dedup_replaced"),
+        )
+        return res
+
+    async def drain_queued_schedules(self, *, pressure_ctx: Any | None = None) -> list[str]:
+        """水位回落后唤醒本体队列中的 P4 定时任务（严格让位于更高优先级 P2/P3 队列）。"""
+        from frago.resource_boundary.admission import (
+            can_dequeue_schedule_item,
+            count_active_background_runs,
+            resolve_current_pressure_context,
+        )
+        from frago.session.async_dispatch import list_queued_dispatch_jobs
+        from frago.session.store import get_default_session_store
+
+        store = get_default_session_store()
+        items = await asyncio.to_thread(
+            store.list_resource_admission_queue,
+            status="queued",
+            item_kind="schedule",
+        )
+        if not items:
+            return []
+
+        ctx = pressure_ctx if pressure_ctx is not None else await asyncio.to_thread(resolve_current_pressure_context)
+        higher_prio_queued = any(
+            str(getattr(j, "admission_priority", None) or "P2") in ("P2", "P3")
+            for j in await asyncio.to_thread(list_queued_dispatch_jobs)
+        )
+        active_bg = await asyncio.to_thread(
+            count_active_background_runs,
+            extra_active_schedules=len(self._active_schedule_ids),
+        )
+        launched: list[str] = []
+        for item in items:
+            if not can_dequeue_schedule_item(
+                pressure_ctx=ctx,
+                active_background_count=active_bg,
+                has_higher_priority_queued_dispatches=higher_prio_queued,
+            ):
+                break
+            sid = str((item.get("payload") or {}).get("schedule_id") or "").strip()
+            removed = await asyncio.to_thread(store.remove_resource_admission_item, item["queue_id"])
+            if not removed or not sid:
+                continue
+            schedule = next((s for s in self._schedules if s.get("id") == sid and s.get("enabled", True)), None)
+            if schedule is None:
+                continue
+            if schedule.get("overlap", "skip") == "skip" and sid in self._active_schedule_ids:
+                continue
+            self._spawn_dequeued_execution(schedule)
+            launched.append(sid)
+            active_bg += 1
+        return launched
+
+    def _spawn_dequeued_execution(self, schedule: dict[str, Any]) -> asyncio.Task[Any]:
+        if self._concurrency_sem is None:
+            self._concurrency_sem = asyncio.Semaphore(max(1, int(self._max_concurrent_runs)))
+        sem = self._concurrency_sem
+
+        async def _guarded_run() -> None:
+            async with sem:
+                await self._execute(schedule, _bypass_admission=True)
+
+        task = asyncio.create_task(_guarded_run())
+        self._running_tasks.add(task)
+        task.add_done_callback(self._running_tasks.discard)
+        return task
+
+    async def _execute(self, schedule: dict[str, Any], *, _bypass_admission: bool = False) -> None:
+        """到期执行。按 schedule_id 加锁防并发重入，受资源边界 P4 准入与队内去重保护。"""
         schedule_id = schedule["id"]
         lock = self._get_schedule_lock(schedule_id)
 
@@ -982,6 +1123,20 @@ class SchedulerService:
                 "[scheduler] Schedule %s: skipping due to active task (overlap=skip)",
                 schedule_id,
             )
+            return
+
+        # P4 resource boundary admission gate (deduped in persistent queue; timeout starts on actual run)
+        admitted, adm_meta = await asyncio.to_thread(
+            self._check_schedule_resource_admission,
+            schedule,
+            bypass_admission=_bypass_admission,
+        )
+        if not admitted:
+            # Advance last_run_at so next 5s tick doesn't tight-loop re-enqueue the same slot,
+            # and deduplicate in queue if a later cycle fires while still queued.
+            now_iso = _now_utc().isoformat()
+            await asyncio.to_thread(self._record_run_start_sync, schedule_id, now_iso, schedule)
+            await asyncio.to_thread(self._enqueue_schedule_admission_sync, schedule, adm_meta)
             return
 
         self._active_schedule_ids.add(schedule_id)

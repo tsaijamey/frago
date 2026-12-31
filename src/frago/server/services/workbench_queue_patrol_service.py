@@ -107,9 +107,26 @@ class WorkbenchQueuePatrolService:
         logger.info("WorkbenchQueuePatrolService stopped cleanly")
 
     async def _patrol_loop(self) -> None:
+        from frago.session.boot_ledger import get_callback_warmup_remaining_s
+
+        warmup_logged = False
         while not self._stop_event.is_set():
             now = time.monotonic()
-            if now - self._last_recovery_at >= self.recovery_interval_seconds:
+            warmup_remaining = get_callback_warmup_remaining_s()
+            in_warmup = warmup_remaining > 0.0
+            if in_warmup and not warmup_logged:
+                warmup_logged = True
+                logger.info(
+                    "WorkbenchQueuePatrolService holding outbound callback delivery for %.1fs warmup",
+                    warmup_remaining,
+                )
+            elif not in_warmup and warmup_logged:
+                warmup_logged = False
+                logger.info(
+                    "WorkbenchQueuePatrolService warmup completed; resuming callback delivery"
+                )
+
+            if (not in_warmup) and (now - self._last_recovery_at >= self.recovery_interval_seconds):
                 self._last_recovery_at = now
                 try:
                     from frago.session.async_dispatch import (
@@ -144,10 +161,11 @@ class WorkbenchQueuePatrolService:
                 await asyncio.to_thread(workbench_queue.patrol_active_queues, sync=True)
             except Exception:
                 logger.debug("Error during autonomous queue patrol tick", exc_info=True)
-            try:
-                await asyncio.to_thread(callback_inbox_dispatcher.patrol_callback_inboxes)
-            except Exception:
-                logger.debug("Error during CallbackInbox patrol tick", exc_info=True)
+            if not in_warmup:
+                try:
+                    await asyncio.to_thread(callback_inbox_dispatcher.patrol_callback_inboxes)
+                except Exception:
+                    logger.debug("Error during CallbackInbox patrol tick", exc_info=True)
 
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(

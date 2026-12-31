@@ -715,3 +715,428 @@ def test_ast_zero_session_state_and_send_message_zero_disk_write():
 
     assert session_hits == []
     assert send_write_hits == []
+
+
+# ── 飞书群卡指定决策人：Card 2.0 顶部渲染 & union_id 回调透传 ──────────────────
+
+
+def test_decision_card_2_0_renders_assignee_banner_without_affecting_frozen_or_budget():
+    mod = _load_bundled_recipe("feishu_send_message", "wp4_send_assignee")
+
+    # 1. 有 allowed_operator_labels 时优先展示姓名列表，位于正文顶部
+    card_labels = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_assign_1",
+            "question": "是否执行生产变更？",
+            "options": [{"key": "A", "label": "执行", "effect": "立即变更"}],
+            "allowed_operators": ["ou_wt", "ou_zs"],
+            "allowed_operator_labels": ["汪婷", "张三"],
+        },
+        intro_text="前置背景说明",
+    )
+    elements = card_labels["body"]["elements"]
+    assert elements[0] == {
+        "tag": "markdown",
+        "content": "**指定决策人**：汪婷、张三（仅限指定成员操作）",
+    }
+    assert elements[1]["content"] == "前置背景说明"
+
+    # 2. 仅有 allowed_operators 时回落展示 ID 列表
+    card_ids = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_assign_2",
+            "question": "是否继续？",
+            "options": [{"key": "A", "label": "继续", "effect": "执行"}],
+            "allowed_operators": ["ou_only_1"],
+        }
+    )
+    assert card_ids["body"]["elements"][0] == {
+        "tag": "markdown",
+        "content": "**指定决策人**：ou_only_1（仅限指定成员操作）",
+    }
+
+    # 3. 未指定决策人时不插入提示元素
+    card_open = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_assign_3",
+            "question": "普通卡片？",
+            "options": [{"key": "A", "label": "好", "effect": "执行"}],
+        }
+    )
+    assert "指定决策人" not in json.dumps(card_open, ensure_ascii=False)
+
+    # 4. 超大 intro_text 仍遵守 MAX_CARD_JSON_BYTES 降级预算且保留顶部指定决策人提示
+    card_huge = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_assign_4",
+            "question": "超长说明卡片？",
+            "why": "长说明" * 4000,
+            "options": [{"key": "A", "label": "确认", "effect": "继续"}],
+            "allowed_operators": ["ou_wt"],
+            "allowed_operator_labels": ["汪婷"],
+        },
+        intro_text="超长前言" * 5000,
+    )
+    assert len(json.dumps(card_huge, ensure_ascii=False).encode("utf-8")) <= mod.MAX_CARD_JSON_BYTES
+    assert card_huge["body"]["elements"][0]["content"] == "**指定决策人**：汪婷（仅限指定成员操作）"
+
+    # 5. 冻结态卡片不受影响
+    frozen = mod.build_frozen_card_2_0(status="answered", summary_text="已选 A")
+    assert frozen["header"]["template"] == "green"
+    assert "指定决策人" not in json.dumps(frozen, ensure_ascii=False)
+
+
+def test_build_card_action_event_includes_union_id_and_forbidden_does_not_freeze(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    mod = _load_bundled_recipe("feishu_stream_messages", "wp4_stream_union_id")
+    ev = types.SimpleNamespace(
+        event=types.SimpleNamespace(
+            operator=types.SimpleNamespace(
+                open_id="ou_op_1",
+                user_id="u_op_1",
+                union_id="on_union_999",
+            ),
+            action=types.SimpleNamespace(
+                value={"correlation_id": "dec_lock_1", "key": "A"},
+                form_value={},
+            ),
+            context=types.SimpleNamespace(
+                open_message_id="om_card_9",
+                open_chat_id="oc_group_9",
+                chat_type="group",
+            ),
+        )
+    )
+    payload = mod.build_card_action_event(ev)
+    assert payload["operator"] == {
+        "open_id": "ou_op_1",
+        "user_id": "u_op_1",
+        "union_id": "on_union_999",
+    }
+
+    # 403 FORBIDDEN_OPERATOR 经 /api/bus/card-action 透传为 ok=False & status="pending" -> 仅弹 toast 不冻结卡片
+    fake_bus = types.SimpleNamespace(
+        _call=lambda _path, _body, timeout=2.3: {
+            "ok": False,
+            "error_code": "FORBIDDEN_OPERATOR",
+            "status": "pending",
+            "toast": {"type": "error", "content": "仅限指定决策人（汪婷）操作该决策卡"},
+        }
+    )
+    monkeypatch.setattr(mod.FeishuStreamMessages, "bus", property(lambda _self: fake_bus))
+    rec = mod.FeishuStreamMessages(params={})
+    resp = rec._handle_card_action(ev)
+    if isinstance(resp, dict):
+        assert resp["toast"]["type"] == "error"
+        assert resp["toast"]["content"] == "仅限指定决策人（汪婷）操作该决策卡"
+        assert "card" not in resp
+    else:
+        assert resp.toast.type == "error"
+        assert resp.toast.content == "仅限指定决策人（汪婷）操作该决策卡"
+        assert getattr(resp, "card", None) is None
+
+
+# ── 飞书群卡全员会签：Card 2.0 进度渲染 & 流式回调原地活卡刷新 ─────────────────
+
+
+def test_decision_card_2_0_renders_countersign_progress_0_of_3_and_1_of_3():
+    mod = _load_bundled_recipe("feishu_send_message", "wp4_send_countersign")
+
+    # 1. 初始 0/3 会签进度（替换简单指定决策人提示，保留下方可点击按钮）
+    card_0 = mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_cs_0",
+            "question": "确认升级全员会签版本吗？",
+            "options": [
+                {"key": "A", "label": "同意", "effect": "立即执行", "recommended": True},
+                {"key": "B", "label": "暂缓", "effect": "继续观察"},
+            ],
+            "allowed_operators": ["ou_wt", "ou_jhw", "ou_zs"],
+            "allowed_operator_labels": ["汪婷", "纪宏伟", "张三"],
+            "require_all": True,
+            "countersign_progress": {
+                "total": 3,
+                "confirmed_count": 0,
+                "pending_count": 3,
+                "confirmed": [],
+                "pending": [
+                    {"operator_id": "ou_wt", "label": "汪婷"},
+                    {"operator_id": "ou_jhw", "label": "纪宏伟"},
+                    {"operator_id": "ou_zs", "label": "张三"},
+                ],
+                "all_signed": False,
+            },
+        },
+        intro_text="请各位评审",
+    )
+    top_0 = card_0["body"]["elements"][0]["content"]
+    assert "**全员会签（已确认 0/3）**" in top_0
+    assert "⏳ **待确认**：汪婷、纪宏伟、张三" in top_0
+    assert "✅ **已确认**" not in top_0
+    assert "每位指定成员各自提交一次；全员确认后卡片自动锁定。" in top_0
+    assert "**指定决策人**" not in top_0
+    btns_0 = [el for el in card_0["body"]["elements"] if el.get("tag") == "button"]
+    assert len(btns_0) == 2
+
+    # 2. 中间态 1/3 会签进度 + 超大内容体积预算降级
+    card_1 = mod.build_decision_card_2_0(
+        {
+            "type": "choice-and-text",
+            "correlation_id": "dec_cs_1",
+            "question": "确认升级方案？",
+            "why": "背景" * 3000,
+            "options": [
+                {"key": "A", "label": "同意", "effect": "按计划上线", "recommended": True},
+                {"key": "B", "label": "暂缓", "effect": "先观察"},
+            ],
+            "allowed_operators": ["ou_wt", "ou_jhw", "ou_zs"],
+            "allowed_operator_labels": ["汪婷", "纪宏伟", "张三"],
+            "require_all": True,
+            "countersign_progress": {
+                "total": 3,
+                "confirmed_count": 1,
+                "pending_count": 2,
+                "confirmed": [
+                    {
+                        "operator_id": "ou_wt",
+                        "label": "汪婷",
+                        "choice_summary": "A · 同意",
+                        "selected_keys": ["A"],
+                        "text": "",
+                    }
+                ],
+                "pending": [
+                    {"operator_id": "ou_jhw", "label": "纪宏伟"},
+                    {"operator_id": "ou_zs", "label": "张三"},
+                ],
+                "all_signed": False,
+            },
+        },
+        intro_text="前言" * 4000,
+    )
+    assert len(json.dumps(card_1, ensure_ascii=False).encode("utf-8")) <= mod.MAX_CARD_JSON_BYTES
+    top_1 = card_1["body"]["elements"][0]["content"]
+    assert "**全员会签（已确认 1/3）**" in top_1
+    assert "✅ **已确认**：汪婷（A · 同意）" in top_1
+    assert "⏳ **待确认**：纪宏伟、张三" in top_1
+    assert "每位指定成员各自提交一次；全员确认后卡片自动锁定。" in top_1
+    forms_1 = [el for el in card_1["body"]["elements"] if el.get("tag") == "form"]
+    assert len(forms_1) == 1
+
+
+def test_stream_handle_card_action_pending_refreshes_live_card_and_answered_freezes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stream_mod = _load_bundled_recipe("feishu_stream_messages", "wp4_stream_countersign")
+    send_mod = _load_bundled_recipe("feishu_send_message", "wp4_send_countersign_for_stream")
+
+    ev = types.SimpleNamespace(
+        event=types.SimpleNamespace(
+            operator=types.SimpleNamespace(
+                open_id="ou_wt",
+                user_id="u_wt",
+                union_id="on_wt",
+            ),
+            action=types.SimpleNamespace(
+                value={"correlation_id": "dec_cs_live", "key": "A"},
+                form_value={},
+            ),
+            context=types.SimpleNamespace(
+                open_message_id="om_cs_live",
+                open_chat_id="oc_group_cs",
+                chat_type="group",
+            ),
+        )
+    )
+
+    live_card = send_mod.build_decision_card_2_0(
+        {
+            "type": "single-choice",
+            "correlation_id": "dec_cs_live",
+            "question": "会签测试？",
+            "options": [{"key": "A", "label": "同意", "effect": "执行"}],
+            "allowed_operators": ["ou_wt", "ou_jhw", "ou_zs"],
+            "allowed_operator_labels": ["汪婷", "纪宏伟", "张三"],
+            "require_all": True,
+            "countersign_progress": {
+                "total": 3,
+                "confirmed_count": 1,
+                "pending_count": 2,
+                "confirmed": [{"operator_id": "ou_wt", "label": "汪婷", "choice_summary": "A · 同意"}],
+                "pending": [
+                    {"operator_id": "ou_jhw", "label": "纪宏伟"},
+                    {"operator_id": "ou_zs", "label": "张三"},
+                ],
+                "all_signed": False,
+            },
+        }
+    )
+
+    def _extract_card(resp):
+        if isinstance(resp, dict):
+            return (resp.get("toast") or {}), (resp.get("card") or {}).get("data")
+        card_obj = getattr(resp, "card", None)
+        return (
+            {"type": resp.toast.type, "content": resp.toast.content},
+            (getattr(card_obj, "data", None) if card_obj is not None else None),
+        )
+
+    # 1. status="pending" + updated_card -> 返回活卡原地刷新，绝不冻结
+    bus_pending = types.SimpleNamespace(
+        _call=lambda _path, _body, timeout=2.3: {
+            "ok": True,
+            "status": "pending",
+            "toast": {"type": "success", "content": "已记录你的确认（1/3），等待其余成员确认"},
+            "updated_card": live_card,
+        }
+    )
+    monkeypatch.setattr(stream_mod.FeishuStreamMessages, "bus", property(lambda _self: bus_pending))
+    rec = stream_mod.FeishuStreamMessages(params={})
+    toast_p, card_p = _extract_card(rec._handle_card_action(ev))
+    assert toast_p["type"] == "success"
+    assert "1/3" in toast_p["content"]
+    assert card_p == live_card
+    assert any(el.get("tag") == "button" for el in card_p["body"]["elements"])
+    assert card_p["header"]["template"] != "green"
+
+    # 2. status="answered" -> 返回冻结态卡片并展示全员汇总结果（无交互组件）
+    bus_answered = types.SimpleNamespace(
+        _call=lambda _path, _body, timeout=2.3: {
+            "ok": True,
+            "status": "answered",
+            "toast": {"type": "success", "content": "全员已确认（3/3），决策已落盘"},
+            "resolved_summary": {
+                "answer_text": "【answer】全员会签完成（3/3）：\n- 汪婷：A · 同意\n- 纪宏伟：A · 同意\n- 张三：A · 同意",
+                "answered_by": "汪婷、纪宏伟、张三",
+                "answered_at": "2026-12-30T18:20:00+08:00",
+            },
+        }
+    )
+    monkeypatch.setattr(stream_mod.FeishuStreamMessages, "bus", property(lambda _self: bus_answered))
+    toast_a, card_a = _extract_card(rec._handle_card_action(ev))
+    assert toast_a["type"] == "success"
+    assert "3/3" in toast_a["content"]
+    assert card_a is not None
+    assert card_a["header"]["template"] == "green"
+    assert card_a["header"]["title"]["content"] == "已提交决策"
+    assert card_a["config"]["wide_screen_mode"] is True
+    assert card_a["config"]["width_mode"] == "fill"
+    assert all(el.get("tag") in {"markdown", "hr"} for el in card_a["body"]["elements"])
+    card_a_text = json.dumps(card_a, ensure_ascii=False)
+    assert "【answer】" not in card_a_text
+    assert "全员会签完成（3/3）" in card_a_text
+    assert "确认人：汪婷、纪宏伟、张三" in card_a_text
+    assert "2026-12-30 18:20" in card_a_text
+    assert "T18:20:00+08:00" not in card_a_text
+
+
+def test_frozen_card_hides_raw_open_id_strips_answer_prefix_and_formats_layout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    send_mod = _load_bundled_recipe("feishu_send_message", "wp4_send_frozen_polish")
+    stream_mod = _load_bundled_recipe("feishu_stream_messages", "wp4_stream_frozen_polish")
+
+    # 1. send_mod.build_frozen_card_2_0：raw open_id 绝不露出、剥离 【answer】、分层展示原问题/方案/说明/时间
+    frozen_no_name = send_mod.build_frozen_card_2_0(
+        status="answered",
+        summary_text="【answer】A · 每周推送确认卡再切 —— 将情报任务改为每周一次，确认后再切默认模型",
+        question="每周更新模型评价和排行后，本机默认模型配置按哪种方式更新？",
+        answered_by="ou_50163e43de5639cce221ece1d5fc9397",
+        answered_at="2026-12-30T22:26:01+08:00",
+    )
+    raw_json_no_name = json.dumps(frozen_no_name, ensure_ascii=False)
+    assert frozen_no_name["config"]["wide_screen_mode"] is True
+    assert frozen_no_name["config"]["width_mode"] == "fill"
+    assert frozen_no_name["header"]["title"]["content"] == "已提交决策"
+    assert frozen_no_name["header"]["template"] == "green"
+    assert "ou_50163e43de5639cce221ece1d5fc9397" not in raw_json_no_name
+    assert "【answer】" not in raw_json_no_name
+    assert "T22:26:01+08:00" not in raw_json_no_name
+    assert "**原问题**：每周更新模型评价和排行后" in raw_json_no_name
+    assert "**已选方案**：A · 每周推送确认卡再切" in raw_json_no_name
+    assert "<font color='grey'>将情报任务改为每周一次" in raw_json_no_name
+    assert any(el.get("tag") == "hr" for el in frozen_no_name["body"]["elements"])
+    assert "提交时间：2026-12-30 22:26" in raw_json_no_name
+    assert "确认人：" not in raw_json_no_name
+
+    # 2. 有真实中文姓名时，单行优雅展示「确认人：蔡佳 ｜ 2026-12-30 22:26」
+    frozen_named = send_mod.build_frozen_card_2_0(
+        status="answered",
+        summary_text="【answer】A · 同意 —— 立即执行",
+        question="确认发布？",
+        answered_by="蔡佳",
+        answered_at="2026-12-30T22:26:01+08:00",
+        note="今晚发",
+    )
+    raw_json_named = json.dumps(frozen_named, ensure_ascii=False)
+    assert "**补充说明**：今晚发" in raw_json_named
+    assert "确认人：蔡佳 ｜ 2026-12-30 22:26" in raw_json_named
+
+    # 3. stream_mod._resolve_user_name 优先使用 chat_members 接口解析并缓存真实姓名，并注入 card_action payload
+    rec = stream_mod.FeishuStreamMessages(params={})
+    member_calls = []
+
+    class _FakeChatMembers:
+        def get(self, req):
+            member_calls.append(req)
+            return types.SimpleNamespace(
+                success=lambda: True,
+                data=types.SimpleNamespace(
+                    items=[
+                        types.SimpleNamespace(member_id="ou_50163e43de5639cce221ece1d5fc9397", name="蔡佳"),
+                        types.SimpleNamespace(member_id="ou_wt", name="汪婷"),
+                    ]
+                ),
+            )
+
+    rec._api = types.SimpleNamespace(
+        im=types.SimpleNamespace(v1=types.SimpleNamespace(chat_members=_FakeChatMembers())),
+        contact=types.SimpleNamespace(v3=types.SimpleNamespace(user=types.SimpleNamespace(get=lambda _r: None))),
+    )
+    seen_payloads = []
+    fake_bus = types.SimpleNamespace(
+        _call=lambda _path, body, timeout=2.3: (
+            seen_payloads.append(body)
+            or {
+                "ok": True,
+                "status": "answered",
+                "toast": {"type": "success", "content": "已提交决策 A"},
+                "frozen_card": frozen_named,
+                "resolved_summary": {
+                    "question": "确认发布？",
+                    "answer_text": "【answer】A · 同意 —— 立即执行",
+                    "answered_by": "蔡佳",
+                    "display_actor": "蔡佳",
+                    "answered_at": "2026-12-30T22:26:01+08:00",
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(stream_mod.FeishuStreamMessages, "bus", property(lambda _self: fake_bus))
+
+    ev = types.SimpleNamespace(
+        event=types.SimpleNamespace(
+            operator=types.SimpleNamespace(
+                open_id="ou_50163e43de5639cce221ece1d5fc9397",
+                user_id="u_cj",
+                union_id="on_cj",
+            ),
+            action=types.SimpleNamespace(value={"correlation_id": "dec_echo_1", "key": "A"}, form_value={}),
+            context=types.SimpleNamespace(open_message_id="om_1", open_chat_id="oc_chat_1", chat_type="p2p"),
+        )
+    )
+    resp = rec._handle_card_action(ev)
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["operator"]["display_name"] == "蔡佳"
+    assert len(member_calls) == 1
+    # 缓存命中：同群另一成员汪婷零额外 API 调用直接解析
+    assert rec._resolve_user_name("ou_wt", chat_id="oc_chat_1") == "汪婷"
+    assert len(member_calls) == 1
+    card_data = resp["card"]["data"] if isinstance(resp, dict) else resp.card.data
+    assert card_data == frozen_named

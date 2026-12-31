@@ -19,12 +19,18 @@ import click
 from click import Context
 
 from frago.cli.agent_friendly import AgentFriendlyCommand, BusinessError, render_fix_lines
-from frago.cli.ask_commands import KEY_PATTERN, KEY_RULE_HINT, _describe_key
+from frago.cli.ask_commands import (
+    KEY_PATTERN,
+    KEY_RULE_HINT,
+    _describe_key,
+    parse_allowed_operators,
+)
 from frago.decision_inbox import (
     DEFAULT_TTL_HOURS,
     DecisionInboxError,
     get_decision_inbox_service,
 )
+from frago.decision_inbox.service import resolve_allowed_operators_for_reply_context
 
 PROPOSE_TYPES = ("single-choice", "multi-choice", "binary", "text-answer", "choice-and-text")
 RISK_LEVELS = ("low", "medium", "high")
@@ -236,6 +242,8 @@ def submit_proposal(
     source: str | None,
     conv_key: str | None = None,
     channel: str | None = None,
+    allowed_operators_raw: tuple[str, ...] = (),
+    require_all: bool = False,
 ) -> dict[str, Any]:
     """校验参数并调用 :class:`DecisionInboxService` 提交（或去重合并）提案。"""
     if propose_type not in PROPOSE_TYPES:
@@ -332,6 +340,16 @@ def submit_proposal(
 
     clean_suggestions = [s.strip() for s in suggestions if s and s.strip()]
     joined_suggestion = " / ".join(clean_suggestions) if clean_suggestions else None
+    parsed_allowed_ops, parsed_allowed_labels = parse_allowed_operators(
+        allowed_operators_raw,
+        on_error=lambda msg: _raise_for_type(propose_type, msg),
+    )
+    if require_all and not parsed_allowed_ops:
+        _raise_for_type(
+            propose_type,
+            "--require-all / --countersign（全员会签模式）必须同时通过 --assignee / --allowed-operator 指定至少 1 位决策人"
+            '（例如 --assignee "ou_xxx|汪婷" --assignee "ou_yyy|纪宏伟" --require-all）。',
+        )
 
     reply_context: dict[str, Any] | None = None
     raw_reply_ctx = os.environ.get("FRAGO_REPLY_CONTEXT_JSON", "").strip()
@@ -342,6 +360,15 @@ def submit_proposal(
                 reply_context = parsed_rc
         except json.JSONDecodeError:
             reply_context = None
+
+    if parsed_allowed_ops:
+        merged_rc = resolve_allowed_operators_for_reply_context(
+            reply_context,
+            parsed_allowed_ops,
+            parsed_allowed_labels,
+            context_tag=f"propose:{resolved_conv_key or resolved_session_id or 'cli'}",
+        )
+        reply_context = merged_rc or None
 
     try:
         svc = get_decision_inbox_service()
@@ -368,6 +395,7 @@ def submit_proposal(
             conv_key=resolved_conv_key,
             channel=resolved_channel,
             reply_context=reply_context,
+            require_all=bool(require_all),
         )
     except DecisionInboxError as exc:
         _raise_for_type(propose_type, str(exc))
@@ -397,6 +425,13 @@ def submit_proposal(
         result_payload["channel"] = item["channel"]
     if item.get("external_message_id"):
         result_payload["external_message_id"] = item["external_message_id"]
+    item_rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
+    if item_rc.get("allowed_operators"):
+        result_payload["allowed_operators"] = list(item_rc["allowed_operators"])
+        if item_rc.get("allowed_operator_labels"):
+            result_payload["allowed_operator_labels"] = list(item_rc["allowed_operator_labels"])
+    if item_rc.get("require_all"):
+        result_payload["require_all"] = True
     return result_payload
 
 
@@ -460,6 +495,21 @@ def _common_propose_options(func: Any) -> Any:
             default=None,
             help="提案来源（默认按环境变量自动识别为 schedule 或 session）。",
         ),
+        click.option(
+            "--allowed-operator",
+            "--assignee",
+            "allowed_operators_raw",
+            multiple=True,
+            help='选填：指定允许操作此提案卡片的决策人（可多次传入），格式为 "ID"、"ID|显示名" 或 "@sender"。',
+        ),
+        click.option(
+            "--require-all",
+            "--countersign",
+            "require_all",
+            is_flag=True,
+            default=False,
+            help="选填：启用全员会签模式（须配合 --assignee / --allowed-operator 使用，需全部指定决策人逐一确认后才落盘冻结）。",
+        ),
     ]
     for dec in reversed(decorators):
         func = dec(func)
@@ -496,6 +546,8 @@ def _make_subcommand(propose_type: str, short_help: str) -> click.Command:
         conv_key: str | None,
         channel: str | None,
         source: str | None,
+        allowed_operators_raw: tuple[str, ...],
+        require_all: bool,
     ) -> None:
         payload = submit_proposal(
             propose_type=propose_type,
@@ -519,6 +571,8 @@ def _make_subcommand(propose_type: str, short_help: str) -> click.Command:
             conv_key=conv_key,
             channel=channel,
             source=source,
+            allowed_operators_raw=allowed_operators_raw,
+            require_all=require_all,
         )
         click.echo(json.dumps(payload, ensure_ascii=False))
 

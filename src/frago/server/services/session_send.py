@@ -290,6 +290,7 @@ def send(
     cwd_hint: str | None = None,
     timeout_s: float = 180.0,
     origin: str = "web",
+    on_submitted: Callable[[], None] | None = None,
 ):
     """把一段提示词投进这场会话，返回激活态（阻塞：tmux + 轮询，调用方丢线程里跑）。
 
@@ -321,6 +322,8 @@ def send(
         core_kwargs: dict[str, object] = {"cwd": target.cwd or str(Path.home())}
         if _accepts_kw(coreagent_runner.send, "surface"):
             core_kwargs["surface"] = "webui" if origin == "web" else origin
+        if on_submitted is not None and _accepts_kw(coreagent_runner.send, "on_submitted"):
+            core_kwargs["on_submitted"] = on_submitted
         return coreagent_runner.send(session_id, prompt, **core_kwargs)
     _mark_ontology_turn_started(session_id, target.family, origin=origin)
     from frago.server.services.ui_session_runner import _accepts_kw
@@ -333,6 +336,8 @@ def send(
     }
     if not target.is_new and _accepts_kw(runner.send, "require_existing_session"):
         runner_kwargs["require_existing_session"] = True
+    if on_submitted is not None and _accepts_kw(runner.send, "on_submitted"):
+        runner_kwargs["on_submitted"] = on_submitted
     return runner.send(
         session_id,
         prompt,
@@ -614,6 +619,12 @@ def sanitize_user_facing_error(msg: str) -> str:
     text = str(msg or "").strip()
     if not text:
         return "发送失败，请稍后重试。"
+    from frago.ontology import STARTUP_FAILURE_NOTICES, render_startup_failure_notice
+
+    if text in STARTUP_FAILURE_NOTICES:
+        return render_startup_failure_notice(
+            text, surface="webui_workbench", kernel_display_name=None
+        )
     for pattern, friendly in _USER_ERROR_CANONICAL_PATTERNS:
         if pattern.search(text):
             return friendly
@@ -874,7 +885,7 @@ def _interrupt_and_reinject_impl(
             status = send_when_idle(session_id, prompt_text, landed=landed, confirm_s=15.0)
         except Exception as exc:
             with contextlib.suppress(Exception):
-                setattr(exc, "process_disturbed", True)
+                exc.process_disturbed = True  # type: ignore[attr-defined]
             raise
         if status != "landed":
             return {
@@ -960,7 +971,7 @@ def _interrupt_and_reinject_impl(
         except Exception as exc:
             if borrowed_quit_sent:
                 with contextlib.suppress(Exception):
-                    setattr(exc, "process_disturbed", True)
+                    exc.process_disturbed = True  # type: ignore[attr-defined]
             raise
 
     old_pids: tuple[int, ...] = ()
@@ -989,7 +1000,7 @@ def _interrupt_and_reinject_impl(
     except Exception as exc:
         if disturbed:
             with contextlib.suppress(Exception):
-                setattr(exc, "process_disturbed", True)
+                exc.process_disturbed = True  # type: ignore[attr-defined]
         raise
 
     if status != "landed":
@@ -1066,7 +1077,8 @@ def build_session_send_runtime_hooks(
     prompt_override: str | None = None,
     raw_text: str | None = None,
     cwd_hint: str | None = None,
-    wait: bool = True,
+    wait: bool = True,  # noqa: ARG001
+    on_submitted: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """构建给 ``SessionOntologyService`` 的五内核统一运行态回调表（Gate 3/4 单源）。"""
     from frago.server.services import (
@@ -1074,6 +1086,8 @@ def build_session_send_runtime_hooks(
         ui_session_runner,
         workbench_queue,
     )
+
+    hook_on_submitted = on_submitted
 
     def _probe_dispatch_state(sid: str) -> dict[str, Any]:
         target = resolve_target(sid, cwd_hint=cwd_hint)
@@ -1123,8 +1137,8 @@ def build_session_send_runtime_hooks(
         message: str = "",
         attachments: Sequence[Mapping[str, Any]] | None = None,
         skills: Sequence[str] | None = None,
-        employees: Sequence[str] | None = None,
-        source: str = "web",
+        employees: Sequence[str] | None = None,  # noqa: ARG001
+        source: str = "web",  # noqa: ARG001
         block_reason: str | None = None,
         queue_suspended: bool = False,
     ) -> dict[str, Any]:
@@ -1173,20 +1187,43 @@ def build_session_send_runtime_hooks(
         *,
         session_id: str,
         message: str = "",
-        attachments: Sequence[Mapping[str, Any]] | None = None,
-        skills: Sequence[str] | None = None,
-        employees: Sequence[str] | None = None,
+        attachments: Sequence[Mapping[str, Any]] | None = None,  # noqa: ARG001
+        skills: Sequence[str] | None = None,  # noqa: ARG001
+        employees: Sequence[str] | None = None,  # noqa: ARG001
         source: str = "web",
-        agent_kernel_id: str | None = None,
+        agent_kernel_id: str | None = None,  # noqa: ARG001
         origin: str | None = None,
+        on_submitted: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         final_prompt = prompt_override if prompt_override is not None else message
         eff_origin = origin or ("web" if source == "web" else "terminal")
+        send_kwargs: dict[str, Any] = {
+            "cwd_hint": cwd_hint,
+            "origin": eff_origin,
+        }
+        if on_submitted is not None or hook_on_submitted is not None:
+            submitted_lock = threading.Lock()
+            submitted_fired = False
+
+            def _combined_on_submitted() -> None:
+                nonlocal submitted_fired
+                with submitted_lock:
+                    if submitted_fired:
+                        return
+                    submitted_fired = True
+                if on_submitted is not None:
+                    with contextlib.suppress(Exception):
+                        on_submitted()
+                if hook_on_submitted is not None:
+                    with contextlib.suppress(Exception):
+                        hook_on_submitted()
+
+            if ui_session_runner._accepts_kw(send, "on_submitted"):
+                send_kwargs["on_submitted"] = _combined_on_submitted
         activation = send(
             session_id,
             final_prompt,
-            cwd_hint=cwd_hint,
-            origin=eff_origin,
+            **send_kwargs,
         )
         return {
             "status": activation.status,
@@ -1198,7 +1235,7 @@ def build_session_send_runtime_hooks(
     def _post_dispatch(
         *,
         session_id: str,
-        dispatch_result: Mapping[str, Any] | None = None,
+        dispatch_result: Mapping[str, Any] | None = None,  # noqa: ARG001
     ) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         with contextlib.suppress(record_reader.UnknownSessionFamily):
@@ -1253,9 +1290,9 @@ def build_session_send_runtime_hooks(
         *,
         session_id: str,
         message: str = "",
-        attachments: Sequence[Mapping[str, Any]] | None = None,
-        skills: Sequence[str] | None = None,
-        employees: Sequence[str] | None = None,
+        attachments: Sequence[Mapping[str, Any]] | None = None,  # noqa: ARG001
+        skills: Sequence[str] | None = None,  # noqa: ARG001
+        employees: Sequence[str] | None = None,  # noqa: ARG001
         source: str = "web",
         abort_epoch: int = 1,
         is_borrowed_harness: bool = False,

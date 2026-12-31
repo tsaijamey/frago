@@ -128,7 +128,7 @@ inputs:
   status:
     type: string
     required: false
-    description: "send 模式下为模板兜底字段；patch_card 模式下为冻结态状态（answered | superseded | expired）"
+    description: "send 模式下为模板兜底字段；patch_card 模式下为状态（pending | answered | auto_selected | superseded | rejected | expired）"
   summary_text:
     type: string
     required: false

@@ -73,6 +73,8 @@ from frago.ontology import (
     SESSION_LAUNCH_STAGES,
     SessionLaunchStage,
     classify_launch_failure_reason,
+    is_human_action_startup_failure,
+    render_startup_failure_notice,
 )
 from frago.server.services import workbench_agents
 
@@ -199,7 +201,7 @@ def _format_claim_timeout_error(display_name: str, timeout_s: float) -> str:
 
 
 def _humanize_launch_error(display_name: str, exc: BaseException) -> str:
-    """把底层启动/投喂异常清洗为面向普通用户的清晰中文说明，禁裸露英文堆栈与异常类名。"""
+    """把底层启动/投喂异常统一经本体唯一真源清洗为清晰中文说明，禁裸露堆栈与异常类名。"""
     if isinstance(exc, TmuxSendError):
         kind = getattr(exc, "error_kind", "other")
         if kind == "view_drifted":
@@ -208,18 +210,37 @@ def _humanize_launch_error(display_name: str, exc: BaseException) -> str:
             return f"{display_name} 启动后首句未能送达对话框，请重试。"
         if kind == "busy":
             return f"{display_name} 终端当前正忙，暂时无法接收新会话，请稍后重试。"
+        if kind in {
+            "session_record_missing",
+            "startup_auth_or_trust_blocked",
+            "startup_process_exited",
+        }:
+            reason_code = classify_launch_failure_reason(exc)
+            return render_startup_failure_notice(
+                reason_code,
+                surface="webui_workbench",
+                kernel_display_name=display_name,
+            )
         reason = (getattr(exc, "reason", "") or "").strip()
         if reason and _HAS_CJK_RE.search(reason) and not _RAW_STACK_OR_CLASS_RE.search(reason):
             return f"{display_name} 没起来：{reason.splitlines()[0][:160]}"
         return f"{display_name} 首句发送失败，请重试。"
 
     if isinstance(exc, TmuxStartupError):
-        tail = (getattr(exc, "tail", "") or "").lower()
-        if any(k in tail for k in ("login", "sign in", "unauthorized", "api key", "auth")):
-            return f"{display_name} 启动时等待登录或鉴权确认，请先完成登录后重试。"
-        if "trust" in tail:
-            return f"{display_name} 启动时等待目录信任确认，请检查工作目录权限后重试。"
-        return f"{display_name} 未能在启动阶段进入就绪状态，请稍后重试。"
+        reason_code = classify_launch_failure_reason(exc)
+        return render_startup_failure_notice(
+            reason_code,
+            surface="webui_workbench",
+            kernel_display_name=display_name,
+        )
+
+    if type(exc).__name__ in {"AgentUnavailable", "ProfileLaunchError", "CoreAgentUnavailable"}:
+        reason_code = classify_launch_failure_reason(exc)
+        return render_startup_failure_notice(
+            reason_code,
+            surface="webui_workbench",
+            kernel_display_name=display_name,
+        )
 
     raw = str(exc or "").strip()
     first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
@@ -250,7 +271,7 @@ def _has_zero_transcript_side_effect(launch: PendingLaunch) -> bool:
         if launch.agent_type == "agy":
             from frago.session import agy_store
 
-            t_path = agy_store.transcript_path(claimed)
+            t_path = agy_store.display_transcript_path(claimed)
             return not t_path.is_file() or t_path.stat().st_size <= 0
     except Exception:  # noqa: BLE001
         return False
@@ -268,7 +289,7 @@ def _reset_cold_start_retry_state(launch: PendingLaunch) -> None:
             agy_driver._LAUNCH_ANCHORS.pop(launch.handle, None)
             existing = agy_store.get_binding(launch.handle)
             if existing:
-                t_path = agy_store.transcript_path(existing)
+                t_path = agy_store.display_transcript_path(existing)
                 if not t_path.is_file() or t_path.stat().st_size <= 0:
                     agy_store.drop_binding(launch.handle)
 
@@ -827,9 +848,15 @@ def _run_first_turn(
                 runner.send(launch.handle, prompt, **send_kwargs)
                 break
             except (TmuxSendError, TmuxStartupError) as exc:
-                retryable_kind = isinstance(exc, TmuxStartupError) or (
+                retryable_kind = (
+                    isinstance(exc, TmuxStartupError)
+                    and not is_human_action_startup_failure(
+                        classify_launch_failure_reason(exc)
+                    )
+                ) or (
                     isinstance(exc, TmuxSendError)
-                    and getattr(exc, "error_kind", "other") in ("view_drifted", "submit_unconfirmed")
+                    and getattr(exc, "error_kind", "other")
+                    in ("view_drifted", "submit_unconfirmed")
                 )
                 can_retry = (
                     not native

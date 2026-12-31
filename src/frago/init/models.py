@@ -322,6 +322,29 @@ DesktopFps = Literal[15, 30, 60]
 DESKTOP_FPS_VALUES: tuple[int, ...] = (15, 30, 60)
 
 
+class DecisionAutoSelectConfig(BaseModel):
+    """全局默认决策倒计时自动选偏好（~/.frago/config.json -> decision_auto_select）。
+
+    零先验默认关闭（enabled=False），默认倒计时 180 秒（合法范围 30–3600 秒，受本体
+    DecisionInboxItem.auto_select_policy 约束）。仅当显式开启或单卡显式传入
+    --auto-select-after 且存在可见倒计时渲染表面时才允许布防自动选。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = False
+    default_seconds: int = 180
+
+    @field_validator("default_seconds")
+    @classmethod
+    def _validate_default_seconds(cls, v: int) -> int:
+        if isinstance(v, bool) or not (30 <= int(v) <= 3600):
+            raise ValueError(
+                f"Invalid decision_auto_select.default_seconds {v!r}; expected integer in 30..3600"
+            )
+        return int(v)
+
+
 class DesktopConfig(BaseModel):
     """虚拟桌面（Agent OS）设备级运行配置（~/.frago/config.json -> desktop）。
 
@@ -480,6 +503,9 @@ class Config(BaseModel):
 
     # 虚拟桌面（Agent OS）设备级运行配置（含三态播报模式 broadcast / mute_audio / silent）
     desktop: DesktopConfig = Field(default_factory=DesktopConfig)
+
+    # 决策卡全局默认倒计时自动选偏好（config.json -> decision_auto_select）。缺省 None = 关闭。
+    decision_auto_select: DecisionAutoSelectConfig | None = None
 
     # Metadata
     created_at: datetime = Field(default_factory=datetime.now)

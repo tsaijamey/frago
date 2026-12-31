@@ -61,14 +61,23 @@ def _line_count(path: Path) -> int:
         return sum(1 for _ in fh)
 
 
+def _has_truncated_backup(path: Path) -> bool:
+    """检查已有冷备 ``raw.jsonl`` 是否仍含精简版截断标记（``truncated_fields``）。"""
+    try:
+        return b'"truncated_fields"' in path.read_bytes()
+    except OSError:
+        return False
+
+
 def sync_agy_session(conv: agy_store.AgyConversation) -> str | None:
     """备份单个会话。有实质变化时返回会话编号，无变化返回 None。
 
-    转录被 agy 重写过（源比手上这份短）时整份重写，不追加——与 ``codex_sync`` 同一条
-    处理。追加会让两份内容套在一起，而备份要的是"本来的样子"。
+    优先备份未截断的 ``transcript_full.jsonl``（缺失时退回 ``transcript.jsonl``）。
+    转录被 agy 重写过（源比手上这份短），或旧备份曾从截断版同步且完整版现已就绪时整份重写，
+    不追加——与 ``codex_sync`` 同一条处理。
     """
     session_id = conv.conversation_id
-    source = agy_store.transcript_path(session_id)
+    source = agy_store.display_transcript_path(session_id)
     try:
         source_lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
         source_mtime = source.stat().st_mtime
@@ -78,7 +87,11 @@ def sync_agy_session(conv: agy_store.AgyConversation) -> str | None:
     backup = raw_backup_path(session_id)
     backed_up = _line_count(backup)
 
-    if len(source_lines) < backed_up:
+    if len(source_lines) < backed_up or (
+        backed_up > 0
+        and source.name == "transcript_full.jsonl"
+        and _has_truncated_backup(backup)
+    ):
         offset, mode, action = 0, "w", "rewritten"
     elif len(source_lines) > backed_up:
         offset, mode, action = backed_up, "a", "created" if backed_up == 0 else "appended"
@@ -127,7 +140,7 @@ def sync_agy_sessions(*, since_mtime_cache: dict[str, float] | None = None) -> A
                 result.skipped += 1
                 continue
 
-            if not agy_store.transcript_path(sid).exists():
+            if not agy_store.display_transcript_path(sid).exists():
                 # 摘要库里有这一行、转录却不在：那是一场空会话（agy 连一次输入都没记下）。
                 # 没有源可备，跳过，NEVER 为它建一个空的备份目录。时刻照记，免得每轮都
                 # 来探一次盘。

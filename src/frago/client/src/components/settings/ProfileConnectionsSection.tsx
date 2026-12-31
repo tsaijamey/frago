@@ -11,6 +11,8 @@ import type {
   ConnectionsResponse,
   ModelRankingItem,
   ProfileItem,
+  ProxyAdvisoryAffectedConnection,
+  ProxyPathAdvisorySnapshot,
 } from '@/types/api';
 import { sanitizeEndpointHost } from '@/ontology/readonlyProjection';
 import {
@@ -21,6 +23,7 @@ import {
 
 interface ProfileConnectionsSectionProps {
   connections: ConnectionsResponse | null;
+  proxyAdvisory?: ProxyPathAdvisorySnapshot | null;
   readyItems: ModelRankingItem[];
   onJumpToProfiles: () => void;
 }
@@ -38,10 +41,22 @@ interface ProfileRowMeta {
 
 export default function ProfileConnectionsSection({
   connections,
+  proxyAdvisory = null,
   readyItems,
   onJumpToProfiles,
 }: ProfileConnectionsSectionProps) {
   const { t } = useTranslation();
+
+  const affectedByProfileId = useMemo(() => {
+    const map = new Map<string, ProxyAdvisoryAffectedConnection>();
+    if (!proxyAdvisory || proxyAdvisory.status === 'ok') return map;
+    for (const conn of proxyAdvisory.affected_connections) {
+      if (conn.check_status !== 'migrated_ok') {
+        map.set(conn.profile_id, conn);
+      }
+    }
+    return map;
+  }, [proxyAdvisory]);
 
   const rows = useMemo<ProfileRowMeta[]>(() => {
     const rawProfiles = (connections?.connections ?? []).filter((p) => p.kind !== 'official');
@@ -147,14 +162,41 @@ export default function ProfileConnectionsSection({
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row) => (
+                {rows.map((row) => {
+                  const affectedConn = affectedByProfileId.get(row.profile.id) ?? null;
+                  const advBadgeText = affectedConn && proxyAdvisory
+                    ? proxyAdvisory.severity === 'expired' || proxyAdvisory.status === 'expired'
+                      ? t('settings.models.proxyAdvisory.rowBadgeExpired')
+                      : proxyAdvisory.severity === 'urgent' && proxyAdvisory.days_remaining !== null
+                        ? t('settings.models.proxyAdvisory.rowBadgeUrgent', {
+                            date: proxyAdvisory.cutoff_date || '',
+                            days: proxyAdvisory.days_remaining,
+                          })
+                        : t('settings.models.proxyAdvisory.rowBadgeAdvisory')
+                    : null;
+                  return (
                   <tr key={row.profile.id} data-testid={`mrank-profile-row-${row.profile.id}`}>
                     <td
                       className="mrank-td-profile"
                       data-label={t('settings.models.profiles.colProfile')}
                     >
-                      <div className="mrank-pname" title={row.profile.name}>
-                        {row.profile.name}
+                      <div className="mrank-pname-row">
+                        <div className="mrank-pname" title={row.profile.name}>
+                          {row.profile.name}
+                        </div>
+                        {advBadgeText && (
+                          <span
+                            className={`mrank-proxy-row-badge ${
+                              proxyAdvisory?.severity === 'urgent' ||
+                              proxyAdvisory?.severity === 'expired'
+                                ? 'is-urgent'
+                                : 'is-advisory'
+                            }`}
+                            data-testid={`mrank-profile-proxy-advisory-${row.profile.id}`}
+                          >
+                            {advBadgeText}
+                          </span>
+                        )}
                       </div>
                       <div className="mrank-phost" title={row.host}>
                         {row.host}
@@ -245,7 +287,8 @@ export default function ProfileConnectionsSection({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

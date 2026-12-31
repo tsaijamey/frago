@@ -30,7 +30,12 @@ import {
 } from 'lucide-react';
 import type { EmployeePost, EmployeeWorkSource } from '@/hooks/useEmployees';
 import { useEmployeeSessions } from '@/hooks/useEmployeeSessions';
+import { useStalledReconcile } from '@/hooks/useSessionIndexHealth';
 import { useProjectedSessionList } from '@/hooks/useOptimisticSessionProjection';
+import {
+  canReconcileStalledSession,
+  isSessionPlaceholderHandle,
+} from '@/ontology/runtime';
 import {
   TODAY_WINDOW_MS,
   activityTs,
@@ -41,7 +46,7 @@ import type { SessionLaunch } from '@/hooks/useSessionLaunch';
 import type { EmployeeModalQueueItem } from '@/utils/employeeModalQueue';
 import NewSessionModal, { type NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
 import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
-import { shortAge } from '@/components/sessionWorkbench/SessionItem';
+import { formatStalledMetaText, shortAge } from '@/components/sessionWorkbench/SessionItem';
 import { useUIStore } from '@/stores/uiStore';
 import { OsV2LaunchPlaceholderCard } from './OsV2LaunchUI';
 import OsV2InlineDecisionCard from './OsV2InlineDecisionCard';
@@ -150,11 +155,18 @@ export default function OsV2EmployeeMultiTaskCanvas({
   const [creating, setCreating] = useState(false);
   const [retryDraft, setRetryDraft] = useState<NewSessionDraft | null>(null);
   const [abnormalExpanded, setAbnormalExpanded] = useState(false);
+  const [stalledExpanded, setStalledExpanded] = useState(false);
   const [expandedDecisionId, setExpandedDecisionId] = useState<string | null>(null);
+
+  const stalledReconcile = useStalledReconcile(() => {
+    empSessions.reload();
+    onSessionsChanged?.();
+  });
 
   // 切换员工或时间窗时重置折叠与展开游标
   useEffect(() => {
     setAbnormalExpanded(false);
+    setStalledExpanded(false);
     setExpandedDecisionId(null);
   }, [employee?.member_post_id, timeWindow]);
 
@@ -197,6 +209,7 @@ export default function OsV2EmployeeMultiTaskCanvas({
     const cutoff = Date.now() - TODAY_WINDOW_MS;
     const q = searchQuery.trim().toLowerCase();
     return projectedMergedSessions.filter((s) => {
+      if (isSessionPlaceholderHandle(s)) return false;
       if (timeWindow === '24h' && !isV2SessionRunning(s) && activityTs(s) < cutoff) {
         return false;
       }
@@ -755,6 +768,95 @@ export default function OsV2EmployeeMultiTaskCanvas({
               </section>
             ) : null}
 
+            {/* 2.6 Top-1 待核实停滞（异常与中断下方独立柔和琥珀灰默认折收条；0 条彻底隐藏） */}
+            {masterDetail.stalled.length > 0 ? (() => {
+              const reconcilableIds = masterDetail.stalled
+                .filter((s) => canReconcileStalledSession(s))
+                .map((s) => s.session_id);
+              return (
+                <section className="v2-l2-sec v2-l2-stalled-sec" data-testid="v2-l2-stalled-section">
+                  <div className="v2-l2-stalled-bar">
+                    <button
+                      type="button"
+                      className="v2-l2-stalled-toggle"
+                      data-testid="v2-l2-stalled-toggle"
+                      aria-expanded={stalledExpanded}
+                      title={t('workbench.stalled.sectionHint')}
+                      onClick={() => setStalledExpanded((v) => !v)}
+                    >
+                      {stalledExpanded ? (
+                        <ChevronDown size={13} strokeWidth={1.9} aria-hidden="true" />
+                      ) : (
+                        <ChevronRight size={13} strokeWidth={1.9} aria-hidden="true" />
+                      )}
+                      <span className="v2-l2-stalled-dot" aria-hidden="true" />
+                      <span className="v2-l2-stalled-title">
+                        {t('workbench.stalled.sectionTitle')}
+                      </span>
+                      <span className="v2-l2-stalled-cnt" data-testid="v2-l2-stalled-count">
+                        {masterDetail.stalled.length}
+                      </span>
+                    </button>
+                    {reconcilableIds.length > 0 ? (
+                      <button
+                        type="button"
+                        className="v2-l2-stalled-archive-btn"
+                        data-testid="v2-l2-stalled-archive-all"
+                        disabled={stalledReconcile.reconcilingBatch}
+                        onClick={() => void stalledReconcile.reconcileAll(reconcilableIds)}
+                      >
+                        {stalledReconcile.reconcilingBatch
+                          ? t('workbench.stalled.archiving')
+                          : t('workbench.stalled.archiveAll')}
+                      </button>
+                    ) : null}
+                  </div>
+                  {stalledExpanded ? (
+                    <div className="v2-l2-stalled-list" data-testid="v2-l2-stalled-list">
+                      {masterDetail.stalled.map((s) => {
+                        const title = cleanV2SessionTitle(s);
+                        const meta = formatStalledMetaText(s, t);
+                        const rowBusy =
+                          stalledReconcile.reconcilingBatch ||
+                          stalledReconcile.reconcilingIds.has(s.session_id);
+                        return (
+                          <div
+                            key={s.session_id}
+                            className="v2-l2-stalled-row"
+                            data-testid={`v2-l2-stalled-row-${s.session_id}`}
+                          >
+                            <button
+                              type="button"
+                              className="v2-l2-stalled-row-main"
+                              onClick={() => onSelectSession(s.session_id, s)}
+                            >
+                              <span className="v2-l2-stalled-row-t" title={title}>
+                                {title}
+                              </span>
+                              <span className="v2-l2-stalled-row-meta">{meta}</span>
+                            </button>
+                            {canReconcileStalledSession(s) ? (
+                              <button
+                                type="button"
+                                className="v2-l2-stalled-end-btn"
+                                data-testid={`v2-l2-stalled-end-${s.session_id}`}
+                                disabled={rowBusy}
+                                onClick={() => void stalledReconcile.reconcileOne(s.session_id)}
+                              >
+                                {rowBusy
+                                  ? t('workbench.stalled.archiving')
+                                  : t('workbench.stalled.markEnded')}
+                              </button>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </section>
+              );
+            })() : null}
+
             {/* 3. 今日已交付（单一玻璃纸片容器，未读青点优先 + 钟点倒序） */}
             {masterDetail.todayDelivered.length > 0 ? (
               <section className="v2-l2-sec" data-testid="v2-l2-today-section">
@@ -785,7 +887,8 @@ export default function OsV2EmployeeMultiTaskCanvas({
               </section>
             ) : masterDetail.decision.length === 0 &&
               runningTotal === 0 &&
-              masterDetail.abnormal.length === 0 ? (
+              masterDetail.abnormal.length === 0 &&
+              masterDetail.stalled.length === 0 ? (
               <div className="v2-l2-today-empty" data-testid="v2-l2-today-empty">
                 <div className="v2-l2-today-empty-t">{t('osV2.l2.todayEmptyTitle')}</div>
                 <div className="v2-l2-today-empty-d">{t('osV2.l2.todayEmptyDesc')}</div>
@@ -808,6 +911,7 @@ export default function OsV2EmployeeMultiTaskCanvas({
                             masterDetail.decision.length -
                             masterDetail.running.length -
                             masterDetail.abnormal.length -
+                            masterDetail.stalled.length -
                             masterDetail.todayDelivered.length
                         )
                       : masterDetail.history.length
@@ -868,6 +972,7 @@ export default function OsV2EmployeeMultiTaskCanvas({
                             masterDetail.decision.length -
                             masterDetail.running.length -
                             masterDetail.abnormal.length -
+                            masterDetail.stalled.length -
                             masterDetail.todayDelivered.length
                         )
                       : masterDetail.history.length

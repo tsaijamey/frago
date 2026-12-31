@@ -65,6 +65,7 @@ def test_agent_driver_facets_structure() -> None:
         "context_watermark",
         "hook_injection",
         "subscription_probe",
+        "startup_readiness",
     }
 
 

@@ -552,18 +552,11 @@ def _resolve_record_file(session_id: str) -> Path | None:
             if candidate.is_file():
                 return candidate
 
-        gemini_brain = (
-            Path.home()
-            / ".gemini"
-            / "antigravity-cli"
-            / "brain"
-            / session_id
-            / ".system_generated"
-            / "logs"
-            / "transcript.jsonl"
-        )
-        if gemini_brain.is_file():
-            return gemini_brain
+        from frago.session import agy_store
+
+        agy_file = agy_store.find_session_file(session_id)
+        if agy_file is not None and agy_file.is_file():
+            return agy_file
 
         from frago.session import codex_store
 

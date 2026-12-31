@@ -2346,6 +2346,46 @@ def _scan_sessions(
                     c.session_id: c for c in record_reader.list_sessions(liveness=liveness_hint)
                 }
 
+    # Top-1 账本游标解冻（PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）：
+    # 1) 游标推进不再受限于 ~/.frago/sessions 冷档案，直接由 SessionOntologyService 增量记录驱动；
+    # 2) 对本体缺失 employee_id 但原生首句/提示头含 <frago-employee id="..."> 的窗口增量会话自动补认领并回写本体；
+    # 3) 静态隔离临时工 client-custom-assistant（仅精确匹配时归其本人，绝不串入其他岗）。
+    emp_tag_re = re.compile(r'<frago-employee\b[^>]*\bid="([^"]+)"')
+    for sid_onto, onto_rec in onto_map.items():
+        raw_ts = getattr(onto_rec, "updated_at", None) or getattr(onto_rec, "created_at", None)
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0:
+            onto_stamp = datetime.fromtimestamp(float(raw_ts)).isoformat(timespec="seconds")
+        else:
+            onto_stamp = str(raw_ts or "")
+        if onto_stamp and onto_stamp > watermark:
+            watermark = onto_stamp
+        if sid_onto in bloodline_ids:
+            continue
+        if (
+            getattr(onto_rec, "relation_kind", None) == "clone"
+            or int(getattr(onto_rec, "clone_depth", 0) or 0) >= 1
+        ):
+            continue
+        if cursor.sessions_through and onto_stamp and onto_stamp < cursor.sessions_through:
+            continue
+        existing_emp = str(getattr(onto_rec, "employee_id", "") or "").strip()
+        if existing_emp == record.member_post_id:
+            bloodline_ids.add(sid_onto)
+            continue
+        if not existing_emp:
+            prompt_head = str(getattr(onto_rec, "prompt_head", "") or "")
+            tag_m = emp_tag_re.search(prompt_head)
+            detected_emp = tag_m.group(1).strip() if tag_m else ""
+            if detected_emp == record.member_post_id:
+                bloodline_ids.add(sid_onto)
+                # 仅在合法可写且非跨岗污染前提下回写本体 employee_id
+                with contextlib.suppress(Exception):
+                    from frago.session.service import can_write_ontology_store
+
+                    if can_write_ontology_store(onto_svc):
+                        onto_rec.employee_id = detected_emp
+                        onto_svc.store.save(onto_rec)
+
     # 额外增量检查新出现的会话目录（只认显式 <frago-employee id="..."> 标记，绝不关键词扫表）
     if sessions_root.is_dir():
         candidates: list[tuple[str, str, Path, dict[str, Any]]] = []

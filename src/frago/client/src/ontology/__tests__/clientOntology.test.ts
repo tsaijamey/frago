@@ -11,7 +11,32 @@ import {
   CLIENT_ONTOLOGY_SCHEMA,
   ACTIVE_DISPATCH_RUN_STATES,
   CHANNEL_ROLLOVER_KINDS,
+  DECISION_INBOX_SCOPES,
+  DECISION_INBOX_SORT_MODES,
   DISPATCH_EXECUTION_OUTCOMES,
+  OPTIMISTIC_ANSWERED_CARD_GUARD_MS,
+  RIGHT_ASIDE_DECISIONS_MAX_VISIBLE,
+  RIGHT_ASIDE_DECISIONS_PROJECTION_FIELDS,
+  RIGHT_ASIDE_DECISIONS_REALTIME_EVENTS,
+  RIGHT_ASIDE_DECISIONS_WINDOW_DAYS,
+  evaluateTrailingDecisionCardState,
+  isDecisionItemClearedByOverlay,
+  projectRightAsidePendingDecisions,
+  projectSessionWithRealtimeOverlay,
+  projectSessionsWithRealtimeOverlay,
+  GUARD_ACTION_SUMMARY_CODES,
+  GUARD_BLOCK_CATEGORIES,
+  GUARD_GUIDANCE_CODES,
+  GUARD_TARGET_KINDS,
+  PROXY_ADVISORY_CHECK_STATUSES,
+  PROXY_ADVISORY_MIGRATION_STEP_CODES,
+  PROXY_ADVISORY_REASON_CODES,
+  PROXY_ADVISORY_SEVERITIES,
+  PROXY_ADVISORY_STATUSES,
+  SESSION_INDEX_HEALTH_REASON_CODES,
+  SESSION_INDEX_HEALTH_STATUSES,
+  SESSION_LIVENESS_TIERS,
+  STALLED_REASON_CODES,
   WHISPER_CHANNEL_ROLES,
   WHISPER_CHANNEL_STATES,
   WHISPER_EXTENDED_PUBLIC_FIELDS,
@@ -26,6 +51,19 @@ import {
   RELAY_LINK_HEALTH_STATES,
   REMOTE_ASSIST_RULE_READ_CHOICES,
   REMOTE_ASSIST_RULE_CHANGE_CHOICES,
+  canReconcileStalledSession,
+  hasGuardBlockProjection,
+  isSessionPlaceholderHandle,
+  isSessionRunningProjection,
+  isSessionSuspectStalled,
+  normalizeProxyPathAdvisorySnapshot,
+  normalizeSessionIndexHealthSnapshot,
+  projectGuardBlock,
+  projectProxyPathAdvisory,
+  projectSessionIndexHealth,
+  shouldHideGuardCallArgs,
+  shouldHideGuardRaw,
+  shouldShowSettingsProxyBadge,
   buildDesktopHandoffLayout,
   getWhisperChannelPriorityTier,
   groupChannelConversations,
@@ -68,6 +106,7 @@ import {
   RECONCILE_MAX_BATCH_SESSIONS,
   RUNTIME_QUOTA_SIGNAL_KINDS,
   SESSION_LAUNCH_FAILURE_CODES,
+  SESSION_LAUNCH_HUMAN_ACTION_CODES,
   SESSION_LAUNCH_PROJECTION_FIELDS,
   SESSION_LAUNCH_REALTIME_EVENTS,
   SESSION_LAUNCH_STAGES,
@@ -86,10 +125,13 @@ import {
   getIntentLifecycleState,
   getNextOptimisticProjectionExpiryMs,
   hasOptimisticRunningProjection,
+  inferFailedStepStageFromCode,
   isHarnessDisabled,
   isHarnessOfficiallySubscribed,
   isQuotaGroupLow,
   isQueueCircuitBreakerBlockReason,
+  isSessionLaunchFailureCode,
+  isSessionLaunchHumanActionCode,
   matchesEmployeeSourceCountsFilter,
   matchesTaskSourceFilter,
   mergeHarnessSubscriptionItems,
@@ -174,12 +216,15 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.8.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表含 ServerlessGistChannelProjection 与 RemoteAssistSessionProjection 并通过全部自省与零密钥剥离验证', () => {
-    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.8.0');
+  it('v2.9.0 轻投影增量声明：+R 严格锁定 3 个不新增，14 项只读表面投影登记表与后端 frago.json v1.9.0 对齐并通过全部自省与零密钥剥离验证', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.9.0');
+    expect(CLIENT_ONTOLOGY_SCHEMA.authority_ontology_version).toBe('1.9.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
-      'PM-RELEASE-20261228-SOCIAL-ASSIST-1',
+      'PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2 / PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1 / PM-RELEASE-20261229-TOP2-SECURITY-GATE-1 / PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1',
     );
     expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('dispatch_rev');
+    expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('sync_rev');
+    expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('advisory_rev');
     expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
     const projIds = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.map((p) => p.projection_id);
     expect(projIds).toEqual([
@@ -192,6 +237,44 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       'ChannelSessionRolloverProjection',
       'ServerlessGistChannelProjection',
       'RemoteAssistSessionProjection',
+      'RightAsidePendingDecisionsProjection',
+      'SessionLivenessProjection',
+      'SessionIndexHealthProjection',
+      'ProxyPathAdvisoryProjection',
+      'RecordGuardBlockProjection',
+    ]);
+
+    const rightAsideProjSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'RightAsidePendingDecisionsProjection',
+    ) as
+      | {
+          authority_source?: string;
+          release_ref?: string;
+          allowed_scopes?: string[];
+          allowed_sort_modes?: string[];
+          max_visible_items?: number;
+          default_session_window_days?: number;
+          projection_fields?: string[];
+          realtime_events?: string[];
+        }
+      | undefined;
+    expect(rightAsideProjSchema?.authority_source).toBe(
+      'src/frago/ontology/frago.json#DecisionInboxItem',
+    );
+    expect(rightAsideProjSchema?.release_ref).toBe(
+      'PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2',
+    );
+    expect(rightAsideProjSchema?.allowed_scopes).toEqual([...DECISION_INBOX_SCOPES]);
+    expect(rightAsideProjSchema?.allowed_sort_modes).toEqual([...DECISION_INBOX_SORT_MODES]);
+    expect(rightAsideProjSchema?.max_visible_items).toBe(RIGHT_ASIDE_DECISIONS_MAX_VISIBLE);
+    expect(rightAsideProjSchema?.default_session_window_days).toBe(
+      RIGHT_ASIDE_DECISIONS_WINDOW_DAYS,
+    );
+    expect(rightAsideProjSchema?.projection_fields).toEqual([
+      ...RIGHT_ASIDE_DECISIONS_PROJECTION_FIELDS,
+    ]);
+    expect(rightAsideProjSchema?.realtime_events).toEqual([
+      ...RIGHT_ASIDE_DECISIONS_REALTIME_EVENTS,
     ]);
 
     const whisperProjSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
@@ -606,18 +689,60 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       (p) => p.projection_id === 'SessionLaunchStageProjection',
     ) as
       | {
+          authority_ontology_version?: string;
+          release_ref?: string;
           allowed_stages?: string[];
           allowed_failure_codes?: string[];
+          human_action_required_codes?: string[];
           projection_fields?: string[];
           realtime_events?: string[];
         }
       | undefined;
+    expect(launchProj?.authority_ontology_version).toBe('1.9.0');
+    expect(launchProj?.release_ref).toBe('PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1');
     expect(launchProj?.allowed_stages).toEqual([...SESSION_LAUNCH_STAGES]);
     expect(launchProj?.allowed_failure_codes).toEqual([...SESSION_LAUNCH_FAILURE_CODES]);
+    expect(launchProj?.human_action_required_codes).toEqual([...SESSION_LAUNCH_HUMAN_ACTION_CODES]);
     expect(launchProj?.projection_fields).toEqual([...SESSION_LAUNCH_PROJECTION_FIELDS]);
     expect(launchProj?.projection_fields).toHaveLength(17);
-    expect(launchProj?.allowed_failure_codes).toHaveLength(11);
+    expect(launchProj?.allowed_failure_codes).toHaveLength(17);
+    expect(launchProj?.human_action_required_codes).toHaveLength(6);
     expect(launchProj?.realtime_events).toEqual([...SESSION_LAUNCH_REALTIME_EVENTS]);
+    for (const humanCode of SESSION_LAUNCH_HUMAN_ACTION_CODES) {
+      expect(isSessionLaunchFailureCode(humanCode)).toBe(true);
+      expect(isSessionLaunchHumanActionCode(humanCode)).toBe(true);
+    }
+    expect(isSessionLaunchHumanActionCode('startup_process_exited')).toBe(false);
+    expect(isSessionLaunchHumanActionCode('startup_session_missing')).toBe(false);
+    expect(isSessionLaunchHumanActionCode('kernel_unavailable')).toBe(false);
+
+    // PM-RELEASE-20261230-ONTOLOGY-STARTUP-READINESS-1：新增 6 码受控投影与 launching 阶段映射
+    const addedSixCodes = [
+      'startup_onboarding_required',
+      'startup_modal_blocked',
+      'startup_single_writer_locked',
+      'startup_process_exited',
+      'startup_session_missing',
+      'startup_quota_or_billing_blocked',
+    ] as const;
+    for (const code of addedSixCodes) {
+      expect(isSessionLaunchFailureCode(code)).toBe(true);
+      expect(inferFailedStepStageFromCode(code)).toBe('launching');
+      const proj = normalizeSessionLaunchProjection({
+        handle: `webui-${code}`,
+        stage: 'failed',
+        error: '启动受阻',
+        error_code: code,
+      });
+      expect(proj?.error_code).toBe(code);
+      expect(projectLaunchStepStates('failed', null, code)).toMatchObject({
+        step1: 'failed',
+        step2: 'waiting',
+        step3: 'waiting',
+        line12: 'failed',
+        activeStepIndex: 1,
+      });
+    }
 
     // 严格只读投影：原样采信服务端 stage 与 error_code，绝不靠正则从 error 文本猜 error_code
     const normalized = normalizeSessionLaunchProjection({
@@ -2062,5 +2187,624 @@ describe('Gate 1–3：ChannelSessionRolloverProjection（事项 B 消息通道�
     expect(layout.supersededIds.has('d1')).toBe(true);
     expect(layout.supersededIds.has('cross-desk')).toBe(false);
     expect(layout.supersededBelowOf.get('cross-desk')).toBeUndefined();
+  });
+
+  it('PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2：右侧待确认决策公共区只读投影（排除 current、去重、最老前三排序、递补与空态收起）', () => {
+    const items = [
+      {
+        proposal_id: 'session:s-4',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-4',
+        title: '第四老问题',
+        card_created_at: 1_798_500_400,
+        card_record_id: 'rec-4',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'session:s-1',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-1',
+        title: '最老问题',
+        card_created_at: 1_798_500_100,
+        card_record_id: 'rec-1',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'dec_dup_channel',
+        source: 'channel_card',
+        status: 'pending',
+        session_id: 's-1',
+        title: '同会话更晚的重复渠道卡（应去重丢弃）',
+        card_created_at: 1_798_500_150,
+        card_record_id: 'rec-1b',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'session:s-cur',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-cur',
+        title: '当前会话待拍板',
+        card_created_at: 1_798_500_050,
+        card_record_id: 'rec-cur',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'session:s-3',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-3',
+        title: '第三老问题',
+        card_created_at: 1_798_500_300,
+        card_record_id: 'rec-3',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'session:s-2',
+        source: 'session',
+        status: 'pending',
+        session_id: 's-2',
+        title: '第二老问题',
+        card_created_at: 1_798_500_200,
+        card_record_id: 'rec-2',
+        is_navigable_session: true,
+      },
+      {
+        proposal_id: 'dec_sched',
+        source: 'schedule',
+        status: 'pending',
+        session_id: 's-sched',
+        title: '定时提案不应入公共区',
+        card_created_at: 1_798_500_010,
+        is_navigable_session: false,
+      },
+      {
+        proposal_id: 'session:s-snoozed',
+        source: 'session',
+        status: 'snoozed',
+        session_id: 's-snoozed',
+        title: '已搁置不应入公共区',
+        card_created_at: 1_798_500_020,
+        is_navigable_session: true,
+      },
+    ];
+
+    // 1. 排除 currentSessionId 后其余 4 条 -> 严格最老升序截取前 3，overflowCount = 1
+    const overflow = projectRightAsidePendingDecisions(items, { currentSessionId: 's-cur' });
+    expect(overflow.totalGlobalPending).toBe(5);
+    expect(overflow.totalOthers).toBe(4);
+    expect(overflow.overflowCount).toBe(1);
+    expect(overflow.visibleItems.map((i) => i.session_id)).toEqual(['s-1', 's-2', 's-3']);
+
+    // 2. s-1 本地即时消退后，s-4 自动递补进前 3 且无溢出
+    const afterClear = projectRightAsidePendingDecisions(items, {
+      currentSessionId: 's-cur',
+      isItemCleared: (item) => item.session_id === 's-1',
+    });
+    expect(afterClear.totalOthers).toBe(3);
+    expect(afterClear.overflowCount).toBe(0);
+    expect(afterClear.visibleItems.map((i) => i.session_id)).toEqual(['s-2', 's-3', 's-4']);
+
+    // 3. 总 3 含 current -> 仅列其余 2 条
+    const total3 = projectRightAsidePendingDecisions(
+      items.filter((i) => ['s-cur', 's-1', 's-2'].includes(i.session_id ?? '')),
+      { currentSessionId: 's-cur' },
+    );
+    expect(total3.totalGlobalPending).toBe(3);
+    expect(total3.totalOthers).toBe(2);
+    expect(total3.overflowCount).toBe(0);
+    expect(total3.visibleItems.map((i) => i.session_id)).toEqual(['s-1', 's-2']);
+
+    // 4. 仅 current 有卡 -> totalOthers = 0，整块隐藏
+    const onlyCurrent = projectRightAsidePendingDecisions(
+      items.filter((i) => i.session_id === 's-cur'),
+      { currentSessionId: 's-cur' },
+    );
+    expect(onlyCurrent.totalGlobalPending).toBe(1);
+    expect(onlyCurrent.totalOthers).toBe(0);
+    expect(onlyCurrent.visibleItems).toEqual([]);
+  });
+
+  it('PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2：全站统一实时状态投影（runtime 鲜活切片、full_tail 流内已答硬护栏与卡片锚定防 30s 回弹）', () => {
+    const cardTsMs = 1_798_518_000_000;
+    const replyTsMs = cardTsMs + 10_000;
+    const staleSession: {
+      session_id: string;
+      status: string;
+      running?: boolean;
+      lifecycle_state: string;
+      need_decision: boolean;
+      last_active_at: number;
+      last_reply_at: number;
+    } = {
+      session_id: 'sid-stuck',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      last_active_at: cardTsMs,
+      last_reply_at: cardTsMs,
+    };
+
+    // 1. 消费 session_updated / reconcile 实时 runtime 切片 -> 立即压制陈旧 need_decision 并投影 running
+    const byRuntime = projectSessionWithRealtimeOverlay(
+      staleSession,
+      {
+        runtime: {
+          running: true,
+          needDecision: false,
+          status: 'running',
+          realtimeUpdatedAtMs: replyTsMs,
+        },
+      },
+      replyTsMs + 2_000,
+    );
+    expect(byRuntime.status).toBe('running');
+    expect(byRuntime.running).toBe(true);
+    expect(byRuntime.need_decision).toBe(false);
+
+    // 2. L3 完整尾页（full_tail）流内已答硬护栏：即便列表快照滞留 need_decision: true，流内已答强制压制
+    const fullTailRecords: MinimalRecordLike[] = [
+      {
+        id: 'card-rec-1',
+        session_id: 'sid-stuck',
+        seq: 46,
+        ts: cardTsMs,
+        kind: 'agent.say',
+        agent_path: [],
+        payload: {
+          text: '请拍板：\n```answer-needed-by-human\ntype: single-choice\nquestion: 继续？\n```',
+        },
+      },
+      {
+        id: 'user-rec-2',
+        session_id: 'sid-stuck',
+        seq: 47,
+        ts: replyTsMs,
+        kind: 'user.say',
+        agent_path: [],
+        payload: { text: '【answer】A · 继续 —— 推进阶段二' },
+      },
+    ];
+    const evalFull = evaluateTrailingDecisionCardState(fullTailRecords, 'full_tail');
+    expect(evalFull.trustworthy).toBe(true);
+    expect(evalFull.hasTrailingUnansweredCard).toBe(false);
+    expect(evalFull.answeredAfterCard).toBe(true);
+    expect(evalFull.answeredCardRecordIds).toEqual(['card-rec-1']);
+
+    // 非 full_tail（如 partial_probe）不误触发硬护栏
+    const evalProbe = evaluateTrailingDecisionCardState(fullTailRecords, 'partial_probe');
+    expect(evalProbe.trustworthy).toBe(false);
+
+    const byFullTail = projectSessionWithRealtimeOverlay(
+      staleSession,
+      {
+        records: { items: fullTailRecords, loaded: true, windowKind: 'full_tail' },
+      },
+      replyTsMs + 60_000,
+    );
+    expect(byFullTail.need_decision).toBe(false);
+
+    // 3. 锚定卡片的 settled decision_answer 意图：
+    //    - 即使 USER_INPUT 推高了 last_active_at (>= submittedAt) 且超过 30s（如 45s），同一张旧卡不回弹；
+    //    - 一旦后端发出新一轮更晚的卡片（新 recordId 且更晚 card_created_at），立刻放行绝不误消。
+    const settledCardIntent = mkIntent({
+      clientIntentId: 'dec-anchor-1',
+      sessionId: 'sid-stuck',
+      kind: 'decision_answer',
+      recordId: 'card-rec-1',
+      lifecycleState: 'settled',
+      createdAt: replyTsMs,
+      updatedAt: replyTsMs + 500,
+    });
+    const oldCardItem = {
+      proposal_id: 'session:sid-stuck',
+      session_id: 'sid-stuck',
+      status: 'pending',
+      card_record_id: 'card-rec-1',
+      card_created_at: cardTsMs / 1000,
+    };
+    const bumpedRawSession = {
+      ...staleSession,
+      last_active_at: replyTsMs + 2_000,
+    };
+    expect(
+      isDecisionItemClearedByOverlay(
+        oldCardItem,
+        { optimistic: [settledCardIntent] },
+        bumpedRawSession,
+        replyTsMs + 45_000,
+      ),
+    ).toBe(true);
+    // 超过 180s 安全上限后自动释放
+    expect(
+      isDecisionItemClearedByOverlay(
+        oldCardItem,
+        { optimistic: [settledCardIntent] },
+        bumpedRawSession,
+        replyTsMs + OPTIMISTIC_ANSWERED_CARD_GUARD_MS + 2_000,
+      ),
+    ).toBe(false);
+
+    // 新一轮新卡（card_created_at > replyTsMs）立即展示不被误消
+    const newerCardItem = {
+      proposal_id: 'session:sid-stuck',
+      session_id: 'sid-stuck',
+      status: 'pending',
+      card_record_id: 'card-rec-99',
+      card_created_at: (replyTsMs + 12_000) / 1000,
+    };
+    expect(
+      isDecisionItemClearedByOverlay(
+        newerCardItem,
+        { optimistic: [settledCardIntent] },
+        bumpedRawSession,
+        replyTsMs + 15_000,
+      ),
+    ).toBe(false);
+
+    // 批量投影无命中时保持原引用不变
+    const list = [staleSession];
+    expect(projectSessionsWithRealtimeOverlay(list, {}, replyTsMs)).toBe(list);
+  });
+});
+
+describe('v2.9.0 Gate 1 & Gate 3: Top-1/Top-2 readonly projections and anti-regression invariants', () => {
+  it('registers all 4 new readonly projections with matching controlled enums and watermarks', () => {
+    const livenessSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'SessionLivenessProjection'
+    ) as { allowed_liveness_tiers?: string[]; allowed_stalled_reason_codes?: string[] } | undefined;
+    expect(livenessSchema?.allowed_liveness_tiers).toEqual([...SESSION_LIVENESS_TIERS]);
+    expect(livenessSchema?.allowed_stalled_reason_codes).toEqual([...STALLED_REASON_CODES]);
+
+    const indexSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'SessionIndexHealthProjection'
+    ) as
+      | {
+          watermark_fields?: string[];
+          allowed_statuses?: string[];
+          allowed_reason_codes?: string[];
+        }
+      | undefined;
+    expect(indexSchema?.watermark_fields).toEqual(['server_boot_id', 'sync_rev']);
+    expect(indexSchema?.allowed_statuses).toEqual([...SESSION_INDEX_HEALTH_STATUSES]);
+    expect(indexSchema?.allowed_reason_codes).toEqual([...SESSION_INDEX_HEALTH_REASON_CODES]);
+
+    const proxySchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'ProxyPathAdvisoryProjection'
+    ) as
+      | {
+          watermark_fields?: string[];
+          allowed_statuses?: string[];
+          allowed_severities?: string[];
+          allowed_reason_codes?: string[];
+          allowed_check_statuses?: string[];
+          allowed_migration_step_codes?: string[];
+        }
+      | undefined;
+    expect(proxySchema?.watermark_fields).toEqual(['server_boot_id', 'advisory_rev']);
+    expect(proxySchema?.allowed_statuses).toEqual([...PROXY_ADVISORY_STATUSES]);
+    expect(proxySchema?.allowed_severities).toEqual([...PROXY_ADVISORY_SEVERITIES]);
+    expect(proxySchema?.allowed_reason_codes).toEqual([...PROXY_ADVISORY_REASON_CODES]);
+    expect(proxySchema?.allowed_check_statuses).toEqual([...PROXY_ADVISORY_CHECK_STATUSES]);
+    expect(proxySchema?.allowed_migration_step_codes).toEqual([
+      ...PROXY_ADVISORY_MIGRATION_STEP_CODES,
+    ]);
+
+    const guardSchema = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'RecordGuardBlockProjection'
+    ) as
+      | {
+          allowed_categories?: string[];
+          allowed_action_summary_codes?: string[];
+          allowed_guidance_codes?: string[];
+          allowed_target_kinds?: string[];
+        }
+      | undefined;
+    expect(guardSchema?.allowed_categories).toEqual([...GUARD_BLOCK_CATEGORIES]);
+    expect(guardSchema?.allowed_action_summary_codes).toEqual([...GUARD_ACTION_SUMMARY_CODES]);
+    expect(guardSchema?.allowed_guidance_codes).toEqual([...GUARD_GUIDANCE_CODES]);
+    expect(guardSchema?.allowed_target_kinds).toEqual([...GUARD_TARGET_KINDS]);
+  });
+
+  it('SessionLivenessProjection excludes suspect_stalled and placeholder handles from running unless local optimistic intent overrides', () => {
+    const stalled = {
+      session_id: 's-stalled',
+      status: 'running',
+      running: true,
+      lifecycle_state: 'running',
+      liveness_tier: 'suspect_stalled' as const,
+      stalled_reason_code: 'no_live_process' as const,
+      can_reconcile_close: true,
+    };
+    expect(isSessionSuspectStalled(stalled)).toBe(true);
+    expect(canReconcileStalledSession(stalled)).toBe(true);
+    expect(isSessionRunningProjection(stalled)).toBe(false);
+    // Local immediate user send overrides suspect_stalled until backend confirms
+    expect(isSessionRunningProjection({ ...stalled, sending: true })).toBe(true);
+
+    const placeholder = {
+      session_id: 's-placeholder',
+      status: 'running',
+      running: true,
+      is_placeholder_handle: true,
+    };
+    expect(isSessionPlaceholderHandle(placeholder)).toBe(true);
+    expect(isSessionRunningProjection(placeholder)).toBe(false);
+
+    // Legacy backend omitting liveness_tier degrades safely
+    expect(isSessionSuspectStalled({ liveness_tier: undefined })).toBe(false);
+    expect(isSessionPlaceholderHandle({ is_placeholder_handle: undefined })).toBe(false);
+
+    // Optimistic outbound intent upgrades suspect_stalled session cleanly
+    const projected = projectSessionWithOptimistic(
+      { ...stalled, last_active_at: 5_000 },
+      [mkIntent({ sessionId: 's-stalled', createdAt: 10_000 })],
+      12_000
+    );
+    expect(projected.liveness_tier).toBe('active_running');
+    expect(isSessionRunningProjection(projected)).toBe(true);
+
+    // Employee work_summary strips suspect_stalled tasks defensively
+    const empSummary = projectEmployeeWorkSummaryWithOptimistic(
+      {
+        activity_state: 'running',
+        active_task_count: 1,
+        pending_decision_count: 0,
+        total_session_count: 3,
+        running_worker_count: 0,
+        running_collab_count: 0,
+        active_source_counts: { human: 1, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+        active_tasks: [
+          {
+            session_id: 's-stalled',
+            title: 'Stale zombie',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'human',
+            work_source_label: '',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: 5_000,
+            liveness_tier: 'suspect_stalled',
+          },
+        ],
+      },
+      {},
+      { nowMs: 12_000 }
+    );
+    expect(empSummary.active_tasks).toHaveLength(0);
+    expect(empSummary.active_task_count).toBe(0);
+    expect(empSummary.activity_state).toBe('recent_active');
+  });
+
+  it('SessionIndexHealthProjection enforces monotonic (server_boot_id, sync_rev) watermark and silent healthy null', () => {
+    expect(projectSessionIndexHealth(null)).toBeNull();
+    expect(projectSessionIndexHealth({ status: 'healthy', sync_rev: 10 })).toBeNull();
+
+    const lagging = normalizeSessionIndexHealthSnapshot({
+      server_boot_id: 'boot-1',
+      sync_rev: 42,
+      status: 'lagging',
+      reason_code: 'index.lagging',
+      lag_seconds: 417564,
+      last_indexed_at: '2026-12-24T13:02:14+08:00',
+      missing_session_estimate: 733,
+      ledger_cursor_lagging: true,
+      ledger_unclaimed_ratio_pct: 80.9,
+      stalled_total_count: 285,
+      can_trigger_sync: true,
+    });
+    expect(lagging).not.toBeNull();
+    expect(projectSessionIndexHealth(lagging)?.stalled_total_count).toBe(285);
+
+    const d1 = acceptMonotonicReadonlySnapshot(null, null, {
+      serverBootId: lagging!.server_boot_id,
+      rev: lagging!.sync_rev,
+      payload: lagging,
+    });
+    expect(d1.accepted).toBe(true);
+
+    // Out-of-order lower sync_rev under same server_boot_id is rejected
+    const dStale = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-1',
+      rev: 41,
+      payload: normalizeSessionIndexHealthSnapshot({ status: 'healthy', sync_rev: 41 }),
+    });
+    expect(dStale.accepted).toBe(false);
+    expect(dStale.reason).toBe('stale_rev');
+
+    // New server_boot_id resets cleanly
+    const dReset = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-2',
+      rev: 1,
+      payload: normalizeSessionIndexHealthSnapshot({ status: 'healthy', sync_rev: 1 }),
+    });
+    expect(dReset.accepted).toBe(true);
+    expect(dReset.bootReset).toBe(true);
+    expect(projectSessionIndexHealth(dReset.payload)).toBeNull();
+  });
+
+  it('ProxyPathAdvisoryProjection enforces monotonic watermark, secondary host masking, and urgent/expired nav badge rule', () => {
+    expect(projectProxyPathAdvisory(null)).toBeNull();
+    expect(projectProxyPathAdvisory({ status: 'ok', severity: 'none' })).toBeNull();
+
+    const urgent = normalizeProxyPathAdvisorySnapshot({
+      server_boot_id: 'boot-1',
+      advisory_rev: 5,
+      status: 'expiring_soon',
+      severity: 'urgent',
+      reason_code: 'proxy.pathChangeUrgent',
+      cutoff_date: '2027-01-05',
+      days_remaining: 7,
+      checked_at: '2026-12-29T11:00:00+08:00',
+      affected_connections: [
+        {
+          profile_id: 'proxy-8080',
+          profile_name: 'Local Proxy',
+          host_masked: 'https://user:secret@127.0.0.1:8080/v1?api_key=sk-LEAKEDSECRET1234567890',
+          bound_roles: ['worker'],
+          check_status: 'legacy_path',
+        },
+      ],
+      migration_step_codes: [
+        'verify_guard_active',
+        'switch_proxy_path_and_rotate',
+        'recheck_probe_clear',
+      ],
+    });
+    expect(urgent).not.toBeNull();
+    expect(urgent?.affected_connections[0].host_masked).toBe('127.0.0.1:8080/v1');
+    expect(urgent?.affected_connections[0].host_masked).not.toContain('sk-LEAKEDSECRET');
+    expect(shouldShowSettingsProxyBadge(urgent)).toBe(true);
+    expect(shouldShowSettingsProxyBadge({ status: 'expiring_soon', severity: 'advisory' })).toBe(
+      false
+    );
+    expect(shouldShowSettingsProxyBadge({ status: 'expired', severity: 'expired' })).toBe(true);
+
+    const d1 = acceptMonotonicReadonlySnapshot(null, null, {
+      serverBootId: urgent!.server_boot_id,
+      rev: urgent!.advisory_rev,
+      payload: urgent,
+    });
+    const dStale = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-1',
+      rev: 4,
+      payload: normalizeProxyPathAdvisorySnapshot({ status: 'ok', severity: 'none', advisory_rev: 4 }),
+    });
+    expect(dStale.accepted).toBe(false);
+  });
+
+  it('RecordGuardBlockProjection never regex-guesses prose and forces anti-echo locks for secret_leak_guard', () => {
+    // Plain English error prose without structured guard_block MUST return null
+    expect(
+      projectGuardBlock({
+        body: 'ERROR: blocked by PreToolUse secret leak guard',
+        status: 'denied',
+      })
+    ).toBeNull();
+    expect(hasGuardBlockProjection({ body: 'Permission denied by hook' })).toBe(false);
+
+    // Even if backend payload mistakenly sets can_expand_raw=true / hide_call_args=false,
+    // secret_leak_guard unconditionally locks both on the client side.
+    const secretGuard = projectGuardBlock({
+      guard_block: {
+        category: 'secret_leak_guard',
+        action_summary_code: 'print_env_secret',
+        guidance_code: 'avoid_secret_dump',
+        target_kind: 'env',
+        rule_code: 'builtin-bash-secret-env-dump-deny',
+        can_expand_raw: true,
+        hide_call_args: false,
+      },
+    });
+    expect(secretGuard).toEqual({
+      category: 'secret_leak_guard',
+      action_summary_code: 'print_env_secret',
+      guidance_code: 'avoid_secret_dump',
+      target_kind: 'env',
+      rule_code: 'builtin-bash-secret-env-dump-deny',
+      can_expand_raw: false,
+      hide_call_args: true,
+    });
+    expect(shouldHideGuardRaw(secretGuard)).toBe(true);
+    expect(shouldHideGuardCallArgs(secretGuard)).toBe(true);
+  });
+
+  it('cross-stream merge guard: projectSessionWithRealtimeOverlay & employee work_summary honor suspect_stalled unless explicit optimistic intent overrides', () => {
+    const stalled = {
+      session_id: 's-stalled-overlay',
+      status: 'running',
+      running: true,
+      lifecycle_state: 'running',
+      need_decision: false,
+      last_active_at: 5_000,
+      liveness_tier: 'suspect_stalled' as const,
+    };
+
+    // Realtime runtime slice alone does NOT override suspect_stalled liveness_tier
+    const runtimeOnly = projectSessionWithRealtimeOverlay(
+      stalled,
+      {
+        runtime: { running: true, needDecision: false, status: 'running', realtimeUpdatedAtMs: 8_000 },
+      },
+      10_000
+    );
+    expect(runtimeOnly.liveness_tier).toBe('suspect_stalled');
+    expect(isSessionRunningProjection(runtimeOnly)).toBe(false);
+
+    // Explicit local in-flight intent temporarily upgrades suspect_stalled to active_running
+    const withOptimistic = projectSessionWithRealtimeOverlay(
+      stalled,
+      {
+        optimistic: [mkIntent({ sessionId: 's-stalled-overlay', createdAt: 9_000 })],
+      },
+      10_000
+    );
+    expect(withOptimistic.liveness_tier).toBe('active_running');
+    expect(isSessionRunningProjection(withOptimistic)).toBe(true);
+
+    // Employee work_summary with overlaysBySessionId drops non-overridden suspect_stalled tasks
+    // while preserving realtime overlay clearing on healthy pending-decision tasks
+    const summary = projectEmployeeWorkSummaryWithOptimistic(
+      {
+        activity_state: 'awaiting_decision',
+        active_task_count: 2,
+        pending_decision_count: 1,
+        total_session_count: 4,
+        running_worker_count: 0,
+        running_collab_count: 0,
+        active_source_counts: { human: 2, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+        active_tasks: [
+          {
+            session_id: 's-stalled-overlay',
+            title: 'Stalled task',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'human',
+            work_source_label: '',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: 5_000,
+            liveness_tier: 'suspect_stalled',
+          },
+          {
+            session_id: 's-healthy-dec',
+            title: 'Healthy pending task',
+            status: 'done',
+            lifecycle_state: 'awaiting_input',
+            need_decision: true,
+            work_source: 'human',
+            work_source_label: '',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: 5_000,
+          },
+        ],
+      },
+      {},
+      {
+        overlaysBySessionId: {
+          's-healthy-dec': {
+            runtime: {
+              running: true,
+              needDecision: false,
+              status: 'running',
+              realtimeUpdatedAtMs: 8_000,
+            },
+          },
+        },
+        nowMs: 10_000,
+      }
+    );
+    expect(summary.active_tasks.map((t) => t.session_id)).toEqual(['s-healthy-dec']);
+    expect(summary.active_tasks[0].status).toBe('running');
+    expect(summary.active_tasks[0].need_decision).toBe(false);
+    expect(summary.pending_decision_count).toBe(0);
+    expect(summary.active_task_count).toBe(1);
+    expect(summary.activity_state).toBe('running');
   });
 });

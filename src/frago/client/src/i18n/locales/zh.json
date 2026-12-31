@@ -1192,6 +1192,58 @@
       "footbar": {
         "cacheAndCli": "机器只读缓存：~/.frago/model-ranking/latest.json · Employee 查询命令：frago model-ranking list --json",
         "readOnlyNote": "本页只读展示评测结果，修改凭据或路由请前往「常规 (General)」"
+      },
+      "proxyAdvisory": {
+        "navBadgeHint": "本地中转代理即将到期，请及时核对升级",
+        "titleUrgent": "本地中转代理路径临期预警 · 最后一周",
+        "titleExpired": "本地中转代理旧路径已过截止日 · 请立即切换",
+        "titleAdvisory": "本地中转代理路径即将变更",
+        "titleDegraded": "本地中转代理探活暂时受限",
+        "badgeDaysLeft": "剩 {{days}} 天",
+        "badgeLastWeek": "最后一周 · 剩 {{days}} 天",
+        "badgeOverdue": "已过截止日",
+        "badgeDegraded": "探活受限",
+        "cutoffLabel": "变更截止日期",
+        "affectedCount": "受影响连接 {{count}} 条",
+        "directUnaffected": "其余官方订阅与外部直连通道均正常运行，不受干扰。",
+        "orderFactLabel": "安全操作顺序",
+        "orderFactValue": "先确认防泄密护栏通电，再手工换锁",
+        "reason": {
+          "pathChangeUrgent": "本地中转代理当前仍依赖旧版上游转发路径，将于 {{date}} 停用（距今仅剩 {{days}} 天）。请先确认防泄密护栏已生效，再完成路径切换与手工换锁。",
+          "pathChangeUpcoming": "本地中转代理依赖的旧版上游路径将于 {{date}} 变更（剩余 {{days}} 天），建议提前安排升级。",
+          "pathChangeOverdue": "本地中转代理旧路径已过截止日期（{{date}}），请尽快完成路径切换并点击重新复检。",
+          "probeDegraded": "暂时无法确认本地中转代理状态，请检查本地代理运行情况后点击复检。",
+          "ok": "本地代理路径复检已通过。"
+        },
+        "stepsToggleShow": "展开三步迁移清单",
+        "stepsToggleHide": "收起迁移清单",
+        "stepsTitle": "三步安全迁移核对清单",
+        "steps": {
+          "verify_guard_active": {
+            "title": "确认防泄密护栏已通电并生效",
+            "desc": "先核验敏感凭据拦截已处于开启状态，断绝对话回显风险。"
+          },
+          "switch_proxy_path_and_rotate": {
+            "title": "切换上游转发路径并手工完成涉密换锁",
+            "desc": "护栏就绪后再切换本地代理路径并重启，随后由你手工轮换涉密凭据。"
+          },
+          "recheck_probe_clear": {
+            "title": "点击「立即复检」验证清零",
+            "desc": "确认新版路径通畅后，临期提醒与导航徽点会自动消除。"
+          }
+        },
+        "recheckBtn": "立即复检",
+        "recheckingBtn": "复检中…",
+        "goConnectionsBtn": "去连接配置",
+        "recheckFailed": "本地代理复检失败，已保留当前预警状态。",
+        "rowBadgeUrgent": "路径临期 · 剩 {{days}} 天",
+        "rowBadgeExpired": "旧路径已到期",
+        "rowBadgeAdvisory": "路径待升级",
+        "checkStatus": {
+          "legacy_path": "仍为旧路径",
+          "migrated_ok": "已升级",
+          "unreachable": "暂不可达"
+        }
       }
     },
     "desktop": {
@@ -2353,7 +2405,50 @@
       "idle": "停着",
       "waitingDecision": "等待拍板",
       "completed": "已完成",
-      "callbackQueued": "回执排队中"
+      "callbackQueued": "回执排队中",
+      "stalledSuspect": "待核实停滞"
+    },
+    "indexHealth": {
+      "lagTitleHoursDays": "会话列表同步已暂停 {{hours}} 小时（满 {{days}} 天）",
+      "lagTitleHours": "会话列表同步已暂停 {{hours}} 小时",
+      "lagTitleMinutes": "会话列表同步已暂停 {{minutes}} 分钟",
+      "lagTitleGeneric": "会话列表同步存在延迟",
+      "syncingTitle": "正在同步会话列表…",
+      "subLedgerLagging": "约 {{pct}}% 员工近期记忆待同步",
+      "subLedgerLaggingPlain": "员工近期记忆待同步",
+      "subMissingSessions": "约 {{n}} 条近期会话待入账",
+      "subDisabled": "后台列表同步当前未开启",
+      "subPollError": "列表同步暂时中断，可手动重连",
+      "subIsolated": "已隔离 {{n}} 条失联停滞，仅计真实活跃项",
+      "syncNow": "立即同步",
+      "syncing": "同步中…",
+      "syncTriggered": "已触发会话列表同步",
+      "syncFailed": "触发同步失败",
+      "recoveredTitle": "会话列表已恢复实时同步",
+      "dismissRecovered": "收起"
+    },
+    "stalled": {
+      "sectionTitle": "待核实停滞",
+      "sectionHint": "久未响应或失联的会话，已从运行中计数剥离",
+      "archiveAll": "一键归档",
+      "archiving": "核实中…",
+      "markEnded": "标记已结束",
+      "silentHours": "失联 {{hours}} 小时",
+      "silentDays": "失联 {{days}} 天",
+      "silentMinutes": "静默 {{minutes}} 分钟",
+      "reason": {
+        "no_live_process": "已无活跃进程",
+        "heartbeat_stale": "心跳久未更新",
+        "orphan_handle": "失去进程关联",
+        "handle_unclosed": "久滞未闭合",
+        "fallback": "待核实状态"
+      },
+      "moreIsolatedFoot": "另有 {{n}} 条更早失联记录已自动隔离",
+      "reconcileDone": "已核实归档 {{count}} 条停滞会话",
+      "reconcileDoneOne": "已核实标记为结束",
+      "reconcileStillAlive": "核实有 {{count}} 条会话仍在运行，已恢复至运行中",
+      "reconcileMixed": "已归档 {{archived}} 条，另有 {{alive}} 条仍在运行已恢复",
+      "reconcileFailed": "核实归档失败，请稍后重试"
     },
     "abort": {
       "bannerTitle": "异常中断（未完成） · 工具调用中途退场，未标记为「已完成」",
@@ -2910,6 +3005,50 @@
         "interrupted": "被打断",
         "completed": "已完成",
         "pending": "未回"
+      },
+      "guardBlock": {
+        "title": {
+          "secret_leak_guard": "已自动拦截潜在密钥外泄操作 · 真实凭据零暴露",
+          "high_risk_fail_closed": "安全门已保护性暂停本次高危操作",
+          "engine_unavailable_fail_closed": "安全门暂未响应 · 已保护性暂停本次操作",
+          "policy_deny": "该操作已被安全规则拦截"
+        },
+        "badge": {
+          "secret_leak_guard": "防泄密护栏生效 · 零原文回显",
+          "high_risk_fail_closed": "高危保护性暂停",
+          "engine_unavailable_fail_closed": "宁拦不放保护 · 只读查询不受影响",
+          "policy_deny": "规则已拦截"
+        },
+        "actionLabel": "拦住的操作",
+        "guidanceLabel": "安全建议",
+        "action": {
+          "read_secret_file": "助手尝试读取受保护的密钥或凭据配置文件。",
+          "print_env_secret": "助手尝试直接打印包含敏感凭据的环境变量。",
+          "dump_credentials": "助手尝试批量导出本地认证令牌或凭据信息。",
+          "destructive_shell": "助手尝试执行高危系统命令，当前未能通过安全核验。",
+          "external_send": "助手尝试对外发送或修改外部目标，当前被安全门暂缓。",
+          "other": "该操作在执行前已被安全护栏自动拦下。"
+        },
+        "guidance": {
+          "avoid_secret_dump": "仅核查配置是否就绪即可，切勿输出凭据明文；确认护栏生效后再由你手工换锁。",
+          "retry_after_guard_ready": "日常只读查看不受影响，请稍候待安全核验恢复后再重试该高危操作。",
+          "confirm_high_risk_action": "请先核对操作影响范围，收窄目标后再决定是否继续。",
+          "use_safe_alternative": "建议改用脱敏状态检查或安全的只读替代方式。",
+          "none": "本次拦截未将任何敏感内容写入当前对话。"
+        },
+        "shieldsTitle": "四重物理防回显",
+        "shield1": "拦截即不读取凭据",
+        "shield2": "对话历史零写入",
+        "shield3": "不设原文预览入口",
+        "shield4": "屏幕与截图零暴露",
+        "lockedFoot": "已隐藏含敏感信息的原始操作指令与输出，不提供原文预览入口以防二次泄露。",
+        "pausedFoot": "本次操作尚未执行，本机文件完好。",
+        "redactedCallPreview": "敏感指令已由安全护栏隐藏",
+        "redactedCallBody": "为防止敏感凭据二次回显，本次调用参数已物理隐藏。",
+        "runPill": "{{count}} 安全拦截",
+        "runHeaderSummary": "安全护栏拦截了一项操作",
+        "activityRedacted": "正在执行安全护栏核验…",
+        "activityBlocked": "安全护栏已拦下本次操作"
       },
       "hookEvent": {
         "SessionStart": "开场时塞进来的",
@@ -3643,6 +3782,12 @@
         "session_record_missing": "原会话记录已不存在或无法读取，已保留输入内容，请新建任务继续",
         "startup_auth_or_trust_blocked": "代理需要先完成登录授权或确认目录信任，已保留输入内容，完成授权后再试",
         "startup_process_exited": "代理进程启动后立即退出，已保留输入内容；请重试或查看服务日志后再试",
+        "startup_onboarding_required": "代理首次启动停留在初始化引导屏，已保留输入内容；请先在终端运行一次完成初始设置后再试",
+        "startup_modal_blocked": "代理启动时停留在交互确认弹窗，已保留输入内容；请查看终端状态或工具配置后再试",
+        "startup_single_writer_locked": "该会话正在其他终端窗口中打开，已保留输入内容；请先关闭外部窗口后再从此工作台发送",
+        "startup_quota_or_billing_blocked": "当前账号额度不足或订阅已失效，已保留输入内容；请检查套餐额度或切换可用模型连接后再试",
+        "startup_not_ready": "代理启动超时未能就绪，已保留输入内容；请稍后重试或查看服务状态",
+        "kernel_unavailable": "目标运行环境未安装或当前不可用，已保留输入内容；请前往「设置」检查连接与环境状态后再试",
         "server_unavailable": "服务暂时没有回应，已保留内容可稍后重试",
         "network_error": "网络连接暂时中断，已保留内容可稍后重试",
         "reconcile_unconfirmed": "已核对，刚才的内容尚未送达，已保留内容可重试",
@@ -4667,13 +4812,19 @@
     },
     "l3": {
       "independentCrumb": "独立会话",
-      "observerTitle": "摘要",
-      "observerEmpty": "暂无摘要（将随对话进展自动更新）",
-      "observerUnbound": "尚未开启摘要模型，可在「设置 → 常规」中配置",
-      "phaseGoal": "目标",
-      "currentTail": "进展",
-      "decisionNeed": "待拍板",
-      "happened": "已完成",
+      "pendingDecisionsTitle": "待确认决策",
+      "pendingDecisionsOldestTop": "最老前 3",
+      "pendingDecisionsOldestFirst": "最老优先",
+      "pendingDecisionsCountTip": "排除当前会话后的其余待确认数",
+      "pendingDecisionsOverflow": "另有 {{n}} 条更晚待确认，处理后递补",
+      "pendingDecisionsClickHint": "点击进会话",
+      "pendingDecisionsItemTip": "{{who}} · {{title}} · 点击进入对应会话处理",
+      "pendingDecisionsFallbackTitle": "待确认交互决策",
+      "pendingDecisionsIndependentOwner": "独立会话",
+      "pendingDecisionsAgeJustNow": "刚刚",
+      "pendingDecisionsAgeMin": "{{n}} 分钟",
+      "pendingDecisionsAgeHour": "{{n}} 小时",
+      "pendingDecisionsAgeDay": "{{n}} 天",
       "filesTitle": "文件",
       "filesEmpty": "本场尚未改动文件",
       "siblingsTitle": "其他任务",
@@ -4734,7 +4885,13 @@
         "process_terminated_mid_turn": "会话进程在首轮途中意外退出，原始内容已保留，可直接重新发起。",
         "upstream_stream_error": "上游模型连接出现瞬态波动，原始内容已完整保留，可直接重试。",
         "kernel_unavailable": "目标内核尚未安装或未完成连接配置，请前往「设置」检查连接与内核状态。",
-        "launch_failed": "原始首句、附件与工作目录已完整保留，可点击「编辑重发」再次发起。"
+        "launch_failed": "原始首句、附件与工作目录已完整保留，可点击「编辑重发」再次发起。",
+        "startup_onboarding_required": "内核首次启动停留在初始化引导屏，请先在终端运行一次对应命令完成初始设置后重试。",
+        "startup_modal_blocked": "内核启动时停留在交互确认弹窗，请查看终端日志或检查对应工具配置后重试。",
+        "startup_single_writer_locked": "该会话正在其他终端窗口中打开，请先关闭外部窗口后再从此工作台发送。",
+        "startup_process_exited": "目标内核未安装或启动后立即退出，请运行 frago doctor 检查依赖环境后重试。",
+        "startup_session_missing": "原会话记录已不存在或无法读取，请新建任务继续。",
+        "startup_quota_or_billing_blocked": "当前账号额度不足或订阅已失效，请检查套餐额度或切换可用模型连接后重试。"
       },
       "crossStartingWho": "正在启动 {{name}}",
       "crossReadyWho": "{{name}} 会话已就绪",
@@ -4765,11 +4922,7 @@
       "l3BannerTitleError": "执行失败 · 本轮响应异常中断，未完成回复",
       "l3BannerDescError": "会话上下文与前序产物已完整保留，未误标为已完成；点击右侧按钮即可重新发起本轮续跑。",
       "retryDraft": "上一轮请求在响应途中异常中断未完成，请重新执行并继续完成当前任务。",
-      "retryReady": "已在输入框预填重试续跑指令，确认后发送。",
-      "asideAborted": "已中断",
-      "asideError": "失败",
-      "asideInterruptLabel": "中断现场",
-      "asideFailureLabel": "失败摘要"
+      "retryReady": "已在输入框预填重试续跑指令，确认后发送。"
     }
   },
   "whisper": {

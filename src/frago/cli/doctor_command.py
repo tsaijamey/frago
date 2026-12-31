@@ -93,6 +93,23 @@ def doctor(as_json: bool = False, port: int | None = None) -> None:
     cft_c = checks["cft"]
     _row("Browser (CfT)", True, "installed (optional)" if cft_c["installed"] else "not installed (on-demand)")
 
+    kernels_readiness = report.get("kernels_readiness") or {}
+    if isinstance(kernels_readiness, dict) and kernels_readiness:
+        click.echo()
+        click.echo("Managed Kernels Startup Readiness:")
+        for kernel_id, entry in kernels_readiness.items():
+            k_status = str(entry.get("status") or "probe_error")
+            k_label = str(entry.get("display_name") or kernel_id)
+            k_ok = k_status in {"ready", "needs_auto_prepare"}
+            extra = ""
+            if k_status == "needs_auto_prepare":
+                actions = entry.get("auto_prepare_actions") or []
+                extra = f" (auto-prepare on launch: {', '.join(actions)})" if actions else " (auto-prepare on launch)"
+            elif k_status == "blocked_human_action":
+                reasons = entry.get("blocking_reasons") or []
+                extra = f" ({', '.join(reasons)})" if reasons else ""
+            _row(k_label, k_ok, f"{k_status}{extra}")
+
     issues = report["issues"]
     if issues:
         click.echo()

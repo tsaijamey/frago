@@ -54,6 +54,60 @@ def _extract_ui_component_dict(text: str) -> dict[str, Any] | None:
     return span[2] if span is not None else None
 
 
+def _coerce_str_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        val = raw.strip()
+        return [val] if val else []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    return []
+
+
+def _normalize_allowed_operators(data: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """统一提取并清洗卡片中的 ``allowed_operators`` 与 ``allowed_operator_labels``。"""
+    raw_ops = _coerce_str_list(
+        data.get("allowed_operators")
+        or data.get("allowed_senders")
+        or data.get("assignees")
+    )
+    explicit_labels = _coerce_str_list(data.get("allowed_operator_labels"))
+
+    operators: list[str] = []
+    inline_labels: list[str] = []
+    seen: set[str] = set()
+    has_inline_label = False
+
+    for idx, entry in enumerate(raw_ops):
+        if "|" in entry:
+            op_part, lbl_part = (p.strip() for p in entry.split("|", 1))
+        else:
+            op_part, lbl_part = entry, ""
+        if not op_part:
+            continue
+        norm_op = "@sender" if op_part.lower() == "@sender" else op_part
+        if norm_op in seen:
+            continue
+        seen.add(norm_op)
+        operators.append(norm_op)
+        chosen_lbl = (
+            explicit_labels[idx]
+            if idx < len(explicit_labels) and explicit_labels[idx]
+            else lbl_part
+        )
+        if chosen_lbl:
+            has_inline_label = True
+        inline_labels.append(chosen_lbl)
+
+    if not operators:
+        return [], explicit_labels
+
+    if explicit_labels or has_inline_label:
+        labels = [lbl or op for op, lbl in zip(operators, inline_labels, strict=True)]
+    else:
+        labels = []
+    return operators, labels
+
+
 def _normalize_card_detail(data: dict[str, Any], *, fallback_question: str) -> dict[str, Any]:
     """统一标准化 JSON 与 YAML 围栏提取的决策卡详情。"""
     raw_options = [o for o in (data.get("options") or []) if isinstance(o, dict)]
@@ -111,6 +165,18 @@ def _normalize_card_detail(data: dict[str, Any], *, fallback_question: str) -> d
     else:
         changes = None
 
+    allowed_operators, allowed_operator_labels = _normalize_allowed_operators(data)
+
+    auto_select_after_raw = data.get("auto_select_after")
+    auto_select_after: int | None = None
+    if auto_select_after_raw is not None and not isinstance(auto_select_after_raw, bool):
+        try:
+            auto_select_after = int(auto_select_after_raw)
+        except (TypeError, ValueError):
+            auto_select_after = None
+
+    auto_select_disabled = bool(data.get("auto_select_disabled", False))
+
     return {
         "action_type": raw_type,
         "question": question,
@@ -123,6 +189,11 @@ def _normalize_card_detail(data: dict[str, Any], *, fallback_question: str) -> d
         "from": from_val,
         "request": request_val,
         "changes": changes,
+        "allowed_operators": allowed_operators,
+        "allowed_operator_labels": allowed_operator_labels,
+        "require_all": bool(data.get("require_all", False)),
+        "auto_select_after": auto_select_after,
+        "auto_select_disabled": auto_select_disabled,
     }
 
 
@@ -196,6 +267,9 @@ def extract_decision_card_detail(answer: str) -> dict[str, Any] | None:
             "from": None,
             "request": None,
             "changes": None,
+            "allowed_operators": [],
+            "allowed_operator_labels": [],
+            "require_all": False,
         }
     return _normalize_card_detail(data, fallback_question=question)
 
@@ -246,10 +320,17 @@ def render_decision_card_fallback_text(card: dict[str, Any]) -> str:
     suggestions = [str(s).strip() for s in (card.get("suggestions") or []) if str(s).strip()]
     options = [o for o in (card.get("options") or []) if isinstance(o, dict)]
     card_type = str(card.get("type") or card.get("action_type") or "single-choice").strip()
+    allowed_operator_labels = _coerce_str_list(card.get("allowed_operator_labels"))
+    allowed_operators = _coerce_str_list(card.get("allowed_operators"))
+    assignee_display = allowed_operator_labels or allowed_operators
 
     lines: list[str] = []
     if question:
         lines.append(question)
+    if card.get("require_all") and assignee_display:
+        lines.append(f"会签模式：需全员逐人确认（{'、'.join(assignee_display)}）")
+    elif assignee_display:
+        lines.append(f"指定决策人：{'、'.join(assignee_display)}")
     if why:
         lines.append(f"原因：{why}")
     if from_who:
@@ -398,6 +479,227 @@ def _is_answer_record(rec: Any) -> bool:
     elif kind == "context.inject" and payload.get("channel") == "queued_command":
         text = payload.get("body")
     return isinstance(text, str) and text.lstrip().startswith("【answer】")
+
+
+_SHELL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "bash",
+        "run_command",
+        "terminal",
+        "shell",
+        "command",
+        "exec_command",
+        "shell_command",
+        "local_shell",
+    }
+)
+_FRAGO_ASK_SEGMENT_RE = re.compile(
+    r"(?:^|[;&|]\s*|&&\s*)(?:(?:\S+/)?uv\s+run\s+(?:--\S+\s+)*)?(?:(?:\S+/)?frago)\s+(?:app\s+)?ask\b",
+    re.IGNORECASE,
+)
+_FRAGO_ASK_HELP_RE = re.compile(r"(?:^|\s)(?:--help|-h)(?:\s|$)")
+_FRAGO_ASK_READONLY_INSPECT_RE = re.compile(
+    r"^\s*(?:cat|grep|rg|ag|sed|awk|head|tail|less|more|echo|printf|python\d*\s+-c)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_command_string(args_or_cmd: Any) -> str:
+    if isinstance(args_or_cmd, str):
+        stripped = args_or_cmd.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return _extract_command_string(parsed)
+            except json.JSONDecodeError:
+                pass
+        return stripped
+    if isinstance(args_or_cmd, dict):
+        for k in ("CommandLine", "command", "cmd", "command_line", "script", "input"):
+            val = args_or_cmd.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        nested = args_or_cmd.get("args") or args_or_cmd.get("arguments")
+        if nested is not None and nested is not args_or_cmd:
+            return _extract_command_string(nested)
+        return ""
+    if isinstance(args_or_cmd, (list, tuple)):
+        return " ".join(str(x) for x in args_or_cmd if x is not None).strip()
+    return str(args_or_cmd or "").strip()
+
+
+def is_frago_ask_command(tool_name: str, args_or_cmd: Any) -> bool:
+    """严格判定一次工具调用是否为真实 ``frago (app )?ask`` 命令调用（防 cat/grep/echo/--help 误报）。"""
+    tname = str(tool_name or "").strip().lower()
+    if ":" in tname:
+        tname = tname.rsplit(":", 1)[-1]
+    cmd = _extract_command_string(args_or_cmd)
+    if tname in _SHELL_TOOL_NAMES or not tname:
+        if not cmd:
+            return False
+        # 逐条切分 shell 命令片段（按换行或 && / ;），要求至少一条实际执行 frago [app] ask
+        # 且不以 cat/grep/echo 开头、不带 --help/-h。
+        segments = re.split(r"(?:\n|&&|;|\|\|)", cmd)
+        for seg in segments:
+            s = seg.strip()
+            if not s:
+                continue
+            if _FRAGO_ASK_READONLY_INSPECT_RE.match(s):
+                continue
+            if _FRAGO_ASK_SEGMENT_RE.search(s) and not _FRAGO_ASK_HELP_RE.search(s):
+                return True
+        return False
+    # 专用 MCP/内置 ask 工具允许通过名称匹配（但排除只读查询/帮助）
+    return bool("ask" in tname and not _FRAGO_ASK_HELP_RE.search(cmd))
+
+
+def _is_standalone_decision_card_json(text: str) -> bool:
+    stripped = text.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict) and parsed.get("frago_ui_component") == "decision-card"
+
+
+def extract_tool_decision_card_if_valid(
+    tool_name: str,
+    args_or_cmd: Any,
+    output_text: str,
+    *,
+    is_error: bool = False,
+) -> dict[str, Any] | None:
+    """五内核统一工具决策卡提取唯一纯函数：同时校验命令白名单、非错误态与合法 JSON 组件。"""
+    if is_error:
+        return None
+    if not isinstance(output_text, str) or not output_text.strip():
+        return None
+    if '"frago_ui_component"' not in output_text:
+        return None
+    if not is_frago_ask_command(tool_name, args_or_cmd):
+        # 仅当工具名为 shell 类、入参完全缺失命令字段（历史/合成记录），且 stdout 严格为独立
+        # decision-card JSON 对象时允许向后兼容；凡含命令串或非 shell 工具一律受白名单拦截。
+        tname = str(tool_name or "").strip().lower().rsplit(":", 1)[-1]
+        has_explicit_cmd_key = isinstance(args_or_cmd, dict) and any(
+            k in args_or_cmd for k in ("CommandLine", "command", "cmd", "command_line", "script", "input")
+        )
+        cmd_empty_and_omitted = (
+            args_or_cmd is None
+            or (isinstance(args_or_cmd, dict) and not args_or_cmd and not has_explicit_cmd_key)
+        )
+        if not (
+            tname in _SHELL_TOOL_NAMES
+            and cmd_empty_and_omitted
+            and _is_standalone_decision_card_json(output_text)
+        ):
+            return None
+    ui_data = _extract_ui_component_dict(output_text)
+    if ui_data is None:
+        return None
+    return _normalize_card_detail(ui_data, fallback_question=_first_line(output_text))
+
+
+def parse_human_answer_text(
+    text: str,
+    *,
+    options: Sequence[dict[str, Any]] = (),
+    action_type: str = "single-choice",
+) -> dict[str, Any] | None:
+    """解析 WebUI 提交的 ``【answer】...`` 文本为结构化决策字段；无法匹配合法选项时返回 None。"""
+    raw = str(text or "").strip()
+    if not raw.startswith("【answer】"):
+        return None
+    body = raw[len("【answer】") :].strip()
+    if not body:
+        return None
+
+    # 优先识别 format_decision_answer(..., approved=False) 产出的「驳回：…」/「已驳回」载荷，
+    # 防止 text-answer / choice-and-text 将人类驳回反转为批准通过。
+    reject_parts = re.split(r"\n\s*\n", body, maxsplit=1)
+    reject_head = reject_parts[0].strip()
+    reject_tail = (
+        reject_parts[1].strip()
+        if len(reject_parts) > 1 and reject_parts[1].strip()
+        else None
+    )
+    if (
+        reject_head.startswith("驳回：")
+        or reject_head.startswith("驳回:")
+        or reject_head == "已驳回"
+    ):
+        return {
+            "approved": False,
+            "choice": None,
+            "choices": [],
+            "answer_text": None,
+            "note": reject_tail or reject_head,
+        }
+
+    valid_keys = {
+        str(o.get("key") or "").strip(): o
+        for o in options
+        if isinstance(o, dict) and str(o.get("key") or "").strip()
+    }
+
+    if action_type == "text-answer" or not valid_keys:
+        return {
+            "choice": None,
+            "choices": [],
+            "answer_text": body,
+            "note": None,
+        }
+
+    # 按空行拆分为「首段选择区」与「补充说明区」
+    parts = re.split(r"\n\s*\n", body, maxsplit=1)
+    head_block = parts[0].strip()
+    extra_note = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+
+    matched_keys: list[str] = []
+    # 多行列表形式：- A · label —— effect
+    lines = [ln.strip() for ln in head_block.splitlines() if ln.strip()]
+    if len(lines) > 1 or (lines and lines[0].startswith("- ")):
+        for ln in lines:
+            clean_ln = ln[2:].strip() if ln.startswith("- ") else ln
+            k = clean_ln.split("·", 1)[0].strip()
+            if k in valid_keys and k not in matched_keys:
+                matched_keys.append(k)
+    else:
+        # 单行形式：A · label —— effect 或 A、B · ...
+        # 优先支持「、」拼接多选
+        for seg in head_block.split("、"):
+            s = seg.strip()
+            if not s:
+                continue
+            k = s.split("·", 1)[0].strip()
+            if k in valid_keys and k not in matched_keys:
+                matched_keys.append(k)
+        if not matched_keys and head_block in valid_keys:
+            # 裸单 key（如【answer】A）
+            matched_keys.append(head_block)
+
+    if not matched_keys:
+        if action_type == "choice-and-text":
+            return {
+                "choice": None,
+                "choices": [],
+                "answer_text": body,
+                "note": None,
+            }
+        # 单选/多选卡片被用户自由编辑无法命中任何合法 key → 返回 None 供调用方安全降级 superseded
+        return None
+
+    if action_type in {"single-choice", "binary"} and len(matched_keys) > 1:
+        return None
+
+    return {
+        "choice": matched_keys[0] if len(matched_keys) == 1 else ",".join(matched_keys),
+        "choices": matched_keys,
+        "answer_text": None,
+        "note": extra_note,
+    }
 
 
 def _record_has_live_card(rec: Any, *, prev_tool_call: Any = None) -> bool:

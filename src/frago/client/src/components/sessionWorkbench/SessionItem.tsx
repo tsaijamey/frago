@@ -21,7 +21,13 @@ import { activityTs, type SessionFamily, type WorkbenchSession } from '@/hooks/u
 import { keepTail, type ForYouInfo } from '@/hooks/useForYou';
 import { getCachedDisabledHarnesses } from '@/hooks/useAgentClients';
 import { isHarnessDisabled } from '@/ontology/readonlyProjection';
-import { isSessionRunningProjection, normalizeChannelRolloverKind } from '@/ontology/runtime';
+import {
+  canReconcileStalledSession,
+  isSessionRunningProjection,
+  isSessionSuspectStalled,
+  normalizeChannelRolloverKind,
+  normalizeStalledReasonCode,
+} from '@/ontology/runtime';
 import { formatChannelGenerationHint } from '@/utils/channelRollover';
 import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
@@ -199,8 +205,15 @@ export function AgentOnItChip() {
 /** 7 类会话出身源（与原型 ORIGIN_MAP 1:1 对应，含路线 A 同岗分身 clone）。 */
 export type SessionOriginKey = 'human' | 'employee' | 'clone' | 'worker' | 'schedule' | 'pair' | 'hook';
 
-/** 6 态生命周期（与原型 sessionLifecycleOf 1:1 对应）。 */
-export type SessionLifecycleKey = 'waiting' | 'callback' | 'error' | 'running' | 'idle' | 'completed';
+/** 7 态生命周期（含 Top-1 独立停滞态 stalled_suspect，严格不混入 running 或 completed/idle）。 */
+export type SessionLifecycleKey =
+  | 'waiting'
+  | 'callback'
+  | 'error'
+  | 'running'
+  | 'stalled_suspect'
+  | 'idle'
+  | 'completed';
 
 export const ORIGIN_LABEL: Record<SessionOriginKey, string> = {
   human: 'Direct',
@@ -291,12 +304,17 @@ export function sessionLifecycleOf(
   }
   // 3b. 本体 awaiting_input（无决策卡、且非 For you / 非服务端明确 need_decision === false / 非普通回合收尾 end_turn）→ 严禁折叠为 Completed / Idle
   if (
+    !isSessionSuspectStalled(session) &&
     ontoState === 'awaiting_input' &&
     !opts.forYou &&
     meta.need_decision !== false &&
     meta.waiting_reason !== 'end_turn'
   ) {
     return { key: 'waiting', label: 'Awaiting input' };
+  }
+  // 3.5. 后端权威判定为疑似停滞（suspect_stalled）：位于本地瞬态与真实待拍板之下、真实 running 与 completed/idle 之外
+  if (isSessionSuspectStalled(session)) {
+    return { key: 'stalled_suspect', label: 'Suspect stalled' };
   }
   // 4. 排队等待投递的异步回调（Tier 3）→ Callback queued
   if (
@@ -341,8 +359,46 @@ export function isForYouSession(
     lifeKey !== 'waiting' &&
     lifeKey !== 'running' &&
     lifeKey !== 'error' &&
-    lifeKey !== 'callback'
+    lifeKey !== 'callback' &&
+    lifeKey !== 'stalled_suspect'
   );
+}
+
+/** 将疑似停滞会话的静默时长与受控原因枚举格式化为纯双语大白话摘要（零工程黑话）。 */
+export function formatStalledMetaText(
+  session: WorkbenchSession,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): string {
+  const parts: string[] = [];
+  const silentSec =
+    typeof session.silent_seconds === 'number' &&
+    Number.isFinite(session.silent_seconds) &&
+    session.silent_seconds > 0
+      ? Math.floor(session.silent_seconds)
+      : null;
+
+  if (silentSec !== null) {
+    const hours = Math.floor(silentSec / 3600);
+    if (hours >= 48) {
+      parts.push(t('workbench.stalled.silentDays', { days: Math.floor(hours / 24) }));
+    } else if (hours >= 1) {
+      parts.push(t('workbench.stalled.silentHours', { hours }));
+    } else {
+      parts.push(
+        t('workbench.stalled.silentMinutes', { minutes: Math.max(1, Math.floor(silentSec / 60)) })
+      );
+    }
+  }
+
+  const reasonCode = normalizeStalledReasonCode(session.stalled_reason_code);
+  parts.push(
+    t(
+      reasonCode
+        ? `workbench.stalled.reason.${reasonCode}`
+        : 'workbench.stalled.reason.fallback'
+    )
+  );
+  return parts.join(' · ');
 }
 
 function MaybeLiveCard({
@@ -389,6 +445,9 @@ export default function SessionItem({
   onToggleChannelGen,
   isChannelGenChild = false,
   channelGenNumber = null,
+  isStalledRow = false,
+  reconcilingStalled = false,
+  onReconcileStalled,
   employeeFilterActive = false,
   runningCloneCount = 0,
   live = false,
@@ -440,6 +499,12 @@ export default function SessionItem({
   isChannelGenChild?: boolean;
   /** 事项 B：历史代子行显示的代次号（如 4）。 */
   channelGenNumber?: number | null;
+  /** Top-1：处于底部「待核实停滞」折叠组中的停滞行（柔和琥珀灰态 + 行尾单飞「标记已结束」）。 */
+  isStalledRow?: boolean;
+  /** Top-1：该停滞行正等待服务端二次活体核验结果。 */
+  reconcilingStalled?: boolean;
+  /** Top-1：点击行尾「标记已结束」回调。 */
+  onReconcileStalled?: (session: WorkbenchSession) => void;
   /** 是否处于按单个 Employee 筛选视图（平铺极简形态：去绿框、隐重复员工名、次行显示极简来源文字）。 */
   employeeFilterActive?: boolean;
   /** 主视图父卡名下当前正在运行的同岗分身数量（>0 时在次行末尾附纯文字「N 分身在跑」，完成后自动消失）。 */
@@ -521,6 +586,75 @@ export default function SessionItem({
         session.channel_rollover_reason
       )
     : '';
+
+  if (isStalledRow || life.key === 'stalled_suspect') {
+    const stalledMeta = formatStalledMetaText(session, t);
+    const canClose = canReconcileStalledSession(session) && Boolean(onReconcileStalled);
+    return (
+      <div className="relative">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => onSelect(session.session_id)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSelect(session.session_id);
+            }
+          }}
+          aria-current={selected ? 'true' : undefined}
+          data-testid="session-item"
+          data-stalled-row="true"
+          data-lifecycle="stalled_suspect"
+          data-origin={session.origin}
+          data-employee={empId ?? undefined}
+          className={`si is-stalled-row group/session relative z-[1] w-full cursor-pointer rounded-[8px] px-2.5 py-2 text-left transition-colors duration-200 ${stateCls}`}
+        >
+          <div className="si-stalled-grid">
+            <div className="si-body min-w-0 flex-1">
+              <div className="si-r1 flex min-w-0 items-center gap-1.5">
+                <span
+                  data-testid="session-title"
+                  title={cleanTitle}
+                  className="min-w-0 flex-1 truncate text-[12.5px] font-medium leading-[1.35] text-text-secondary"
+                >
+                  {cleanTitle}
+                </span>
+              </div>
+              <div
+                data-testid="session-status"
+                className="si-r2 mt-[2px] flex min-w-0 items-center gap-1.5 text-[11px] leading-[16px]"
+              >
+                <span
+                  data-testid="session-lifecycle"
+                  data-lifecycle="stalled_suspect"
+                  className="st-stalled min-w-0 truncate"
+                >
+                  {stalledMeta}
+                </span>
+              </div>
+            </div>
+            {canClose ? (
+              <button
+                type="button"
+                className="si-stalled-end-btn shrink-0"
+                data-testid={`stalled-reconcile-btn-${session.session_id}`}
+                disabled={reconcilingStalled}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onReconcileStalled?.(session);
+                }}
+              >
+                {reconcilingStalled
+                  ? t('workbench.stalled.archiving')
+                  : t('workbench.stalled.markEnded')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (isHandoffPrev) {
     return (

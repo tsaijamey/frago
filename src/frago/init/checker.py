@@ -8,13 +8,18 @@ import platform
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional
+from typing import Any
 
-from frago.compat import get_windows_subprocess_kwargs, prepare_command_for_windows as _prepare_command_for_windows
+from frago.compat import (
+    get_windows_subprocess_kwargs,
+)
+from frago.compat import (
+    prepare_command_for_windows as _prepare_command_for_windows,
+)
 from frago.init.models import DependencyCheckResult
 
 
-def _get_subprocess_kwargs() -> Dict[str, Any]:
+def _get_subprocess_kwargs() -> dict[str, Any]:
     """Get subprocess kwargs with Windows hidden window support.
 
     Returns:
@@ -63,7 +68,7 @@ def compare_versions(current: str, required: str) -> int:
     required_parts.extend([0] * (max_len - len(required_parts)))
 
     # Compare each part
-    for c, r in zip(current_parts, required_parts):
+    for c, r in zip(current_parts, required_parts, strict=True):
         if c > r:
             return 1
         elif c < r:
@@ -217,11 +222,7 @@ def check_frago_core(
 ) -> DependencyCheckResult:
     """Check built-in frago-core binary availability (required bare-machine runtime)."""
     from frago import __version__
-    from frago.init.hook_binary import (
-        get_binary_name,
-        get_bundled_binary_path,
-        get_hook_deploy_path,
-    )
+    from frago.init.hook_binary import resolve_core_binary_readonly
 
     result = DependencyCheckResult(
         name="frago-core",
@@ -229,26 +230,18 @@ def check_frago_core(
         optional=False,
     )
 
-    deployed = get_hook_deploy_path() / get_binary_name()
-    if deployed.exists():
+    binary_path, _source, error = resolve_core_binary_readonly()
+    if binary_path is not None:
         result.installed = True
-        result.path = str(deployed)
+        result.path = str(binary_path)
         result.version = __version__
         result.version_sufficient = True
         return result
 
-    try:
-        bundled = get_bundled_binary_path()
-        result.installed = True
-        result.path = str(bundled)
-        result.version = __version__
-        result.version_sufficient = True
-        return result
-    except (FileNotFoundError, RuntimeError) as exc:
-        result.installed = False
-        result.version_sufficient = False
-        result.error = f"Built-in frago-core binary not available: {exc}"
-        return result
+    result.installed = False
+    result.version_sufficient = False
+    result.error = f"Built-in frago-core binary not available: {error}"
+    return result
 
 
 def check_tmux(
@@ -295,7 +288,7 @@ def check_tmux(
     return result
 
 
-def parallel_dependency_check() -> Dict[str, DependencyCheckResult]:
+def parallel_dependency_check() -> dict[str, DependencyCheckResult]:
     """
     Check runtime and optional dependencies in parallel.
 
@@ -303,11 +296,11 @@ def parallel_dependency_check() -> Dict[str, DependencyCheckResult]:
     Optional external capabilities: node, tmux (claude-code skipped while disabled).
 
     Returns:
-        Dict[str, DependencyCheckResult]: Mapping from dependency name to check result
+        dict[str, DependencyCheckResult]: Mapping from dependency name to check result
     """
     from frago.ontology.runtime import is_kernel_disabled
 
-    results: Dict[str, DependencyCheckResult] = {}
+    results: dict[str, DependencyCheckResult] = {}
     claude_disabled = is_kernel_disabled("claude")
 
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -355,7 +348,7 @@ def parallel_dependency_check() -> Dict[str, DependencyCheckResult]:
 
 
 def get_missing_dependencies(
-    results: Dict[str, DependencyCheckResult],
+    results: dict[str, DependencyCheckResult],
 ) -> list[str]:
     """
     Get list of dependencies that need to be installed
@@ -369,7 +362,7 @@ def get_missing_dependencies(
     return [name for name, result in results.items() if result.needs_install()]
 
 
-def format_check_results(results: Dict[str, DependencyCheckResult]) -> str:
+def format_check_results(results: dict[str, DependencyCheckResult]) -> str:
     """
     Format check results for display
 

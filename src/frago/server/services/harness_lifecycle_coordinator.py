@@ -45,8 +45,10 @@ from frago.init.config_manager import load_config
 from frago.ontology.contracts import ontological_action
 from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY
 from frago.ontology.runtime import (
+    HostResourcePressureLevel,
     build_probe_harness_lifecycle_contract,
     build_reclaim_harness_contract,
+    resolve_idle_reclaim_cooling_secs,
 )
 from frago.server.services.io_pool import get_shared_io_executor
 from frago.session.adapters.kernel_adapters import (
@@ -329,9 +331,29 @@ class AgentHarnessLifecycleCoordinator:
             await self._task
         self._task = None
 
+    def _current_pressure_state(self) -> str:
+        """Read current HostResourcePressureState (~R) for dynamic cooling adjustment."""
+        try:
+            from frago.resource_boundary.admission import resolve_current_pressure_context
+
+            return resolve_current_pressure_context(allow_live_sample=False).pressure_state
+        except Exception:
+            return HostResourcePressureLevel.L0_NORMAL.value
+
+    def _effective_scan_interval(self) -> float:
+        state = self._current_pressure_state()
+        if state in (
+            HostResourcePressureLevel.L2_THROTTLE.value,
+            HostResourcePressureLevel.L3_CRITICAL.value,
+        ):
+            return min(self._scan_interval_s, 5.0)
+        if state == HostResourcePressureLevel.L1_WARNING.value:
+            return min(self._scan_interval_s, 15.0)
+        return self._scan_interval_s
+
     async def _loop(self) -> None:
         while True:
-            await asyncio.sleep(self._scan_interval_s)
+            await asyncio.sleep(self._effective_scan_interval())
             try:
                 await self.scan_once()
             except Exception as e:  # 单轮异常不拖垮全局循环
@@ -375,9 +397,25 @@ class AgentHarnessLifecycleCoordinator:
                 )
             )
 
-        idle_timeout_secs = float(getattr(cfg, "idle_timeout_secs", 1800))
-        worker_timeout_secs = float(getattr(cfg, "worker_idle_timeout_secs", 300))
-        grace_secs = float(getattr(cfg, "observed_cooling_grace_secs", 120))
+        base_idle_timeout_secs = float(getattr(cfg, "idle_timeout_secs", 1800))
+        base_worker_timeout_secs = float(getattr(cfg, "worker_idle_timeout_secs", 300))
+        base_grace_secs = float(getattr(cfg, "observed_cooling_grace_secs", 120))
+
+        pressure_state = self._current_pressure_state()
+        idle_timeout_secs, grace_secs = resolve_idle_reclaim_cooling_secs(
+            pressure_state,
+            is_worker=False,
+            default_normal_secs=base_idle_timeout_secs,
+            default_worker_secs=base_worker_timeout_secs,
+            default_grace_secs=base_grace_secs,
+        )
+        worker_timeout_secs, _ = resolve_idle_reclaim_cooling_secs(
+            pressure_state,
+            is_worker=True,
+            default_normal_secs=base_idle_timeout_secs,
+            default_worker_secs=base_worker_timeout_secs,
+            default_grace_secs=base_grace_secs,
+        )
 
         active_names = {h.name for h in discovered}
         active_sids = {h.session_id for h in discovered}
@@ -467,6 +505,7 @@ class AgentHarnessLifecycleCoordinator:
                 reclaimed = self.reclaim_harness(
                     harness,
                     is_protected=False,
+                    is_busy=False,
                     lifecycle_state="evictable",
                 )
                 results.append(reclaimed)
@@ -824,9 +863,10 @@ class AgentHarnessLifecycleCoordinator:
         harness: TmuxHarnessMeta,
         *,
         is_protected: bool = False,
+        is_busy: bool = False,
         lifecycle_state: str = "evictable",
     ) -> dict[str, Any]:
-        """Guard 6 逐条点名安全关闭铁律（受 `reclaim_harness` 本体契约护栏保护）。"""
+        """Guard 6 逐条点名安全关闭铁律（受 `reclaim_harness` 本体契约护栏保护，永不强杀忙碌会话）。"""
         from frago.server.services.ui_session_runner import get_runner
 
         runner = get_runner()
@@ -851,6 +891,7 @@ class AgentHarnessLifecycleCoordinator:
             session_id: str,
             strategy: str,
             is_protected: bool,
+            is_busy: bool,
             lifecycle_state: str,
             is_borrowed: bool,
             kill_server: bool,
@@ -860,6 +901,7 @@ class AgentHarnessLifecycleCoordinator:
                 target,
                 harness_id,
                 is_protected,
+                is_busy,
                 lifecycle_state,
                 is_borrowed,
                 kill_server,
@@ -918,6 +960,7 @@ class AgentHarnessLifecycleCoordinator:
             session_id=session_id,
             strategy=strategy,
             is_protected=is_protected,
+            is_busy=is_busy,
             lifecycle_state=lifecycle_state,
             is_borrowed=harness.is_borrowed,
             kill_server=False,

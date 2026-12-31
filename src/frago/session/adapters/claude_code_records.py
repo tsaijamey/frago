@@ -741,6 +741,7 @@ class _Translator:
 
         # 第一趟索引
         self._tool_name_by_call: dict[str, str] = {}
+        self._call_record_by_call: dict[str, UnifiedRecord] = {}
         self._truncation_banner: dict[str, str] = {}
         self._summary_for_boundary: dict[int, str] = {}
         # 引擎最终注进上下文的那些话，按 toolUseID 与原文两个口径各存一份。hook 进程
@@ -1522,7 +1523,7 @@ class _Translator:
             return
 
         # 序 16：普通工具调用
-        self._emit(
+        call_rec = self._emit(
             row,
             "tool.call",
             {
@@ -1535,6 +1536,8 @@ class _Translator:
             record_id=record_id,
             group_id=group,
         )
+        if call_id:
+            self._call_record_by_call[call_id] = call_rec
 
     # 序 17～23：顶着 user 标记的那几类东西
     def _rules_17_to_23_user(self, row: dict[str, Any]) -> None:
@@ -1751,41 +1754,92 @@ class _Translator:
             self._stats.merged_subagent_result += 1
             return
 
+        # 序 18 & 20：安全拦截结构化投影（Contract 4: RecordGuardBlockProjection）
+        from frago.ontology.projectors import project_record_guard_block
+        from frago.security.redaction import redact_string
+
+        tool_name = self._tool_name_by_call.get(call_id, "")
+        status = _result_status(block, result_dict, denial)
+        body_kind, body = _result_body(block.get("content"))
+        guard_block = project_record_guard_block(
+            status=status,
+            reason=str(denial) if denial else None,
+            body=body if isinstance(body, str) else "",
+            tool_name=tool_name,
+            denial_kind=str(denial) if denial else None,
+        )
+        if guard_block is not None and status != "denied":
+            status = "denied"
+
+        forbids_raw = bool(
+            guard_block
+            and (
+                guard_block.get("category") == "secret_leak_guard"
+                or guard_block.get("can_expand_raw") is False
+            )
+        )
+        hides_args = bool(
+            guard_block
+            and (
+                guard_block.get("hide_call_args") is True
+                or guard_block.get("category") == "secret_leak_guard"
+            )
+        )
+        if hides_args and isinstance(body, str):
+            body = redact_string(body)
+
+        # 若防泄密 / 禁展开参数命中，同步抹除配对 tool.call 的原始入参并禁止取原文（/raw 返 403）
+        if (hides_args or forbids_raw) and call_id in self._call_record_by_call:
+            paired_call = self._call_record_by_call[call_id]
+            if hides_args:
+                paired_call.payload["args"] = {}
+                paired_call.payload["args_unparsed"] = None
+            if guard_block is not None:
+                paired_call.payload["guard_block"] = guard_block
+            if forbids_raw:
+                paired_call.raw_available = False
+
         # 序 18：被拦截的调用出两条——拦截标记 + 状态为 denied 的结果
         if denial:
+            perm_payload: dict[str, Any] = {
+                "call_id": call_id,
+                "decision": "denied",
+                "reason": redact_string(str(denial)) if hides_args else str(denial),
+                "mode": row.get("permissionMode"),
+                "classifier_notes": row.get("classifierMetaLines"),
+            }
+            if guard_block is not None:
+                perm_payload["guard_block"] = guard_block
             self._emit(
                 row,
                 "permission.outcome",
-                {
-                    "call_id": call_id,
-                    "decision": "denied",
-                    "reason": str(denial),
-                    "mode": row.get("permissionMode"),
-                    "classifier_notes": row.get("classifierMetaLines"),
-                },
+                perm_payload,
                 record_id=f"{record_id}#permission",
                 group_id=group,
+                raw_available=not forbids_raw,
             )
 
         # 序 20：工具结果本体
-        status = _result_status(block, result_dict, denial)
-        body_kind, body = _result_body(block.get("content"))
         truncation, ref = self._result_truncation(call_id, result_dict, body)
+        result_payload: dict[str, Any] = {
+            "call_id": call_id,
+            "tool_name": tool_name,
+            "status": status,
+            "body": body,
+            "body_kind": body_kind,
+            "truncation": truncation,
+            "truncation_ref": ref,
+            "duration_ms": result_dict.get("durationMs"),
+        }
+        if guard_block is not None:
+            result_payload["guard_block"] = guard_block
         self._emit(
             row,
             "tool.result",
-            {
-                "call_id": call_id,
-                "tool_name": self._tool_name_by_call.get(call_id, ""),
-                "status": status,
-                "body": body,
-                "body_kind": body_kind,
-                "truncation": truncation,
-                "truncation_ref": ref,
-                "duration_ms": result_dict.get("durationMs"),
-            },
+            result_payload,
             record_id=record_id,
             group_id=group,
+            raw_available=not forbids_raw,
         )
 
     def _result_truncation(

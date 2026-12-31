@@ -60,7 +60,7 @@ DISPATCH_PARENT_HISTORY_LIMIT = 20
 DEFAULT_MAX_POOL_SIZE = 8
 DEFAULT_POOL_IDLE_TIMEOUT_S = 60.0
 
-_SCHEMA_VERSION = "3"
+_SCHEMA_VERSION = "4"
 _MIGRATION_META_KEY = "migrated_from_json_v1"
 _BACKFILL_V2_META_KEY = "backfilled_channel_conversations_v2"
 _RELATIONS_VERSION_META_KEY = "relations_version"
@@ -89,6 +89,11 @@ _CHANNEL_CONV_V2_COLUMNS: tuple[tuple[str, str], ...] = (
     ("inflight_progress_msg_id", "TEXT"),
     ("inflight_progress_turn_marker", "TEXT"),
     ("inflight_progress_updated_at", "INTEGER"),
+)
+_CHANNEL_CONV_V4_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("outbound_channel", "TEXT"),
+    ("outbound_reply_context_json", "TEXT"),
+    ("outbound_employee_id", "TEXT"),
 )
 
 _SCHEMA_DDL = """
@@ -161,6 +166,9 @@ CREATE TABLE IF NOT EXISTS channel_conversations (
     inflight_progress_msg_id TEXT,
     inflight_progress_turn_marker TEXT,
     inflight_progress_updated_at INTEGER,
+    outbound_channel TEXT,
+    outbound_reply_context_json TEXT,
+    outbound_employee_id TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -196,7 +204,41 @@ CREATE INDEX IF NOT EXISTS idx_rel_parent_created ON session_relations(parent_se
 CREATE INDEX IF NOT EXISTS idx_rel_kind_created ON session_relations(relation_kind, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_chan_conv_state ON channel_conversations(state);
 CREATE INDEX IF NOT EXISTS idx_chan_conv_active_sid ON channel_conversations(active_session_id);
+CREATE INDEX IF NOT EXISTS idx_chan_conv_updated_at ON channel_conversations(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chan_gen_session ON channel_conversation_generations(session_id);
+
+CREATE TABLE IF NOT EXISTS host_resource_pressure_state (
+    machine_id TEXT PRIMARY KEY,
+    pressure_state TEXT NOT NULL DEFAULT 'L0_normal',
+    self_memory_bytes INTEGER NOT NULL DEFAULT 0,
+    total_memory_bytes INTEGER NOT NULL DEFAULT 0,
+    self_memory_ratio REAL NOT NULL DEFAULT 0.0,
+    external_driven_bytes INTEGER NOT NULL DEFAULT 0,
+    host_free_ratio REAL NOT NULL DEFAULT 1.0,
+    host_swap_used_ratio REAL NOT NULL DEFAULT 0.0,
+    host_pressure_warning INTEGER NOT NULL DEFAULT 0,
+    host_pressure_critical INTEGER NOT NULL DEFAULT 0,
+    l0_concurrency_limit INTEGER NOT NULL DEFAULT 3,
+    cft_browser_bytes INTEGER NOT NULL DEFAULT 0,
+    memory_trending_down INTEGER NOT NULL DEFAULT 0,
+    breakdown_json TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS resource_admission_queue (
+    queue_id TEXT PRIMARY KEY,
+    dedup_key TEXT UNIQUE,
+    item_kind TEXT NOT NULL,
+    priority TEXT NOT NULL DEFAULT 'P4',
+    status TEXT NOT NULL DEFAULT 'queued',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    queued_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    enqueued_memory_ratio REAL NOT NULL DEFAULT 0.0,
+    queue_reason TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_res_adm_queue_status_prio ON resource_admission_queue(status, priority, queued_at_ms ASC);
 """
 
 _RELATION_EXTRA_KEYS: frozenset[str] = frozenset({"anchor", "note", "closed_at", "closed_by"})
@@ -1282,11 +1324,14 @@ class SessionOntologyStore:
                     f"ALTER TABLE session_state ADD COLUMN {col_name} {col_ddl}"
                 )
         chan_cols = _table_column_names(conn, "channel_conversations")
-        for col_name, col_ddl in _CHANNEL_CONV_V2_COLUMNS:
+        for col_name, col_ddl in (*_CHANNEL_CONV_V2_COLUMNS, *_CHANNEL_CONV_V4_COLUMNS):
             if col_name not in chan_cols:
                 conn.execute(
                     f"ALTER TABLE channel_conversations ADD COLUMN {col_name} {col_ddl}"
                 )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chan_conv_updated_at ON channel_conversations(updated_at DESC)"
+        )
 
     def _resolve_bindings_root_for_backfill(self) -> Path | None:
         """Resolve `*-sessions.json` root while strictly guarding against host `~/.frago/` leakage in tests."""
@@ -2660,6 +2705,55 @@ class SessionOntologyStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_channel_conversations_updated_since(self, since_ts: int) -> list[dict[str, Any]]:
+        """List persisted `channel_conversations` rows with `updated_at > since_ts` via index."""
+        if not self._has_any_backing_file():
+            return []
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM channel_conversations
+                WHERE updated_at > ?
+                ORDER BY updated_at ASC, conv_key ASC
+                """,
+                (int(since_ts),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def find_channel_conversation_by_active_session(self, session_id: str) -> dict[str, Any] | None:
+        """Find the active `channel_conversations` row bound to `session_id` (indexed)."""
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid or not self._has_any_backing_file():
+            return None
+        with self._borrow_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM channel_conversations
+                WHERE active_session_id = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (clean_sid,),
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+            gen = conn.execute(
+                """
+                SELECT conv_key FROM channel_conversation_generations
+                WHERE session_id = ?
+                ORDER BY generation DESC
+                LIMIT 1
+                """,
+                (clean_sid,),
+            ).fetchone()
+            if gen is None:
+                return None
+            conv_row = conn.execute(
+                "SELECT * FROM channel_conversations WHERE conv_key = ?",
+                (str(gen["conv_key"]),),
+            ).fetchone()
+            return dict(conv_row) if conv_row is not None else None
+
     def get_channel_conversation_generations(self, conv_key: str) -> list[dict[str, Any]]:
         """List ordered generation rows for a `conv_key` (`generation ASC`)."""
         clean_key = str(conv_key or "").strip()
@@ -2737,8 +2831,9 @@ class SessionOntologyStore:
                     last_user_activity_at,
                     inflight_progress_msg_id, inflight_progress_turn_marker,
                     inflight_progress_updated_at,
+                    outbound_channel, outbound_reply_context_json, outbound_employee_id,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conv_key) DO UPDATE SET
                     channel_id = excluded.channel_id,
                     chat_id = excluded.chat_id,
@@ -2756,6 +2851,9 @@ class SessionOntologyStore:
                     inflight_progress_msg_id = excluded.inflight_progress_msg_id,
                     inflight_progress_turn_marker = excluded.inflight_progress_turn_marker,
                     inflight_progress_updated_at = excluded.inflight_progress_updated_at,
+                    outbound_channel = COALESCE(excluded.outbound_channel, channel_conversations.outbound_channel),
+                    outbound_reply_context_json = COALESCE(excluded.outbound_reply_context_json, channel_conversations.outbound_reply_context_json),
+                    outbound_employee_id = COALESCE(excluded.outbound_employee_id, channel_conversations.outbound_employee_id),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -2776,6 +2874,9 @@ class SessionOntologyStore:
                     _opt_nullable_str(record.get("inflight_progress_msg_id")),
                     _opt_nullable_str(record.get("inflight_progress_turn_marker")),
                     _opt_nullable_int(record.get("inflight_progress_updated_at")),
+                    _opt_nullable_str(record.get("outbound_channel")),
+                    _opt_nullable_str(record.get("outbound_reply_context_json")),
+                    _opt_nullable_str(record.get("outbound_employee_id")),
                     created_at,
                     updated_at,
                 ),
@@ -2835,6 +2936,262 @@ class SessionOntologyStore:
                 ),
             )
             return rec
+
+    # ── HostResourcePressureState (~R) & Resource Admission Queue ────────────
+
+    def upsert_host_resource_pressure_state(
+        self,
+        *,
+        machine_id: str = "local",
+        pressure_state: str,
+        self_memory_bytes: int,
+        total_memory_bytes: int,
+        self_memory_ratio: float,
+        external_driven_bytes: int = 0,
+        host_free_ratio: float = 1.0,
+        host_swap_used_ratio: float = 0.0,
+        host_pressure_warning: bool = False,
+        host_pressure_critical: bool = False,
+        l0_concurrency_limit: int = 3,
+        cft_browser_bytes: int = 0,
+        memory_trending_down: bool = False,
+        breakdown: Mapping[str, Any] | None = None,
+        updated_at_ms: int | None = None,
+    ) -> None:
+        """Atomically persist `HostResourcePressureState` (~R) attached to `MachineRuntimeConfig`."""
+        mid = str(machine_id or "local").strip() or "local"
+        ts_ms = int(time.time() * 1000) if updated_at_ms is None else int(updated_at_ms)
+        bd_json = json.dumps(dict(breakdown or {}), ensure_ascii=False, separators=(",", ":"))
+        with self._borrow_conn() as conn, self._write_tx(conn):
+            conn.execute(
+                """
+                INSERT INTO host_resource_pressure_state (
+                    machine_id, pressure_state, self_memory_bytes, total_memory_bytes,
+                    self_memory_ratio, external_driven_bytes, host_free_ratio,
+                    host_swap_used_ratio, host_pressure_warning, host_pressure_critical,
+                    l0_concurrency_limit, cft_browser_bytes, memory_trending_down,
+                    breakdown_json, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(machine_id) DO UPDATE SET
+                    pressure_state = excluded.pressure_state,
+                    self_memory_bytes = excluded.self_memory_bytes,
+                    total_memory_bytes = excluded.total_memory_bytes,
+                    self_memory_ratio = excluded.self_memory_ratio,
+                    external_driven_bytes = excluded.external_driven_bytes,
+                    host_free_ratio = excluded.host_free_ratio,
+                    host_swap_used_ratio = excluded.host_swap_used_ratio,
+                    host_pressure_warning = excluded.host_pressure_warning,
+                    host_pressure_critical = excluded.host_pressure_critical,
+                    l0_concurrency_limit = excluded.l0_concurrency_limit,
+                    cft_browser_bytes = excluded.cft_browser_bytes,
+                    memory_trending_down = excluded.memory_trending_down,
+                    breakdown_json = excluded.breakdown_json,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (
+                    mid,
+                    str(pressure_state),
+                    max(0, int(self_memory_bytes)),
+                    max(0, int(total_memory_bytes)),
+                    float(self_memory_ratio),
+                    max(0, int(external_driven_bytes)),
+                    float(host_free_ratio),
+                    float(host_swap_used_ratio),
+                    1 if host_pressure_warning else 0,
+                    1 if host_pressure_critical else 0,
+                    max(1, int(l0_concurrency_limit)),
+                    max(0, int(cft_browser_bytes)),
+                    1 if memory_trending_down else 0,
+                    bd_json,
+                    ts_ms,
+                ),
+            )
+
+    def get_host_resource_pressure_state(
+        self,
+        *,
+        machine_id: str = "local",
+    ) -> dict[str, Any] | None:
+        """Read current `HostResourcePressureState` (~R) from ontology store."""
+        mid = str(machine_id or "local").strip() or "local"
+        with self._borrow_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    machine_id, pressure_state, self_memory_bytes, total_memory_bytes,
+                    self_memory_ratio, external_driven_bytes, host_free_ratio,
+                    host_swap_used_ratio, host_pressure_warning, host_pressure_critical,
+                    l0_concurrency_limit, cft_browser_bytes, memory_trending_down,
+                    breakdown_json, updated_at_ms
+                FROM host_resource_pressure_state
+                WHERE machine_id = ?
+                """,
+                (mid,),
+            ).fetchone()
+        if row is None:
+            return None
+        breakdown: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            parsed = json.loads(str(row["breakdown_json"] or "{}"))
+            if isinstance(parsed, dict):
+                breakdown = parsed
+        return {
+            "machine_id": str(row["machine_id"]),
+            "pressure_state": str(row["pressure_state"]),
+            "self_memory_bytes": int(row["self_memory_bytes"]),
+            "total_memory_bytes": int(row["total_memory_bytes"]),
+            "self_memory_ratio": float(row["self_memory_ratio"]),
+            "external_driven_bytes": int(row["external_driven_bytes"]),
+            "host_free_ratio": float(row["host_free_ratio"]),
+            "host_swap_used_ratio": float(row["host_swap_used_ratio"]),
+            "host_pressure_warning": bool(row["host_pressure_warning"]),
+            "host_pressure_critical": bool(row["host_pressure_critical"]),
+            "l0_concurrency_limit": int(row["l0_concurrency_limit"]),
+            "cft_browser_bytes": int(row["cft_browser_bytes"]),
+            "memory_trending_down": bool(row["memory_trending_down"]),
+            "breakdown": breakdown,
+            "updated_at_ms": int(row["updated_at_ms"]),
+        }
+
+    def enqueue_resource_admission_item(
+        self,
+        *,
+        queue_id: str,
+        item_kind: str,
+        priority: str,
+        payload: Mapping[str, Any],
+        dedup_key: str | None = None,
+        enqueued_memory_ratio: float = 0.0,
+        queue_reason: str = "",
+        queued_at_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist a queued background admission item (auto-deduplicating on `dedup_key` for P4 schedules)."""
+        now_ms = int(time.time() * 1000) if queued_at_ms is None else int(queued_at_ms)
+        payload_json = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
+        clean_dedup = str(dedup_key or "").strip() or None
+        with self._borrow_conn() as conn, self._write_tx(conn):
+            if clean_dedup is not None:
+                existing = conn.execute(
+                    "SELECT queue_id, queued_at_ms FROM resource_admission_queue WHERE dedup_key = ?",
+                    (clean_dedup,),
+                ).fetchone()
+                if existing is not None:
+                    eff_qid = str(existing["queue_id"])
+                    conn.execute(
+                        """
+                        UPDATE resource_admission_queue
+                        SET item_kind = ?, priority = ?, status = 'queued',
+                            payload_json = ?, updated_at_ms = ?,
+                            enqueued_memory_ratio = ?, queue_reason = ?
+                        WHERE queue_id = ?
+                        """,
+                        (
+                            str(item_kind),
+                            str(priority),
+                            payload_json,
+                            now_ms,
+                            float(enqueued_memory_ratio),
+                            str(queue_reason),
+                            eff_qid,
+                        ),
+                    )
+                    return {
+                        "queue_id": eff_qid,
+                        "dedup_key": clean_dedup,
+                        "dedup_replaced": True,
+                        "queued_at_ms": int(existing["queued_at_ms"]),
+                        "updated_at_ms": now_ms,
+                    }
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO resource_admission_queue (
+                    queue_id, dedup_key, item_kind, priority, status,
+                    payload_json, queued_at_ms, updated_at_ms,
+                    enqueued_memory_ratio, queue_reason
+                ) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(queue_id),
+                    clean_dedup,
+                    str(item_kind),
+                    str(priority),
+                    payload_json,
+                    now_ms,
+                    now_ms,
+                    float(enqueued_memory_ratio),
+                    str(queue_reason),
+                ),
+            )
+            return {
+                "queue_id": str(queue_id),
+                "dedup_key": clean_dedup,
+                "dedup_replaced": False,
+                "queued_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+            }
+
+    def list_resource_admission_queue(
+        self,
+        *,
+        status: str | None = "queued",
+        item_kind: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List persistent admission queue entries ordered by priority (`P2 > P3 > P4`) then FIFO."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(str(status))
+        if item_kind is not None:
+            clauses.append("item_kind = ?")
+            params.append(str(item_kind))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT queue_id, dedup_key, item_kind, priority, status,
+                   payload_json, queued_at_ms, updated_at_ms,
+                   enqueued_memory_ratio, queue_reason
+            FROM resource_admission_queue
+            {where}
+            ORDER BY
+                CASE priority WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END ASC,
+                queued_at_ms ASC,
+                queue_id ASC
+        """
+        with self._borrow_conn() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            payload: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                parsed = json.loads(str(r["payload_json"] or "{}"))
+                if isinstance(parsed, dict):
+                    payload = parsed
+            out.append(
+                {
+                    "queue_id": str(r["queue_id"]),
+                    "dedup_key": str(r["dedup_key"]) if r["dedup_key"] is not None else None,
+                    "item_kind": str(r["item_kind"]),
+                    "priority": str(r["priority"]),
+                    "status": str(r["status"]),
+                    "payload": payload,
+                    "queued_at_ms": int(r["queued_at_ms"]),
+                    "updated_at_ms": int(r["updated_at_ms"]),
+                    "enqueued_memory_ratio": float(r["enqueued_memory_ratio"]),
+                    "queue_reason": str(r["queue_reason"] or ""),
+                }
+            )
+        return out
+
+    def remove_resource_admission_item(self, queue_id: str) -> bool:
+        clean_id = str(queue_id or "").strip()
+        if not clean_id:
+            return False
+        with self._borrow_conn() as conn, self._write_tx(conn):
+            cur = conn.execute(
+                "DELETE FROM resource_admission_queue WHERE queue_id = ?",
+                (clean_id,),
+            )
+            return cur.rowcount > 0
 
     @staticmethod
     def _clone_record(rec: SessionOntologyRecord) -> SessionOntologyRecord:

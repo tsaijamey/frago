@@ -10,10 +10,13 @@
 
 import clientOntologySchema from './client-ontology.json';
 import {
+  isSessionPlaceholderHandle,
   isSessionRunningProjection,
+  isSessionSuspectStalled,
   normalizeSessionDispatchesProjection,
   type DispatchRunProjection,
   type SessionDispatchesProjection,
+  type SessionLivenessTier,
 } from './readonlyProjection';
 
 export const CLIENT_ONTOLOGY_SCHEMA = clientOntologySchema;
@@ -138,6 +141,12 @@ export type IntentErrorCode =
   | 'session_record_missing'
   | 'startup_auth_or_trust_blocked'
   | 'startup_process_exited'
+  | 'startup_onboarding_required'
+  | 'startup_modal_blocked'
+  | 'startup_single_writer_locked'
+  | 'startup_quota_or_billing_blocked'
+  | 'startup_not_ready'
+  | 'kernel_unavailable'
   | 'server_unavailable'
   | 'network_error'
   | 'reconcile_unconfirmed'
@@ -1737,19 +1746,158 @@ export function buildReconcileBatches(
 import type {
   EmployeeActiveTaskProjection,
   EmployeeWorkSummaryProjection,
+  RightAsideDecisionItemLike,
 } from './readonlyProjection';
-import { deriveEmployeeActivityState } from './readonlyProjection';
+import {
+  deriveEmployeeActivityState,
+  resolveDecisionCardCreatedAtMs,
+} from './readonlyProjection';
 
 export const OPTIMISTIC_LIST_SETTLE_GUARD_MS = 30_000;
+export const OPTIMISTIC_ANSWERED_CARD_GUARD_MS = 180_000;
+
+const ANSWER_CARD_FENCE_RE = /```answer-needed-by-human\b/;
+
+/**
+ * 判断一条主线记录是否承载待拍板决策卡（纯函数，与 decisionBlock / 后端提取口径对齐）。
+ */
+export function hasDecisionCardBlock(record: MinimalRecordLike): boolean {
+  if (!record || record.agent_path.length > 0) return false;
+  if (record.kind === 'agent.say') {
+    const text = typeof record.payload.text === 'string' ? record.payload.text : '';
+    return text.length > 0 && ANSWER_CARD_FENCE_RE.test(text);
+  }
+  if (record.kind === 'tool.result' && record.payload.status !== 'error') {
+    const body = typeof record.payload.body === 'string' ? record.payload.body : '';
+    if (!body || !body.includes('"frago_ui_component"')) return false;
+    return body.includes('"decision-card"') || !body.includes('"image-grid"');
+  }
+  return false;
+}
+
+export interface TrailingDecisionCardEvaluation {
+  /** 仅当记录窗口为完整尾页（full_tail）且非空时可信。 */
+  trustworthy: boolean;
+  /** 尾轮是否仍有未答决策卡。 */
+  hasTrailingUnansweredCard: boolean;
+  /** 窗口内是否存在决策卡且已被其后的人类回复答复。 */
+  answeredAfterCard: boolean;
+  /** 已被其后人类回复核销的决策卡 record.id 列表。 */
+  answeredCardRecordIds: string[];
+  /** 最近一张决策卡的 record.id。 */
+  lastCardRecordId: string | null;
+  /** 最近一张决策卡的时间戳（ms）。 */
+  lastCardTsMs: number;
+  /** 最近一次答复卡片的人类回复时间戳（ms）。 */
+  lastHumanReplyTsMs: number;
+}
+
+/**
+ * 基于完整尾页记录流（full_tail）计算末轮决策卡是否已答的硬护栏（纯函数、零副作用）。
+ */
+export function evaluateTrailingDecisionCardState(
+  records: readonly MinimalRecordLike[],
+  windowKind?: RecordWindowKind | null
+): TrailingDecisionCardEvaluation {
+  if (windowKind !== 'full_tail' || records.length === 0) {
+    return {
+      trustworthy: false,
+      hasTrailingUnansweredCard: false,
+      answeredAfterCard: false,
+      answeredCardRecordIds: [],
+      lastCardRecordId: null,
+      lastCardTsMs: 0,
+      lastHumanReplyTsMs: 0,
+    };
+  }
+
+  const pendingCards: Array<{ id: string; ts: number }> = [];
+  const answeredCardRecordIds: string[] = [];
+  let answeredAfterCard = false;
+  let lastCardRecordId: string | null = null;
+  let lastCardTsMs = 0;
+  let lastHumanReplyTsMs = 0;
+
+  for (const r of records) {
+    if (r.agent_path.length > 0) continue;
+    if (hasDecisionCardBlock(r)) {
+      const tsMs = normalizeSnapshotTsMs(r.ts);
+      pendingCards.push({ id: r.id, ts: tsMs });
+      lastCardRecordId = r.id;
+      if (tsMs > lastCardTsMs) lastCardTsMs = tsMs;
+      continue;
+    }
+    if (extractHumanReplyText(r) !== null) {
+      const replyTsMs = normalizeSnapshotTsMs(r.ts);
+      if (pendingCards.length > 0) {
+        for (const card of pendingCards) {
+          answeredCardRecordIds.push(card.id);
+        }
+        pendingCards.length = 0;
+        answeredAfterCard = true;
+      }
+      if (replyTsMs > lastHumanReplyTsMs) {
+        lastHumanReplyTsMs = replyTsMs;
+      }
+    }
+  }
+
+  return {
+    trustworthy: true,
+    hasTrailingUnansweredCard: pendingCards.length > 0,
+    answeredAfterCard,
+    answeredCardRecordIds,
+    lastCardRecordId,
+    lastCardTsMs,
+    lastHumanReplyTsMs,
+  };
+}
 
 export interface SessionListSnapshotLike {
   session_id: string;
   status: string;
+  running?: boolean | null;
   lifecycle_state?: string | null;
   need_decision?: boolean;
   waiting_reason?: string | null;
   last_active_at?: number | null;
   last_reply_at?: number | null;
+  liveness_tier?: SessionLivenessTier | string | null;
+  is_placeholder_handle?: boolean | null;
+}
+
+export interface SessionLedgerRuntimeOverlay {
+  running?: boolean;
+  needDecision?: boolean;
+  blockedByCard?: boolean;
+  status?: string;
+  hasRunningWorker?: boolean;
+  /** 仅由实时通道（POST /reconcile 或 WS session_updated）推进的权威时间戳（ms）。 */
+  realtimeUpdatedAtMs?: number;
+}
+
+export interface SessionLedgerRecordsOverlay {
+  items: readonly MinimalRecordLike[];
+  loaded?: boolean;
+  windowKind?: RecordWindowKind | null;
+}
+
+export interface SessionLedgerOverlaySlice {
+  optimistic?: readonly OptimisticIntent[] | null;
+  runtime?: SessionLedgerRuntimeOverlay | null;
+  records?: SessionLedgerRecordsOverlay | null;
+  watermarkLastSyncedAt?: number;
+}
+
+export interface OptimisticProjectionMatchOptions {
+  /** 快照当前是否仍处于 need_decision === true。 */
+  needDecision?: boolean;
+  /** 目标卡片记录 ID（用于严格锚定「已答的那一张卡」）。 */
+  cardRecordId?: string | null;
+  /** 目标卡片真实发起时间（ms，用于识别旧卡防回弹与新卡即时放行）。 */
+  cardCreatedAtMs?: number | null;
+  /** 已锚定同一张旧卡时的最大防回弹保护窗（默认 180s）。 */
+  answeredCardGuardMs?: number;
 }
 
 export interface ExtraEmployeeSessionProjectionLike extends SessionListSnapshotLike {
@@ -1784,6 +1932,8 @@ function isSnapshotRunningOrSubActive(
     | 'status'
     | 'lifecycle_state'
     | 'tool_aborted'
+    | 'liveness_tier'
+    | 'is_placeholder_handle'
     | 'has_running_worker'
     | 'running_worker_count'
     | 'running_collab_count'
@@ -1794,7 +1944,7 @@ function isSnapshotRunningOrSubActive(
 }
 
 /**
- * 纯函数展示投影 Overlay（PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1）：
+ * 纯函数展示投影 Overlay（PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1 / PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2）：
  * 仅复用既有 SessionProjection + OptimisticIntent，不扩 +R、不覆写后端权威水标。
  *
  * 判定规则：
@@ -1802,14 +1952,20 @@ function isSnapshotRunningOrSubActive(
  *    列表/看板立即投影为运转中（非待拍板）；
  * 2. 若无活跃意图，取最近一条 `decision_answer` / `outbound` 意图：
  *    - 若为 `failed` 或 `superseded_or_aborted`，无条件撤回（以服务端真源为准）；
- *    - 若刚 `settled` 且位于短收敛保护窗内（默认 30s）且提交时间严格晚于列表快照 `last_active_at`，
- *      维持运转中投影以吸收后端 SWR 旧快照回弹；一旦后端新快照到达（last_active_at >= createdAt）或超时，立即无条件撤回。
+ *    - 若为已 `settled` 的 `decision_answer`：
+ *      a) 当传入 `cardRecordId` / `cardCreatedAtMs` 明确指向新一轮更新卡片时，立即撤回绝不误消新卡；
+ *      b) 当明确锚定同一张已答旧卡且快照仍为待拍板时，在 `answeredCardGuardMs`（默认 180s）内维持消退，
+ *         不受 `last_active_at` 被 USER_INPUT 推高导致的 `submittedAt <= snapTs` 提前误撤回与 30s 回弹影响；
+ *      c) 若快照无卡片锚点但仍滞留 `need_decision === true`，在 `settleGuardMs`（30s）内也不因 `submittedAt <= snapTs` 误撤回；
+ *      d) 一旦快照真正清除待拍板（`need_decision === false` 且 `last_active_at >= createdAt`）或超窗，立即无条件撤回；
+ *    - 其余 `outbound` 意图维持原短收敛保护窗规则（`submittedAt > snapTs && elapsed <= settleGuardMs`）。
  */
 export function hasOptimisticRunningProjection(
   intents: readonly OptimisticIntent[] | null | undefined,
   snapshotLastActiveAt: number | null | undefined,
   nowMs = Date.now(),
-  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS,
+  options?: OptimisticProjectionMatchOptions
 ): boolean {
   if (!intents || intents.length === 0) return false;
 
@@ -1837,10 +1993,44 @@ export function hasOptimisticRunningProjection(
   const submittedAt = latestRelevant.createdAt;
   const settledAt = latestRelevant.updatedAt ?? latestRelevant.createdAt;
   const snapTs = normalizeSnapshotTsMs(snapshotLastActiveAt);
+  const elapsed = Math.max(0, nowMs - settledAt);
+
+  if (latestRelevant.kind === 'decision_answer') {
+    const cardCreatedAtMs = normalizeSnapshotTsMs(options?.cardCreatedAtMs);
+    const targetCardId = (options?.cardRecordId ?? '').trim();
+    const answeredCardId = (latestRelevant.recordId ?? '').trim();
+
+    const isNewerCardByTs = cardCreatedAtMs > 0 && cardCreatedAtMs > submittedAt;
+    const isNewerCardById =
+      Boolean(targetCardId && answeredCardId && targetCardId !== answeredCardId) &&
+      !(cardCreatedAtMs > 0 && cardCreatedAtMs <= submittedAt);
+    if (isNewerCardByTs || isNewerCardById) {
+      return false;
+    }
+
+    const anchoredSameCard =
+      Boolean(targetCardId && answeredCardId && targetCardId === answeredCardId) ||
+      (cardCreatedAtMs > 0 && cardCreatedAtMs <= submittedAt);
+
+    if (anchoredSameCard) {
+      if (options?.needDecision === false) {
+        return false;
+      }
+      const guardMs = Math.max(
+        0,
+        options?.answeredCardGuardMs ?? OPTIMISTIC_ANSWERED_CARD_GUARD_MS
+      );
+      return elapsed <= guardMs;
+    }
+
+    if (options?.needDecision === true) {
+      return elapsed <= Math.max(0, settleGuardMs);
+    }
+  }
+
   if (submittedAt <= snapTs) {
     return false;
   }
-  const elapsed = Math.max(0, nowMs - settledAt);
   return elapsed <= Math.max(0, settleGuardMs);
 }
 
@@ -1899,13 +2089,19 @@ export function projectSessionWithOptimistic<T extends SessionListSnapshotLike>(
   settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
 ): T {
   const snapTs = snapshotActivityTsMs(session);
-  if (!hasOptimisticRunningProjection(intents, snapTs, nowMs, settleGuardMs)) {
+  if (
+    !hasOptimisticRunningProjection(intents, snapTs, nowMs, settleGuardMs, {
+      needDecision: session.need_decision,
+    })
+  ) {
     return session;
   }
   if (
     session.status === 'running' &&
     session.lifecycle_state === 'running' &&
-    session.need_decision === false
+    session.need_decision === false &&
+    !isSessionSuspectStalled(session) &&
+    !isSessionPlaceholderHandle(session)
   ) {
     return session;
   }
@@ -1914,7 +2110,203 @@ export function projectSessionWithOptimistic<T extends SessionListSnapshotLike>(
     status: 'running',
     lifecycle_state: 'running',
     need_decision: false,
+    ...(isSessionSuspectStalled(session) ? { liveness_tier: 'active_running' as const } : {}),
   };
+}
+
+/**
+ * 全站唯一会话实时状态投影纯函数（PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2）：
+ * 统一服务于 L3 顶栏徽标、右侧待确认决策公共区、顶栏/Dock 计数、L1/L2 员工卡与左侧班底视野轨。
+ *
+ * 三级只读叠加（严格不造第二真源、无变化时原引用返回）：
+ * 1. 消费账本实时切片 `overlay.runtime`（来自 POST /reconcile 与 WS `session_updated` 轻量权威字段），
+ *    仅在 `realtimeUpdatedAtMs >= snapTs` 时修正陈旧的 15s 列表快照；
+ * 2. 完整尾页（`full_tail`）流内已答硬护栏：末轮卡片已被人类回复核销且无新未答卡时，
+ *    硬压制陈旧快照的 `need_decision: true`；
+ * 3. 叠加锚定版乐观意图投影 `hasOptimisticRunningProjection`。
+ */
+export function projectSessionWithRealtimeOverlay<T extends SessionListSnapshotLike>(
+  session: T,
+  overlay: SessionLedgerOverlaySlice | null | undefined,
+  nowMs = Date.now(),
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+): T {
+  if (!overlay) return session;
+
+  const snapTs = snapshotActivityTsMs(session);
+  let nextStatus = session.status;
+  let nextRunning = session.running;
+  let nextLifecycle = session.lifecycle_state;
+  let nextNeedDecision = session.need_decision;
+  let nextLivenessTier = session.liveness_tier;
+
+  // 1. 账本实时切片（POST /reconcile 与 WS session_updated）
+  const rt = overlay.runtime;
+  const rtTs = normalizeSnapshotTsMs(rt?.realtimeUpdatedAtMs);
+  if (rt && rtTs > 0 && rtTs >= snapTs) {
+    if (rt.running === true) {
+      nextStatus = 'running';
+      nextRunning = true;
+      nextLifecycle = 'running';
+      nextNeedDecision = false;
+    } else {
+      if (rt.needDecision === false && nextNeedDecision === true) {
+        nextNeedDecision = false;
+        if (rt.status && rt.status.trim()) {
+          nextStatus = rt.status.trim();
+        }
+        if (nextStatus === 'running') {
+          nextRunning = true;
+          nextLifecycle = 'running';
+        }
+      } else if (rt.needDecision === true && rt.running === false) {
+        nextNeedDecision = true;
+        nextRunning = false;
+        if (rt.status && rt.status.trim()) {
+          nextStatus = rt.status.trim();
+        } else if (nextStatus === 'running') {
+          nextStatus = 'done';
+        }
+        nextLifecycle = 'awaiting_input';
+      } else if (rt.running === false) {
+        nextRunning = false;
+        if (rt.status && rt.status.trim()) {
+          nextStatus = rt.status.trim();
+        } else if (nextStatus === 'running') {
+          nextStatus = 'done';
+        }
+        if (nextLifecycle === 'running') {
+          nextLifecycle = nextNeedDecision ? 'awaiting_input' : 'completed';
+        }
+      }
+    }
+  }
+
+  // 2. 完整尾页（full_tail）流内已答硬护栏
+  if (
+    nextNeedDecision === true &&
+    overlay.records?.loaded &&
+    overlay.records.windowKind === 'full_tail' &&
+    overlay.records.items.length > 0
+  ) {
+    const cardEval = evaluateTrailingDecisionCardState(overlay.records.items, 'full_tail');
+    if (cardEval.trustworthy && !cardEval.hasTrailingUnansweredCard && cardEval.answeredAfterCard) {
+      nextNeedDecision = false;
+    }
+  }
+
+  // 3. 乐观意图投影（支持卡片锚定防 30s 回弹与防 USER_INPUT 误撤回；并允许显式在途意图临时覆盖 suspect_stalled）
+  if (
+    hasOptimisticRunningProjection(overlay.optimistic, snapTs, nowMs, settleGuardMs, {
+      needDecision: nextNeedDecision,
+    })
+  ) {
+    nextStatus = 'running';
+    nextRunning = true;
+    nextLifecycle = 'running';
+    nextNeedDecision = false;
+    if (isSessionSuspectStalled(session)) {
+      nextLivenessTier = 'active_running';
+    }
+  }
+
+  if (
+    nextStatus === session.status &&
+    nextRunning === session.running &&
+    nextLifecycle === session.lifecycle_state &&
+    nextNeedDecision === session.need_decision &&
+    nextLivenessTier === session.liveness_tier
+  ) {
+    return session;
+  }
+
+  return {
+    ...session,
+    status: nextStatus,
+    ...(nextRunning !== undefined ? { running: nextRunning } : {}),
+    lifecycle_state: nextLifecycle,
+    need_decision: nextNeedDecision,
+    ...(nextLivenessTier !== session.liveness_tier ? { liveness_tier: nextLivenessTier } : {}),
+  };
+}
+
+/**
+ * 批量会话列表实时状态投影（无任何变更时严格原数组引用返回）。
+ */
+export function projectSessionsWithRealtimeOverlay<T extends SessionListSnapshotLike>(
+  sessions: readonly T[],
+  overlaysBySessionId: Readonly<Record<string, SessionLedgerOverlaySlice | undefined>>,
+  nowMs = Date.now(),
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+): T[] {
+  if (sessions.length === 0) return sessions as T[];
+  let changed = false;
+  const out = new Array<T>(sessions.length);
+  for (let i = 0; i < sessions.length; i += 1) {
+    const s = sessions[i];
+    const projected = projectSessionWithRealtimeOverlay(
+      s,
+      overlaysBySessionId[s.session_id],
+      nowMs,
+      settleGuardMs
+    );
+    out[i] = projected;
+    if (projected !== s) changed = true;
+  }
+  return changed ? out : (sessions as T[]);
+}
+
+/**
+ * 判断某条待确认决策项（右侧公共区 / 全站收件箱计数共用）是否已被本地实时态或已答事实消退。
+ * 同样完整支持近 7 天历史会话（不在 24h rawSession 列表内时依然凭实时切片/流内记录/锚定意图即时消退）。
+ */
+export function isDecisionItemClearedByOverlay(
+  item: RightAsideDecisionItemLike,
+  overlay: SessionLedgerOverlaySlice | null | undefined,
+  rawSession?: SessionListSnapshotLike | null,
+  nowMs = Date.now(),
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+): boolean {
+  if (!overlay) return false;
+  const cardCreatedAtMs = resolveDecisionCardCreatedAtMs(item);
+  const cardRecordId = (item.card_record_id ?? '').trim() || null;
+
+  // 1. 实时切片（session_updated / reconcile）：晚于或等于卡片发起时刻且已转为 running 或 needDecision === false
+  const rt = overlay.runtime;
+  const rtTs = normalizeSnapshotTsMs(rt?.realtimeUpdatedAtMs);
+  if (rt && rtTs > 0 && (cardCreatedAtMs <= 0 || rtTs >= cardCreatedAtMs)) {
+    if (rt.running === true || rt.needDecision === false) {
+      return true;
+    }
+  }
+
+  // 2. 完整尾页（full_tail）流内已答硬护栏
+  if (
+    overlay.records?.loaded &&
+    overlay.records.windowKind === 'full_tail' &&
+    overlay.records.items.length > 0
+  ) {
+    const cardEval = evaluateTrailingDecisionCardState(overlay.records.items, 'full_tail');
+    if (cardEval.trustworthy && !cardEval.hasTrailingUnansweredCard) {
+      if (cardRecordId && cardEval.answeredCardRecordIds.includes(cardRecordId)) {
+        return true;
+      }
+      if (
+        cardEval.answeredAfterCard &&
+        (cardCreatedAtMs <= 0 || cardEval.lastHumanReplyTsMs >= cardCreatedAtMs)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // 3. 锚定卡片的乐观意图投影
+  const snapTs = rawSession ? snapshotActivityTsMs(rawSession) : cardCreatedAtMs;
+  return hasOptimisticRunningProjection(overlay.optimistic, snapTs, nowMs, settleGuardMs, {
+    needDecision: true,
+    cardRecordId,
+    cardCreatedAtMs,
+  });
 }
 
 /**
@@ -1954,40 +2346,95 @@ export function projectEmployeeWorkSummaryWithOptimistic(
   intentsBySessionId: Readonly<Record<string, readonly OptimisticIntent[] | undefined>>,
   options?: {
     extraSessions?: readonly ExtraEmployeeSessionProjectionLike[];
+    overlaysBySessionId?: Readonly<Record<string, SessionLedgerOverlaySlice | undefined>>;
     nowMs?: number;
     settleGuardMs?: number;
   }
 ): EmployeeWorkSummaryProjection {
   const nowMs = options?.nowMs ?? Date.now();
   const settleGuardMs = options?.settleGuardMs ?? OPTIMISTIC_LIST_SETTLE_GUARD_MS;
+  const overlays = options?.overlaysBySessionId;
 
   const handledSessionIds = new Set<string>();
   let clearedDecisionCount = 0;
+  let droppedStalledCount = 0;
   let tasksChanged = false;
-  const nextTasks: EmployeeActiveTaskProjection[] = summary.active_tasks.map((task) => {
+  const nextTasks: EmployeeActiveTaskProjection[] = [];
+
+  for (const task of summary.active_tasks) {
     handledSessionIds.add(task.session_id);
     const intents = intentsBySessionId[task.session_id];
-    if (!hasOptimisticRunningProjection(intents, task.last_active_at, nowMs, settleGuardMs)) {
-      return task;
+    const overlay = overlays?.[task.session_id];
+    const effectiveOverlay: SessionLedgerOverlaySlice | null =
+      overlay ?? (intents && intents.length > 0 ? { optimistic: intents } : null);
+    const hasOptimistic = hasOptimisticRunningProjection(
+      effectiveOverlay?.optimistic ?? intents,
+      task.last_active_at,
+      nowMs,
+      settleGuardMs,
+      { needDecision: task.need_decision }
+    );
+    const stalledOrPlaceholder =
+      isSessionSuspectStalled(task) || isSessionPlaceholderHandle(task);
+
+    if (stalledOrPlaceholder && !hasOptimistic) {
+      droppedStalledCount += 1;
+      tasksChanged = true;
+      continue;
     }
-    if (task.need_decision === true && !isSnapshotRunningOrSubActive(task)) {
+
+    if (!effectiveOverlay) {
+      nextTasks.push(task);
+      continue;
+    }
+
+    const projected = projectSessionWithRealtimeOverlay(
+      {
+        session_id: task.session_id,
+        status: task.status,
+        lifecycle_state: task.lifecycle_state ?? null,
+        need_decision: task.need_decision,
+        last_active_at: task.last_active_at,
+        liveness_tier: task.liveness_tier,
+        is_placeholder_handle: task.is_placeholder_handle,
+      },
+      effectiveOverlay,
+      nowMs,
+      settleGuardMs
+    );
+
+    const wasWaiting = task.need_decision === true && !isSnapshotRunningOrSubActive(task);
+    const nowWaiting =
+      projected.need_decision === true &&
+      !isSnapshotRunningOrSubActive({
+        ...task,
+        status: projected.status,
+        lifecycle_state: projected.lifecycle_state,
+        liveness_tier: projected.liveness_tier,
+      });
+    if (wasWaiting && !nowWaiting) {
       clearedDecisionCount += 1;
     }
+
     if (
-      task.status === 'running' &&
-      task.lifecycle_state === 'running' &&
-      task.need_decision === false
+      projected.status === task.status &&
+      projected.lifecycle_state === (task.lifecycle_state ?? null) &&
+      projected.need_decision === task.need_decision &&
+      projected.liveness_tier === task.liveness_tier &&
+      !stalledOrPlaceholder
     ) {
-      return task;
+      nextTasks.push(task);
+      continue;
     }
     tasksChanged = true;
-    return {
+    nextTasks.push({
       ...task,
-      status: 'running',
-      lifecycle_state: 'running',
-      need_decision: false,
-    };
-  });
+      status: projected.status,
+      lifecycle_state: projected.lifecycle_state ?? task.lifecycle_state,
+      need_decision: Boolean(projected.need_decision),
+      ...(projected.liveness_tier !== undefined ? { liveness_tier: projected.liveness_tier } : {}),
+    });
+  }
 
   let addedRunningCount = 0;
   if (options?.extraSessions && options.extraSessions.length > 0) {
@@ -1995,26 +2442,39 @@ export function projectEmployeeWorkSummaryWithOptimistic(
       if (handledSessionIds.has(s.session_id)) continue;
       handledSessionIds.add(s.session_id);
       const intents = intentsBySessionId[s.session_id];
-      if (!hasOptimisticRunningProjection(intents, snapshotActivityTsMs(s), nowMs, settleGuardMs)) {
-        continue;
-      }
+      const overlay = overlays?.[s.session_id];
+      const effectiveOverlay: SessionLedgerOverlaySlice | null =
+        overlay ?? (intents && intents.length > 0 ? { optimistic: intents } : null);
+      if (!effectiveOverlay) continue;
+
+      const projected = projectSessionWithRealtimeOverlay(s, effectiveOverlay, nowMs, settleGuardMs);
+      if (projected === s) continue;
+
       const wasRunning = isSnapshotRunningOrSubActive(s);
       const wasWaiting = !wasRunning && s.need_decision === true;
-      if (wasWaiting) {
+      const nowRunning = isSnapshotRunningOrSubActive(projected);
+      const nowWaiting = !nowRunning && projected.need_decision === true;
+      if (wasWaiting && !nowWaiting) {
         clearedDecisionCount += 1;
-      } else if (!wasRunning) {
+      } else if (!wasRunning && nowRunning) {
         addedRunningCount += 1;
       }
     }
   }
 
-  if (!tasksChanged && clearedDecisionCount === 0 && addedRunningCount === 0) {
+  if (
+    !tasksChanged &&
+    clearedDecisionCount === 0 &&
+    addedRunningCount === 0 &&
+    droppedStalledCount === 0
+  ) {
     return summary;
   }
 
   const nextPendingDecisionCount = Math.max(0, summary.pending_decision_count - clearedDecisionCount);
+  const adjustedBaseActive = Math.max(0, summary.active_task_count - droppedStalledCount);
   const nextActiveTaskCount = Math.max(
-    summary.active_task_count + addedRunningCount,
+    adjustedBaseActive + addedRunningCount,
     nextTasks.length
   );
   const nextTotalSessionCount = Math.max(summary.total_session_count, nextActiveTaskCount);

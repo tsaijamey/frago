@@ -71,9 +71,9 @@ def test_transient_error_sets_backoff_and_trips_at_5_attempts(tmp_path: Path, mo
     claimed = async_dispatch.claim_ready_callbacks_for_session("caller-1", delivery_channel="idle_batch")
     assert claimed == []
 
-    # Simulate reaching 5th attempt -> trips to failed
+    # Simulate reaching final transient attempt (8th under Top-3 60-min backoff) -> trips to failed
     mid.delivery_state = "delivering"
-    mid.delivery_attempts = 4
+    mid.delivery_attempts = async_dispatch.CALLBACK_TRANSIENT_MAX_ATTEMPTS - 1
     async_dispatch.save_dispatch_job(mid)
     async_dispatch.finalize_claimed_callbacks(
         "caller-1",
@@ -84,4 +84,4 @@ def test_transient_error_sets_backoff_and_trips_at_5_attempts(tmp_path: Path, mo
     final = async_dispatch.load_dispatch_job("disp-trans-1")
     assert final is not None
     assert final.delivery_state == "failed"
-    assert final.delivery_attempts == 5
+    assert final.delivery_attempts == async_dispatch.CALLBACK_TRANSIENT_MAX_ATTEMPTS

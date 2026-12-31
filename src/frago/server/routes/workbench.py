@@ -48,6 +48,10 @@ from frago.employee import (
     resolve_session_employee_id,
     save_post,
 )
+from frago.ontology.runtime import (
+    DECISION_SESSION_WINDOW_MS,
+    DECISION_TAIL_SCAN_LIMIT,
+)
 from frago.server.path_policy import (
     frago_data_root as _frago_data_root,
 )
@@ -96,7 +100,7 @@ _DEFAULT_RECORD_READER_LIST_SESSIONS = record_reader.list_sessions
 _DEFAULT_RECORD_READER_READ_RECORDS = record_reader.read_records
 _DEFAULT_WORKBENCH_TITLES_LOAD = workbench_titles.load
 
-MAX_ROUTE_CACHE_ENTRIES = 1024
+MAX_ROUTE_CACHE_ENTRIES = 2048
 _ROUTE_CACHE_LOCK = threading.Lock()
 _OBSERVER_DECISION_CACHE: OrderedDict[str, tuple[tuple[int, int], tuple[bool, bool]]] = OrderedDict()
 _TRAILING_CARD_CACHE: OrderedDict[str, tuple[int, bool]] = OrderedDict()
@@ -133,25 +137,35 @@ _ALLOW_SESSION_ROWS_CACHE_IN_TESTS = False
 _SESSION_TITLE_PATCH_GEN = 0
 _SESSION_TITLE_PATCHES: dict[str, tuple[int, str]] = {}
 _SESSION_TITLE_PATCHES_MAX = 256
+_SESSION_RUNTIME_PATCH_GEN = 0
+_SESSION_RUNTIME_PATCHES: dict[str, tuple[int, dict[str, Any]]] = {}
+_SESSION_RUNTIME_PATCHES_MAX = 256
 _DISPATCH_JOBS_CACHE: (
     dict[tuple[str, bool, bool], tuple[float, int, tuple[int, int, int], tuple[Any, ...]]] | None
 ) = None
 _DISPATCH_JOBS_CACHE_TTL_S = 5.0
 _DISPATCH_REFRESH_LOCK = threading.Lock()
-_RECENT_DECISION_WINDOW_MS = 24 * 60 * 60 * 1000
+_RECENT_DECISION_WINDOW_MS = DECISION_SESSION_WINDOW_MS
 _DISPATCH_STARTUP_GRACE_MS = 60_000
 _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
 
 
-def _invalidate_session_rows_cache() -> None:
-    """在置顶、今日捡回、发信答复等工作台状态变更后将快照标旧并异步触发后台重算，避免下次刷新被迫同步冷算。"""
+def _invalidate_session_rows_cache(
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> None:
+    """在置顶、今日捡回、发信答复等工作台状态变更后将快照标旧并异步触发后台重算，避免下次刷新被迫同步冷算。
+
+    支持在后台工作线程（如 ``WorkbenchStreamBridge`` 监听线程或 ``asyncio.to_thread`` 线程）
+    经 ``call_soon_threadsafe`` 线程安全调度到主事件循环，避免 ``asyncio.get_running_loop()``
+    静默失败导致后台刷新从未启动。
+    """
     with _ROUTE_CACHE_LOCK:
         for key, (_ts, rows, total_count) in list(_SESSION_ROWS_CACHE.items()):
             _SESSION_ROWS_CACHE[key] = (0.0, rows, total_count)
     if not _session_rows_cache_enabled():
         return
-    with contextlib.suppress(RuntimeError):
-        asyncio.get_running_loop()
+
+    def _schedule_bg_refresh() -> None:
         base_key = (None, 24.0, frozenset())
         bg_task = _start_session_rows_task(
             base_key,
@@ -160,6 +174,25 @@ def _invalidate_session_rows_cache() -> None:
             include_ids=None,
         )
         bg_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        target_loop = loop
+        if target_loop is None:
+            with contextlib.suppress(Exception):
+                from frago.server.services.workbench_stream_bridge import (
+                    WorkbenchStreamBridge,
+                )
+
+                bridge_inst = WorkbenchStreamBridge._instance
+                if bridge_inst is not None:
+                    target_loop = bridge_inst._loop
+        if target_loop is not None and not target_loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                target_loop.call_soon_threadsafe(_schedule_bg_refresh)
+        return
+    _schedule_bg_refresh()
 
 
 def _resolve_session_employee_id_for_cache(sid: str) -> str | None:
@@ -181,18 +214,98 @@ def _resolve_session_employee_id_for_cache(sid: str) -> str | None:
     return employee_id.strip() if isinstance(employee_id, str) and employee_id.strip() else None
 
 
-async def _invalidate_caches_after_send(session_ids: Sequence[str]) -> None:
-    """发信或答复决策卡成功落盘/派发后，主动失效尾卡、会话列表与归属员工看板三层短缓存。"""
+def _resolve_session_conv_key_for_decisions(sid: str) -> str | None:
+    """只读反查会话关联的外部渠道 conv_key，供原会话作答时同步作废渠道旧卡。"""
+    clean_sid = str(sid or "").strip()
+    if not clean_sid:
+        return None
+    with contextlib.suppress(Exception):
+        from frago.session.service import get_default_session_service
+
+        onto_svc = get_default_session_service()
+        rec = onto_svc.get_session(clean_sid)
+        if rec is not None:
+            extra = getattr(rec, "extra", None)
+            if isinstance(extra, dict):
+                ck = str(extra.get("conv_key") or "").strip()
+                if ck:
+                    return ck
+        list_gens = getattr(onto_svc, "list_channel_generation_rows_by_session", None)
+        if callable(list_gens):
+            gens = list_gens()
+            if isinstance(gens, Mapping) and clean_sid in gens:
+                ck = str(gens[clean_sid].get("conv_key") or "").strip()
+                if ck:
+                    return ck
+    return None
+
+
+def _supersede_session_decisions_sync(
+    session_ids: Sequence[str],
+    *,
+    reason: str,
+) -> list[dict[str, Any]]:
+    """同步将指定会话关联的活跃渠道卡与搁置影子记录经本体契约跃迁为 superseded。"""
+    from frago.decision_inbox import get_decision_inbox_service
+
+    svc = get_decision_inbox_service()
+    superseded: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw_sid in session_ids:
+        sid = str(raw_sid or "").strip()
+        if not sid:
+            continue
+        conv_key = _resolve_session_conv_key_for_decisions(sid)
+        items = svc.supersede_pending_for_conv(
+            conv_key=conv_key,
+            session_id=sid,
+            reason=reason,
+            actor="system",
+        )
+        for item in items:
+            pid = str(item.get("proposal_id") or "")
+            if pid and pid not in seen_ids:
+                seen_ids.add(pid)
+                superseded.append(item)
+    return superseded
+
+
+async def _invalidate_caches_after_send(
+    session_ids: Sequence[str],
+    *,
+    is_card_answer: bool = False,
+    decision_action: str = "session_reply",
+    supersede_reason: str = "原会话已提交回复，同会话待决卡与搁置记录自动失效",
+    runtime_patch: Mapping[str, Any] | None = None,
+    broadcast_session_updated: bool = False,
+    session_updated_reason: str | None = None,
+    reply_text: str | None = None,
+    is_decision_answer: bool = False,
+) -> None:
+    """发信或答复决策卡成功落盘/派发后，主动失效三层短缓存、原地覆写列表运行态、同步外部渠道卡并实时广播状态更新。"""
     clean_sids: list[str] = []
     for raw_sid in session_ids:
         s = str(raw_sid or "").strip()
         if s and s not in clean_sids:
             clean_sids.append(s)
+
+    cached_card_flags: list[bool | None] = [
+        peek_trailing_card_cache(s) for s in clean_sids
+    ]
     if clean_sids:
         with _ROUTE_CACHE_LOCK:
             for s in clean_sids:
                 _TRAILING_CARD_CACHE.pop(s, None)
+        if runtime_patch:
+            for s in clean_sids:
+                patch_session_runtime_in_cache(
+                    s,
+                    need_decision=runtime_patch.get("need_decision"),
+                    status=runtime_patch.get("status"),
+                    running=runtime_patch.get("running"),
+                )
     _invalidate_session_rows_cache()
+
     emp_id: str | None = None
     for s in clean_sids:
         emp_id = await asyncio.to_thread(_resolve_session_employee_id_for_cache, s)
@@ -202,6 +315,101 @@ async def _invalidate_caches_after_send(session_ids: Sequence[str]) -> None:
         from frago.server.services.employee_usage import invalidate_employee_usage_cache
 
         invalidate_employee_usage_cache(emp_id)
+
+    if clean_sids and reply_text is not None and (is_decision_answer or is_card_answer):
+        from frago.server.services.channel_card_coordinator import (
+            sync_external_cards_after_session_reply,
+        )
+
+        for s in clean_sids:
+            try:
+                await sync_external_cards_after_session_reply(
+                    s,
+                    text=reply_text,
+                    is_decision_answer=True,
+                    actor="webui",
+                )
+            except Exception:  # noqa: BLE001 — 非致命同步，绝不阻塞主发信返回
+                logger.warning(
+                    "sync_external_cards_after_session_reply failed for sid=%s",
+                    s,
+                    exc_info=True,
+                )
+
+    superseded_cards: list[dict[str, Any]] = []
+    if clean_sids:
+        try:
+            superseded_cards = await asyncio.to_thread(
+                _supersede_session_decisions_sync,
+                clean_sids,
+                reason=supersede_reason,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "Supersede pending decisions after send failed (sids=%s)",
+                clean_sids,
+                exc_info=True,
+            )
+
+    if superseded_cards:
+        with contextlib.suppress(Exception):
+            from frago.server.services.channel_card_coordinator import (
+                trigger_patch_card_for_items,
+            )
+
+            trigger_patch_card_for_items(
+                superseded_cards,
+                status="superseded",
+                summary_text="已在原会话中回复，旧决策卡已失效",
+            )
+
+    should_broadcast = bool(
+        is_card_answer
+        or is_decision_answer
+        or superseded_cards
+        or any(flag is not False for flag in cached_card_flags)
+    )
+    if should_broadcast and clean_sids:
+        primary_sid = clean_sids[-1]
+        with contextlib.suppress(Exception):
+            from frago.server.websocket import broadcast_decision_inbox_update
+
+            await broadcast_decision_inbox_update(
+                None,
+                action=decision_action,
+                proposal_id=f"session:{primary_sid}",
+                session_id=primary_sid,
+            )
+
+    if broadcast_session_updated and clean_sids:
+        primary_sid = clean_sids[-1]
+        patch_map = dict(runtime_patch) if runtime_patch else {}
+        eff_running = bool(
+            patch_map["running"]
+            if "running" in patch_map and patch_map["running"] is not None
+            else (patch_map.get("status") == "running")
+        )
+        eff_status = str(
+            patch_map.get("status") or ("running" if eff_running else "done")
+        )
+        eff_need_decision = (
+            False
+            if (eff_running or eff_status == "running")
+            else bool(patch_map.get("need_decision", False))
+        )
+        eff_reason = str(session_updated_reason or decision_action or "session_reply")
+        with contextlib.suppress(Exception):
+            from frago.server.websocket import (
+                broadcast_session_updated as ws_broadcast_session_updated,
+            )
+
+            await ws_broadcast_session_updated(
+                primary_sid,
+                need_decision=eff_need_decision,
+                running=eff_running,
+                status=eff_status,
+                reason=eff_reason,
+            )
 
 
 def start_session_rows_warmer() -> None:
@@ -274,6 +482,7 @@ def _list_dispatch_jobs_cached(
     force_refresh: bool = False,
     reconcile_superseded: bool = True,
     active_only: bool = False,
+    readonly: bool = False,
 ) -> list[Any]:
     """带真实目录 mtime 与 ``callback_inbox_revs`` 复合印记的异步派发单缓存（支持只读与单飞合并，杜绝跨进程新水标配旧缓存撕裂）。"""
     global _DISPATCH_JOBS_CACHE
@@ -289,9 +498,18 @@ def _list_dispatch_jobs_cached(
     cache_key = (os.path.abspath(root), bool(reconcile_superseded), bool(active_only))
 
     def _invoke_list() -> list[Any]:
+        extra_kw: dict[str, Any] = {}
+        if readonly:
+            with contextlib.suppress(TypeError, ValueError):
+                sig = inspect.signature(list_fn)
+                if "readonly" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    extra_kw["readonly"] = True
         if reconcile_superseded:
-            return list_fn(active_only=active_only)
-        return list_fn(active_only=active_only, _reconcile=False)
+            return list_fn(active_only=active_only, **extra_kw)
+        return list_fn(active_only=active_only, _reconcile=False, **extra_kw)
 
     if os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS:
         return list(_invoke_list())
@@ -345,13 +563,41 @@ def _lru_cache_get(cache: OrderedDict[str, Any], key: str) -> Any:
         return value
 
 
-def _lru_cache_set(cache: OrderedDict[str, Any], key: str, value: Any) -> None:
-    limit = max(1, MAX_ROUTE_CACHE_ENTRIES)
+def _lru_cache_set(
+    cache: OrderedDict[str, Any],
+    key: str,
+    value: Any,
+    *,
+    max_entries: int | None = None,
+) -> None:
+    limit = max(1, max_entries if max_entries is not None else MAX_ROUTE_CACHE_ENTRIES)
     with _ROUTE_CACHE_LOCK:
         cache[key] = value
         cache.move_to_end(key)
         while len(cache) > limit:
             cache.popitem(last=False)
+
+
+def peek_trailing_card_cache(session_id: str) -> bool | None:
+    """只读查看某会话最近一次缓存的尾卡判定结果（未命中返回 None）。"""
+    cached = _lru_cache_get(_TRAILING_CARD_CACHE, str(session_id or "").strip())
+    if cached is None:
+        return None
+    return bool(cached[1])
+
+
+def invalidate_trailing_card_cache(
+    session_ids: Sequence[str],
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> None:
+    """失效指定会话的尾卡短缓存并标旧会话列表快照（支持跨线程安全调度刷新）。"""
+    clean_sids = [str(s or "").strip() for s in session_ids if str(s or "").strip()]
+    if clean_sids:
+        with _ROUTE_CACHE_LOCK:
+            for s in clean_sids:
+                _TRAILING_CARD_CACHE.pop(s, None)
+    _invalidate_session_rows_cache(loop=loop)
 
 
 def _iso_to_epoch_ms(raw: str | None) -> int | None:
@@ -429,6 +675,7 @@ def _callback_inbox_summaries_by_caller(
                 force_refresh=force_refresh,
                 reconcile_superseded=not readonly,
                 active_only=True,
+                readonly=readonly,
             )
         grouped: dict[str, list[Any]] = {}
         for job in jobs:
@@ -693,7 +940,9 @@ def _has_trailing_unanswered_card(session_id: str, last_active_at: int) -> bool:
     try:
         from frago.server.services import session_observer
 
-        recs = record_reader.read_records(session_id, limit=50, tail=True)
+        recs = record_reader.read_records(
+            session_id, limit=DECISION_TAIL_SCAN_LIMIT, tail=True
+        )
         verdict = session_observer.records_have_trailing_unanswered_card(recs)
     except Exception as exc:  # noqa: BLE001
         logger.warning("探测会话末轮未答交互卡失败（session=%s）：%s", session_id, exc)
@@ -716,17 +965,20 @@ def _session_needs_decision(
 ) -> bool:
     """判定会话此刻是否真正存在等待人类拍板的未决事项。
 
-    真源唯一收敛：仅以主会话末尾真实未作答交互卡为准，且 Tier 2（待拍板）严格高于
-    Tier 3（异步回调排队），``callback_queued=True`` 不得压制真实未答决策卡；
-    ``slots_need_decision`` 与 ``callback_queued`` 参数保留用于函数签名兼容。
+    真源唯一收敛（对齐 ``src/frago/ontology/frago.json`` 与 ``_reconcile_sessions_core``）：
+    1. Tier 1（``status == "running"`` 或在跑子任务）严格压制 Tier 2（待拍板）；
+    2. 仅以主会话末尾真实未作答交互卡为准，且 Tier 2（待拍板）严格高于 Tier 3
+       （异步回调排队），``callback_queued=True`` 不得压制真实未答决策卡；
+    3. ``slots_need_decision`` 与 ``callback_queued`` 参数保留用于函数签名兼容。
     """
     _ = (slots_need_decision, callback_queued)
     resolved_origin = origin if origin is not None else getattr(card, "origin", "human")
+    norm_status = str(status or "").strip().lower()
     if (
-        has_running_worker
+        norm_status in {"running", "error"}
+        or has_running_worker
         or resolved_origin in {"worker", "schedule"}
         or is_local_ops
-        or status == "error"
     ):
         return False
     if is_alive or (now_ms - int(getattr(card, "last_active_at", 0) or 0)) <= _RECENT_DECISION_WINDOW_MS:
@@ -841,7 +1093,50 @@ async def list_workbench_sessions(
     )
     if response is not None:
         response.headers["X-Frago-Total-Sessions"] = str(total_count)
+        with contextlib.suppress(Exception):
+            from frago.server.services.sync_service import SyncService
+
+            stalled_cnt = sum(
+                1 for r in rows if isinstance(r, dict) and r.get("liveness_tier") == "suspect_stalled"
+            )
+            health = SyncService.get_instance().get_index_health_snapshot(
+                stalled_total_count=stalled_cnt
+            )
+            response.headers["X-Frago-Index-Health-Status"] = str(health.get("status") or "healthy")
+            lag_val = health.get("lag_seconds")
+            response.headers["X-Frago-Index-Lag-Sec"] = str(int(lag_val)) if lag_val is not None else "0"
     return rows
+
+
+class WorkbenchIndexSyncRequest(BaseModel):
+    """POST /api/workbench/index/sync 请求体（Contract 2）。"""
+
+    mode: Literal["incremental", "full"] = "incremental"
+
+
+@router.get("/workbench/index-health")
+async def get_workbench_index_health() -> dict[str, Any]:
+    """Contract 2 (`SessionIndexHealthProjection`) 只读索引同步健康快照。"""
+    from frago.server.services.sync_service import SyncService
+
+    return await asyncio.to_thread(SyncService.get_instance().get_index_health_snapshot)
+
+
+@router.post("/workbench/index/sync")
+async def trigger_workbench_index_sync(
+    request: WorkbenchIndexSyncRequest | None = None,
+) -> dict[str, Any]:
+    """Contract 2 单飞增量/全量索引重同步，完成后广播 DATA_SESSION_INDEX_HEALTH_UPDATED。"""
+    from frago.server.services.sync_service import SyncService
+    from frago.server.websocket import broadcast_session_index_health_updated
+
+    req = request or WorkbenchIndexSyncRequest()
+    health = await asyncio.to_thread(
+        SyncService.get_instance().trigger_sync,
+        mode=req.mode,
+    )
+    await broadcast_session_index_health_updated(health)
+    return health
 
 
 async def collect_workbench_session_rows(
@@ -938,6 +1233,116 @@ def _patch_session_title_in_cache(session_id: str, title: str) -> None:
                 _SESSION_ROWS_CACHE[key] = (ts, patched_rows, total_count)
 
 
+def _apply_session_runtime_patches_locked(
+    rows: list[dict[str, Any]], *, min_gen: int = 0
+) -> list[dict[str, Any]]:
+    """在持有 ``_ROUTE_CACHE_LOCK`` 时，将代次晚于 ``min_gen`` 的运行态与待确认补丁覆盖到快照行上。"""
+    if not _SESSION_RUNTIME_PATCHES or not rows:
+        return rows
+    applicable = {
+        sid: patch
+        for sid, (gen, patch) in _SESSION_RUNTIME_PATCHES.items()
+        if gen > min_gen
+    }
+    if not applicable:
+        return rows
+    patched: list[dict[str, Any]] | None = None
+    for idx, row in enumerate(rows):
+        sid = row.get("session_id") if isinstance(row, dict) else None
+        patch = applicable.get(sid) if isinstance(sid, str) else None
+        if not patch:
+            if patched is not None:
+                patched.append(row)
+            continue
+        changed = False
+        for field_name, field_val in patch.items():
+            if row.get(field_name) != field_val:
+                changed = True
+                break
+        if not changed:
+            if patched is not None:
+                patched.append(row)
+            continue
+        if patched is None:
+            patched = list(rows[:idx])
+        updated_row = dict(row)
+        updated_row.update(patch)
+        patched.append(updated_row)
+    return patched if patched is not None else rows
+
+
+def patch_session_runtime_in_cache(
+    session_id: str,
+    *,
+    need_decision: bool | None = None,
+    status: str | None = None,
+    running: bool | None = None,
+) -> dict[str, Any] | None:
+    """会话发信、回复落盘或新卡产生时立即原地覆写全部列表快照缓存行，并登记递增代次阻断在途慢任务回写旧快照。"""
+    global _SESSION_RUNTIME_PATCH_GEN
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    patch: dict[str, Any] = {}
+    eff_status = str(status).strip().lower() if status is not None and str(status).strip() else None
+    if running is True and eff_status is None:
+        eff_status = "running"
+    elif running is False and eff_status is None:
+        eff_status = "done"
+
+    if eff_status is not None:
+        patch["status"] = eff_status
+        if eff_status == "running":
+            patch["lifecycle_state"] = "running"
+            patch["alive"] = True
+        elif eff_status == "done":
+            patch["lifecycle_state"] = "completed"
+        elif eff_status == "error":
+            patch["lifecycle_state"] = "error"
+
+    # 本体 Tier-1 压制：running 态严格压制 need_decision
+    if eff_status == "running" or running is True:
+        patch["need_decision"] = False
+    elif need_decision is not None:
+        patch["need_decision"] = bool(need_decision)
+
+    if not patch:
+        return None
+
+    with _ROUTE_CACHE_LOCK:
+        _SESSION_RUNTIME_PATCH_GEN += 1
+        gen = _SESSION_RUNTIME_PATCH_GEN
+        prev = _SESSION_RUNTIME_PATCHES.get(sid)
+        merged_patch = dict(prev[1]) if prev is not None else {}
+        merged_patch.update(patch)
+        if merged_patch.get("status") == "running":
+            merged_patch["need_decision"] = False
+        _SESSION_RUNTIME_PATCHES[sid] = (gen, merged_patch)
+        if len(_SESSION_RUNTIME_PATCHES) > _SESSION_RUNTIME_PATCHES_MAX:
+            oldest_sid = min(
+                _SESSION_RUNTIME_PATCHES,
+                key=lambda k: _SESSION_RUNTIME_PATCHES[k][0],
+            )
+            _SESSION_RUNTIME_PATCHES.pop(oldest_sid, None)
+        for key, (ts, rows, total_count) in list(_SESSION_ROWS_CACHE.items()):
+            patched_rows = _apply_session_runtime_patches_locked(rows, min_gen=gen - 1)
+            if patched_rows is not rows:
+                _SESSION_ROWS_CACHE[key] = (ts, patched_rows, total_count)
+    return dict(merged_patch)
+
+
+def reset_session_rows_patch_state() -> None:
+    """测试辅助：清空会话列表标题/运行态原地补丁与快照缓存。"""
+    global _SESSION_TITLE_PATCH_GEN, _SESSION_RUNTIME_PATCH_GEN
+    with _ROUTE_CACHE_LOCK:
+        _SESSION_TITLE_PATCH_GEN = 0
+        _SESSION_TITLE_PATCHES.clear()
+        _SESSION_RUNTIME_PATCH_GEN = 0
+        _SESSION_RUNTIME_PATCHES.clear()
+        _SESSION_ROWS_CACHE.clear()
+        _TRAILING_CARD_CACHE.clear()
+
+
 def _start_session_rows_task(
     key: tuple[Any, ...],
     *,
@@ -953,6 +1358,7 @@ def _start_session_rows_task(
         try:
             with _ROUTE_CACHE_LOCK:
                 patch_gen_at_start = _SESSION_TITLE_PATCH_GEN
+                runtime_gen_at_start = _SESSION_RUNTIME_PATCH_GEN
             rows, total_count = await _collect_workbench_session_rows_impl(
                 filter_employee_id=filter_employee_id,
                 window_hours=window_hours,
@@ -962,6 +1368,10 @@ def _start_session_rows_task(
                 if patch_gen_at_start < _SESSION_TITLE_PATCH_GEN:
                     rows = _apply_session_title_patches_locked(
                         rows, min_gen=patch_gen_at_start
+                    )
+                if runtime_gen_at_start < _SESSION_RUNTIME_PATCH_GEN:
+                    rows = _apply_session_runtime_patches_locked(
+                        rows, min_gen=runtime_gen_at_start
                     )
                 if _session_rows_cache_enabled():
                     _SESSION_ROWS_CACHE[key] = (time.monotonic(), rows, total_count)
@@ -1679,7 +2089,7 @@ async def _finalize_workbench_rows(
             eligible_for_decision = (
                 effective_origin not in {"worker", "schedule"}
                 and not is_local_ops
-                and status != "error"
+                and status not in {"running", "error"}
                 and (not has_running_worker or needs_all_done_check)
             )
             missing_observer_dir = (
@@ -1840,9 +2250,28 @@ async def _finalize_workbench_rows(
                 else None
             )
 
+            from frago.ontology.projectors import project_session_liveness
             from frago.ontology.runtime import REASON_KERNEL_DISABLED, is_kernel_disabled
 
             is_readonly_family = is_kernel_disabled(card.family)
+            resolved_lc_val = lifecycle_state or (
+                "error"
+                if status == "error"
+                else ("running" if status == "running" else "completed")
+            )
+            liveness_proj = project_session_liveness(
+                session_id=card.session_id,
+                status=status,
+                lifecycle_state=resolved_lc_val,
+                is_alive=is_alive,
+                need_decision=need_decision,
+                has_running_worker=has_running_worker,
+                last_active_ms=card.last_active_at,
+                now_ms=now_ms,
+                extra=extra_dict,
+                step_count=int(getattr(onto_rec, "step_count", 0) or 0) if onto_rec is not None else 0,
+                has_transcript=True,
+            )
             row = {
                 **card_data,
                 "readonly": is_readonly_family,
@@ -1864,11 +2293,8 @@ async def _finalize_workbench_rows(
                 "host_session_id": _resolve_host_session_id(card),
                 "status": status,
                 "digest_stuck": card.digest_stuck if status == "error" else None,
-                "lifecycle_state": lifecycle_state or (
-                    "error"
-                    if status == "error"
-                    else ("running" if status == "running" else "completed")
-                ),
+                "lifecycle_state": resolved_lc_val,
+                **liveness_proj,
                 "waiting_reason": waiting_reason,
                 "last_kind": last_kind_val,
                 "tool_aborted": tool_aborted,
@@ -2143,15 +2569,22 @@ async def _collect_workbench_session_rows_impl(
     # 一次问清存活态、本体全表与轻量元数据，并把 onto_by_sid 透传给 record_reader.list_sessions，
     # 彻底消除原先连续调用 2 遍全表 8,955 行 onto_svc.list_sessions() 的重复扫库。
     onto_svc = get_default_session_service()
-    open_names, core_alive, onto_records, titles, local_ops_ids, employee_posts = (
-        await asyncio.gather(
-            asyncio.to_thread(tsvc.open_session_names),
-            asyncio.to_thread(coreagent_runner.live_states),
-            asyncio.to_thread(onto_svc.list_sessions),
-            asyncio.to_thread(workbench_titles.load),
-            asyncio.to_thread(workbench_groups.local_ops_session_ids),
-            asyncio.to_thread(list_posts),
-        )
+    (
+        open_names,
+        core_alive,
+        onto_records,
+        titles,
+        local_ops_ids,
+        employee_posts,
+        dispatch_jobs,
+    ) = await asyncio.gather(
+        asyncio.to_thread(tsvc.open_session_names),
+        asyncio.to_thread(coreagent_runner.live_states),
+        asyncio.to_thread(onto_svc.list_sessions),
+        asyncio.to_thread(workbench_titles.load),
+        asyncio.to_thread(workbench_groups.local_ops_session_ids),
+        asyncio.to_thread(list_posts),
+        asyncio.to_thread(_list_dispatch_jobs_cached, active_only=False),
     )
     onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
     now_s = time.time()
@@ -2163,6 +2596,7 @@ async def _collect_workbench_session_rows_impl(
         live_tmux_ids=live_tmux_ids,
         core_alive=core_alive,
         now_s=now_s,
+        dispatch_jobs=dispatch_jobs,
     )
     liveness = _WorkbenchLiveness(open_names, core_alive, tmux_name_for)
     sig = inspect.signature(record_reader.list_sessions)
@@ -2190,7 +2624,7 @@ async def _collect_workbench_session_rows_impl(
         filter_employee_id=filter_employee_id,
         window_hours=window_hours,
         include_ids=include_ids,
-        dispatch_jobs=None,
+        dispatch_jobs=dispatch_jobs,
         custom_titles=titles,
     )
 
@@ -3981,24 +4415,19 @@ _COLD_START_409_KINDS: frozenset[str] = frozenset(
         "startup_process_exited",
     }
 )
-_STARTUP_MISSING_RE = re.compile(
-    r"No\s+conversation\s+found\s+with\s+session\s+ID"
-    r"|No\s+saved\s+session\s+found\s+with\s+ID"
-    r"|Session\s+not\s+found",
-    re.IGNORECASE,
-)
-_STARTUP_AUTH_TRUST_RE = re.compile(
-    r"Choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
-    r"|Quick\s+safety\s+check|Do\s+you\s+trust|Yes,\s*I\s+trust\s+this\s+folder"
-    r"|Do\s+you\s+want\s+to\s+use\s+this\s+API\s+key|Bypass\s+Permissions\s+mode"
-    r"|invalid\s+api\s+key|not\s+logged\s+in|authentication\s+failed|unauthorized"
-    r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)|AuthWallError",
-    re.IGNORECASE,
-)
-_STARTUP_EXITED_RE = re.compile(
-    r"已消失|立即退出|exited|pane\s+is\s+dead|vanished",
-    re.IGNORECASE,
-)
+# 本体 reason_code → HTTP 409 error_kind 向后兼容映射（拆除本地三套手写正则，统一消费本体单一真源）
+_REASON_CODE_TO_409_ERROR_KIND: dict[str, str] = {
+    "startup_session_missing": "session_record_missing",
+    "startup_auth_required": "startup_auth_or_trust_blocked",
+    "startup_trust_required": "startup_auth_or_trust_blocked",
+    "startup_process_exited": "startup_process_exited",
+    "startup_onboarding_required": "startup_onboarding_required",
+    "startup_modal_blocked": "startup_modal_blocked",
+    "startup_single_writer_locked": "startup_single_writer_locked",
+    "startup_quota_or_billing_blocked": "startup_quota_or_billing_blocked",
+    "kernel_unavailable": "kernel_unavailable",
+    "startup_not_ready": "startup_not_ready",
+}
 
 
 def _raise_structured_409(
@@ -4006,18 +4435,27 @@ def _raise_structured_409(
     error_kind: str,
     raw_detail: str,
     block_reason: str | None = None,
+    reason_code: str | None = None,
+    detail_override: str | None = None,
     cause: BaseException | None = None,
 ) -> Any:
-    """统一构造受控 HTTP 409 + {detail, block_reason, error_kind}，保留 HTTPException 冒泡链路。"""
-    friendly = session_send.sanitize_user_facing_error(raw_detail)
+    """统一构造受控 HTTP 409 + {detail, block_reason, error_kind[, reason_code]}，保留 HTTPException 冒泡链路。"""
+    friendly = (
+        detail_override.strip()
+        if isinstance(detail_override, str) and detail_override.strip()
+        else session_send.sanitize_user_facing_error(raw_detail)
+    )
+    payload: dict[str, Any] = {
+        "detail": friendly,
+        "block_reason": block_reason,
+        "error_kind": error_kind,
+    }
+    if reason_code:
+        payload["reason_code"] = reason_code
     exc = StructuredHTTPException(
         status_code=409,
         detail=friendly,
-        payload={
-            "detail": friendly,
-            "block_reason": block_reason,
-            "error_kind": error_kind,
-        },
+        payload=payload,
     )
     if cause is not None:
         raise exc from cause
@@ -4030,35 +4468,31 @@ def _raise_tmux_startup_http_error(
     sid: str,
     route_label: str,
 ) -> Any:
-    """将冷启动期 TmuxStartupError 按末屏实证映射为三档受控 HTTP 409（block_reason=None）。"""
-    tail = str(getattr(exc, "tail", "") or "")
-    combined = f"{exc}\n{tail}"
-    logger.warning("workbench %s TmuxStartupError (sid=%s): %s", route_label, sid, exc)
-    if _STARTUP_MISSING_RE.search(combined):
-        _raise_structured_409(
-            error_kind="session_record_missing",
-            raw_detail="session_record_missing",
-            block_reason=None,
-            cause=exc,
-        )
-    if _STARTUP_AUTH_TRUST_RE.search(combined):
-        _raise_structured_409(
-            error_kind="startup_auth_or_trust_blocked",
-            raw_detail="startup_auth_or_trust_blocked",
-            block_reason=None,
-            cause=exc,
-        )
-    if _STARTUP_EXITED_RE.search(combined):
-        _raise_structured_409(
-            error_kind="startup_process_exited",
-            raw_detail="startup_process_exited",
-            block_reason=None,
-            cause=exc,
-        )
+    """统一经本体诊断入口将冷启动期 TmuxStartupError 映射为受控 HTTP 409（含精准 reason_code）。"""
+    from frago.ontology import classify_launch_failure_reason, render_startup_failure_notice
+
+    reason_code = classify_launch_failure_reason(exc)
+    error_kind = _REASON_CODE_TO_409_ERROR_KIND.get(reason_code, "startup_not_ready")
+    # 传入 kernel_display_name=None 保持中立「代理」措辞，严禁向 409 响应泄露底层内核名或 session UUID
+    notice = render_startup_failure_notice(
+        reason_code,
+        surface="webui_workbench",
+        kernel_display_name=None,
+    )
+    logger.warning(
+        "workbench %s TmuxStartupError (sid=%s, reason_code=%s, error_kind=%s): %s",
+        route_label,
+        sid,
+        reason_code,
+        error_kind,
+        exc,
+    )
     _raise_structured_409(
-        error_kind="startup_process_exited",
-        raw_detail="startup_process_exited",
+        error_kind=error_kind,
+        raw_detail=error_kind,
         block_reason=None,
+        reason_code=reason_code,
+        detail_override=notice,
         cause=exc,
     )
 
@@ -4069,15 +4503,18 @@ def _raise_tmux_send_http_error(
     sid: str,
     route_label: str,
 ) -> Any:
-    """按放行单 PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1 与 PM-RELEASE-20261225-COLD-START-RESUME-2
-    将驱动拒发与三档冷启动失败映射为结构化 HTTP 409 异常（保留 HTTPException 冒泡）。"""
+    """按放行单将驱动拒发与冷启动失败映射为结构化 HTTP 409 异常（保留 HTTPException 冒泡并补充 reason_code）。"""
+    from frago.ontology import classify_launch_failure_reason
+
     err_kind = str(getattr(exc, "error_kind", "other") or "other").strip().lower()
+    reason_code = classify_launch_failure_reason(exc)
     friendly = session_send.sanitize_user_facing_error(str(exc))
     logger.warning(
-        "workbench %s TmuxSendError (sid=%s, kind=%s): %s",
+        "workbench %s TmuxSendError (sid=%s, kind=%s, reason_code=%s): %s",
         route_label,
         sid,
         err_kind,
+        reason_code,
         exc,
     )
     if err_kind == "busy":
@@ -4088,6 +4525,7 @@ def _raise_tmux_send_http_error(
                 "detail": friendly,
                 "block_reason": "running",
                 "error_kind": "busy",
+                "reason_code": reason_code,
             },
         ) from exc
     if err_kind == "view_drifted":
@@ -4098,6 +4536,7 @@ def _raise_tmux_send_http_error(
                 "detail": friendly,
                 "block_reason": "submit_view_drifted",
                 "error_kind": "view_drifted",
+                "reason_code": reason_code,
             },
         ) from exc
     if err_kind == "submit_unconfirmed":
@@ -4108,11 +4547,25 @@ def _raise_tmux_send_http_error(
                 "detail": friendly,
                 "block_reason": None,
                 "error_kind": "submit_unconfirmed",
+                "reason_code": reason_code,
             },
         ) from exc
     if err_kind in _COLD_START_409_KINDS:
-        # 优先按 error_kind 锚定清洗后人话，杜绝原始异常附带驱动名或 session UUID 泄漏
-        canonical_detail = session_send.sanitize_user_facing_error(err_kind)
+        from frago.ontology import STARTUP_FAILURE_NOTICES, render_startup_failure_notice
+
+        # 当冷启动命中细粒度本体原因码（如首启引导/单写者锁/配额）时按 reason_code 精准渲染，
+        # 保持 detail 与 reason_code 完全一致，且绝不泄露内核标识或 session UUID。
+        if (
+            err_kind == "startup_auth_or_trust_blocked"
+            and reason_code in STARTUP_FAILURE_NOTICES
+        ):
+            canonical_detail = render_startup_failure_notice(
+                reason_code,
+                surface="webui_workbench",
+                kernel_display_name=None,
+            )
+        else:
+            canonical_detail = session_send.sanitize_user_facing_error(err_kind)
         raise StructuredHTTPException(
             status_code=409,
             detail=canonical_detail,
@@ -4120,6 +4573,7 @@ def _raise_tmux_send_http_error(
                 "detail": canonical_detail,
                 "block_reason": None,
                 "error_kind": err_kind,
+                "reason_code": reason_code,
             },
         ) from exc
     raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from exc
@@ -4191,6 +4645,173 @@ def _apply_employees_and_skills(
         prompt = _with_employee_context(prompt, cid)
     prompt = _with_skills(prompt, effective_skills, user_text)
     return prompt, effective_skills
+
+
+def _rec_attr(rec: Any, key: str, default: Any = None) -> Any:
+    if isinstance(rec, Mapping):
+        return rec.get(key, default)
+    return getattr(rec, key, default)
+
+
+def _snapshot_send_tail_baseline(session_id: str) -> dict[str, Any]:
+    """发信前轻量采样会话尾部基线，供超时/异常时核验消息是否已真实落盘及区分发信前后的新卡片。"""
+    baseline: dict[str, Any] = {
+        "max_seq": 0,
+        "last_id": None,
+        "record_ids": set(),
+        "card_ids": set(),
+        "had_unanswered_card": False,
+        "human_reply_count": 0,
+    }
+    with contextlib.suppress(Exception):
+        recs = list(record_reader.read_records(session_id, tail=True, limit=24) or ())
+        if not recs:
+            return baseline
+        baseline["max_seq"] = max((int(_rec_attr(r, "seq", 0) or 0) for r in recs), default=0)
+        last_id = str(_rec_attr(recs[-1], "id", "") or "").strip()
+        baseline["last_id"] = last_id or None
+        baseline["record_ids"] = {
+            str(_rec_attr(r, "id", "") or "").strip()
+            for r in recs
+            if str(_rec_attr(r, "id", "") or "").strip()
+        }
+        trailing = workbench_queue.extract_trailing_unanswered_cards(recs)
+        baseline["had_unanswered_card"] = bool(trailing)
+        baseline["card_ids"] = {
+            str(_rec_attr(c, "id", "") or "").strip()
+            for c in trailing
+            if str(_rec_attr(c, "id", "") or "").strip()
+        }
+        baseline["human_reply_count"] = sum(
+            1 for r in recs if workbench_queue.is_human_reply_record(r)
+        )
+    return baseline
+
+
+def _records_after_baseline(
+    recs: Sequence[Any], baseline: Mapping[str, Any]
+) -> list[Any]:
+    base_max_seq = int(baseline.get("max_seq") or 0)
+    base_last_id = baseline.get("last_id")
+    base_ids: set[str] = set(baseline.get("record_ids") or ())
+    if base_last_id:
+        for idx in range(len(recs) - 1, -1, -1):
+            if str(_rec_attr(recs[idx], "id", "") or "").strip() == base_last_id:
+                return list(recs[idx + 1 :])
+    newer: list[Any] = []
+    for r in recs:
+        r_seq = int(_rec_attr(r, "seq", 0) or 0)
+        r_id = str(_rec_attr(r, "id", "") or "").strip()
+        if (base_max_seq > 0 and r_seq > base_max_seq) or (r_id and r_id not in base_ids):
+            newer.append(r)
+    return newer
+
+
+def _extract_human_reply_text(rec: Any) -> str:
+    payload = _rec_attr(rec, "payload") or {}
+    if not isinstance(payload, Mapping):
+        return ""
+    kind = str(_rec_attr(rec, "kind") or "")
+    if kind == "user.say":
+        val = payload.get("text")
+        return val if isinstance(val, str) else ""
+    if kind == "context.inject":
+        val = payload.get("body")
+        return val if isinstance(val, str) else ""
+    return ""
+
+
+def _verify_message_landed_after_error(
+    session_id: str,
+    baseline: Mapping[str, Any],
+    sent_text: str,
+    *,
+    is_card_answer: bool,
+    submitted_confirmed: bool,
+) -> bool:
+    """发信等待期发生超时或异常后，双源核验本条消息是否已真实落盘。"""
+    if submitted_confirmed:
+        return True
+    try:
+        recs = list(record_reader.read_records(session_id, tail=True, limit=24) or ())
+    except Exception:  # noqa: BLE001
+        return False
+    if not recs:
+        return False
+    delta = _records_after_baseline(recs, baseline)
+    if not delta:
+        return False
+    human_replies = [r for r in delta if workbench_queue.is_human_reply_record(r)]
+    if not human_replies:
+        return False
+    if is_card_answer:
+        if any(workbench_queue.is_card_answer_record(r) for r in human_replies):
+            return True
+        if baseline.get("had_unanswered_card") and not workbench_queue.extract_trailing_unanswered_cards(
+            recs
+        ):
+            return True
+    needle = " ".join((sent_text or "").strip().split())
+    if not needle:
+        return True
+    snippet = needle[:48]
+    for r in human_replies:
+        body = " ".join(_extract_human_reply_text(r).strip().split())
+        if snippet in body or (body and body in needle):
+            return True
+    return False
+
+
+def _probe_post_send_runtime_state(
+    session_id: str,
+    baseline: Mapping[str, Any],
+    *,
+    is_timeout: bool = False,
+    is_interrupt: bool = False,
+) -> dict[str, Any]:
+    """发信落盘或整轮返回后，结合实时忙态与基线后增量记录推导权威轻量状态切片。"""
+    if is_interrupt or is_timeout:
+        return {"need_decision": False, "running": True, "status": "running"}
+
+    is_busy = False
+    with contextlib.suppress(Exception):
+        is_busy = bool(workbench_queue.is_session_busy(session_id))
+    if is_busy:
+        return {"need_decision": False, "running": True, "status": "running"}
+
+    has_new_card = False
+    has_new_agent_reply = False
+    with contextlib.suppress(Exception):
+        recs = list(
+            record_reader.read_records(
+                session_id, tail=True, limit=DECISION_TAIL_SCAN_LIMIT
+            )
+            or ()
+        )
+        delta = _records_after_baseline(recs, baseline)
+        if delta:
+            has_new_agent_reply = any(
+                str(_rec_attr(r, "kind") or "") == "agent.say"
+                and not _rec_attr(r, "agent_path")
+                for r in delta
+            )
+            trailing_after = workbench_queue.extract_trailing_unanswered_cards(recs)
+            base_card_ids: set[str] = set(baseline.get("card_ids") or ())
+            base_max_seq = int(baseline.get("max_seq") or 0)
+            for card_rec in trailing_after:
+                cid = str(_rec_attr(card_rec, "id", "") or "").strip()
+                cseq = int(_rec_attr(card_rec, "seq", 0) or 0)
+                if (cid and cid not in base_card_ids) or (
+                    base_max_seq > 0 and cseq > base_max_seq
+                ):
+                    has_new_card = True
+                    break
+
+    if has_new_card:
+        return {"need_decision": True, "running": False, "status": "done"}
+    if has_new_agent_reply:
+        return {"need_decision": False, "running": False, "status": "done"}
+    return {"need_decision": False, "running": True, "status": "running"}
 
 
 @router.post("/workbench/sessions/{sid}/send")
@@ -4281,6 +4902,56 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
     from frago.ontology import ActionContractError
     from frago.session.service import get_default_session_service
 
+    tail_baseline = await asyncio.to_thread(_snapshot_send_tail_baseline, sid)
+    event_loop = asyncio.get_running_loop()
+    submitted_state: dict[str, bool] = {"confirmed": False}
+    submitted_notify_lock = threading.Lock()
+    submitted_notified = False
+    submitted_bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _on_send_submitted() -> None:
+        nonlocal submitted_notified
+        with submitted_notify_lock:
+            submitted_state["confirmed"] = True
+            if submitted_notified:
+                return
+            submitted_notified = True
+        with contextlib.suppress(Exception):
+            patch_session_runtime_in_cache(
+                sid,
+                need_decision=False,
+                running=True,
+                status="running",
+            )
+        with contextlib.suppress(Exception):
+            invalidate_trailing_card_cache((sid,), loop=event_loop)
+        if not event_loop.is_closed():
+            def _schedule_submitted_broadcast() -> None:
+                task = asyncio.create_task(
+                    _invalidate_caches_after_send(
+                        (sid,),
+                        is_card_answer=(decision_claim is not None),
+                        decision_action="session_reply",
+                        runtime_patch={
+                            "need_decision": False,
+                            "running": True,
+                            "status": "running",
+                        },
+                        broadcast_session_updated=True,
+                        session_updated_reason="session_reply",
+                    )
+                )
+                submitted_bg_tasks.add(task)
+                task.add_done_callback(
+                    lambda t: (
+                        submitted_bg_tasks.discard(t),
+                        t.exception() if not t.cancelled() else None,
+                    )
+                )
+
+            with contextlib.suppress(RuntimeError):
+                event_loop.call_soon_threadsafe(_schedule_submitted_broadcast)
+
     try:
         if not request.wait and (
             "how-frago-agent-runs-an-agent-os" in (request.skills or [])
@@ -4295,7 +4966,23 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
                 cwd=request.cwd,
             )
             _ensure_watching(dispatch_res["session_id"])
-            await _invalidate_caches_after_send((sid, dispatch_res["session_id"]))
+            await _invalidate_caches_after_send(
+                (sid, dispatch_res["session_id"]),
+                is_card_answer=(decision_claim is not None),
+                decision_action="session_reply",
+                runtime_patch={
+                    "need_decision": False,
+                    "running": True,
+                    "status": "running",
+                },
+                broadcast_session_updated=True,
+                session_updated_reason="session_reply",
+                reply_text=request.text,
+                is_decision_answer=(
+                    decision_claim is not None
+                    or request.text.lstrip().startswith("【answer】")
+                ),
+            )
             return {
                 "sid": dispatch_res["session_id"],
                 "status": "queued",
@@ -4310,6 +4997,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             raw_text=request.text,
             cwd_hint=request.cwd,
             wait=request.wait,
+            on_submitted=_on_send_submitted,
         )
         res = await asyncio.to_thread(
             onto_svc.enqueue_or_dispatch_next_task,
@@ -4335,6 +5023,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             error_kind="session_record_missing",
             raw_detail=str(e) or "session_record_missing",
             block_reason=None,
+            reason_code="startup_session_missing",
             cause=e,
         )
     except (
@@ -4370,18 +5059,79 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
     except TmuxSendError as e:
         # 驱动层确认忙态、视图偏离、投喂未落地及三档冷启动失败：
         # 以受控异常返回语义准确的 409 + 顶层结构化字段（保留异常冒泡以保护 decisions.py 直调）。
-        decision_send_guard.release_claim(decision_claim)
+        landed = await asyncio.to_thread(
+            _verify_message_landed_after_error,
+            sid,
+            tail_baseline,
+            request.text,
+            is_card_answer=(decision_claim is not None),
+            submitted_confirmed=submitted_state["confirmed"],
+        )
+        if landed:
+            err_patch = await asyncio.to_thread(
+                _probe_post_send_runtime_state,
+                sid,
+                tail_baseline,
+                is_timeout=False,
+            )
+            await _invalidate_caches_after_send(
+                (sid,),
+                is_card_answer=(decision_claim is not None),
+                decision_action="session_reply",
+                runtime_patch=err_patch,
+                broadcast_session_updated=True,
+                session_updated_reason="session_reply",
+            )
+        else:
+            decision_send_guard.release_claim(decision_claim)
         _raise_tmux_send_http_error(e, sid=sid, route_label="send")
     except TmuxStartupError as e:
         decision_send_guard.release_claim(decision_claim)
         _raise_tmux_startup_http_error(e, sid=sid, route_label="send")
     except Exception as e:  # noqa: BLE001 — 驱动失败照实交代，NEVER 吞成"发出去了"
-        decision_send_guard.release_claim(decision_claim)
+        landed = await asyncio.to_thread(
+            _verify_message_landed_after_error,
+            sid,
+            tail_baseline,
+            request.text,
+            is_card_answer=(decision_claim is not None),
+            submitted_confirmed=submitted_state["confirmed"],
+        )
+        if landed:
+            is_timeout = isinstance(e, TimeoutError)
+            if is_timeout:
+                with contextlib.suppress(Exception):
+                    target = await asyncio.to_thread(
+                        session_send.resolve_target, sid, cwd_hint=request.cwd
+                    )
+                    await asyncio.to_thread(
+                        session_send._mark_ontology_turn_started,
+                        sid,
+                        target.family,
+                        origin="web",
+                    )
+            err_patch = await asyncio.to_thread(
+                _probe_post_send_runtime_state,
+                sid,
+                tail_baseline,
+                is_timeout=is_timeout,
+            )
+            await _invalidate_caches_after_send(
+                (sid,),
+                is_card_answer=(decision_claim is not None),
+                decision_action="session_reply",
+                runtime_patch=err_patch,
+                broadcast_session_updated=True,
+                session_updated_reason="session_reply",
+            )
+        else:
+            decision_send_guard.release_claim(decision_claim)
         if type(e).__name__ == "AuthWallError":
             _raise_structured_409(
                 error_kind="startup_auth_or_trust_blocked",
                 raw_detail="startup_auth_or_trust_blocked",
                 block_reason=None,
+                reason_code="startup_auth_required",
                 cause=e,
             )
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
@@ -4391,8 +5141,17 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         ) from e
 
     resolved_sid = res.get("session_id", sid)
-    await _invalidate_caches_after_send((sid, resolved_sid))
     if res.get("mode") == "queued" or res.get("status") == "queued":
+        await _invalidate_caches_after_send(
+            (sid, resolved_sid),
+            is_card_answer=(decision_claim is not None),
+            decision_action="session_reply",
+            reply_text=request.text,
+            is_decision_answer=(
+                decision_claim is not None
+                or request.text.lstrip().startswith("【answer】")
+            ),
+        )
         return {
             "sid": sid,
             "status": "queued",
@@ -4404,6 +5163,26 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             "block_reason": res.get("block_reason"),
             "queue_suspended": bool(res.get("queue_suspended", False)),
         }
+    post_patch = await asyncio.to_thread(
+        _probe_post_send_runtime_state,
+        resolved_sid,
+        tail_baseline,
+    )
+    await _invalidate_caches_after_send(
+        (sid, resolved_sid),
+        is_card_answer=(decision_claim is not None),
+        decision_action="session_reply",
+        reply_text=request.text,
+        is_decision_answer=(
+            decision_claim is not None
+            or request.text.lstrip().startswith("【answer】")
+        ),
+        runtime_patch=post_patch,
+        broadcast_session_updated=True,
+        session_updated_reason=(
+            "session_card_created" if post_patch.get("need_decision") else "session_reply"
+        ),
+    )
     return {
         "sid": resolved_sid,
         "status": res.get("status", "activating"),
@@ -4484,6 +5263,7 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
     from frago.ontology import ActionContractError
     from frago.session.service import get_default_session_service
 
+    tail_baseline = await asyncio.to_thread(_snapshot_send_tail_baseline, sid)
     try:
         onto_svc = get_default_session_service()
         hooks = session_send.build_session_send_runtime_hooks(
@@ -4517,6 +5297,7 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
             error_kind="session_record_missing",
             raw_detail=str(e) or "session_record_missing",
             block_reason=None,
+            reason_code="startup_session_missing",
             cause=e,
         )
     except (
@@ -4552,12 +5333,36 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         decision_send_guard.release_claim(decision_claim)
         _raise_tmux_startup_http_error(e, sid=sid, route_label="interrupt-send")
     except Exception as e:  # noqa: BLE001
-        decision_send_guard.release_claim(decision_claim)
+        landed = await asyncio.to_thread(
+            _verify_message_landed_after_error,
+            sid,
+            tail_baseline,
+            request.text,
+            is_card_answer=(decision_claim is not None),
+            submitted_confirmed=False,
+        )
+        if landed:
+            await _invalidate_caches_after_send(
+                (sid,),
+                is_card_answer=(decision_claim is not None),
+                decision_action="session_interrupt_reply",
+                supersede_reason="原会话已打断并发送新回复，同会话待决卡与搁置记录自动失效",
+                runtime_patch={
+                    "need_decision": False,
+                    "running": True,
+                    "status": "running",
+                },
+                broadcast_session_updated=True,
+                session_updated_reason="session_interrupt_reply",
+            )
+        else:
+            decision_send_guard.release_claim(decision_claim)
         if type(e).__name__ == "AuthWallError":
             _raise_structured_409(
                 error_kind="startup_auth_or_trust_blocked",
                 raw_detail="startup_auth_or_trust_blocked",
                 block_reason=None,
+                reason_code="startup_auth_required",
                 cause=e,
             )
         logger.warning("workbench interrupt-send failed (sid=%s): %s", sid, e, exc_info=True)
@@ -4566,7 +5371,24 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
             detail=_safe_error_detail(e, fallback="请稍后重试。", prefix="没发出去："),
         ) from e
 
-    await _invalidate_caches_after_send((sid, res.get("session_id", sid)))
+    await _invalidate_caches_after_send(
+        (sid, res.get("session_id", sid)),
+        is_card_answer=(decision_claim is not None),
+        decision_action="session_interrupt_reply",
+        supersede_reason="原会话已打断并发送新回复，同会话待决卡与搁置记录自动失效",
+        runtime_patch={
+            "need_decision": False,
+            "running": True,
+            "status": "running",
+        },
+        broadcast_session_updated=True,
+        session_updated_reason="session_interrupt_reply",
+        reply_text=request.text,
+        is_decision_answer=(
+            decision_claim is not None
+            or request.text.lstrip().startswith("【answer】")
+        ),
+    )
     return {
         "sid": sid,
         "status": "ok",
@@ -5008,6 +5830,7 @@ async def get_workbench_session_dispatches(sid: str) -> dict[str, Any]:
 class DispatchNotifyRequest(BaseModel):
     job_id: str | None = None
     dispatch_rev: int | None = None
+    run_in_server_loop: bool = False
 
 
 @router.post("/workbench/sessions/{sid}/dispatches/notify")
@@ -5015,7 +5838,8 @@ async def notify_workbench_session_dispatches(
     sid: str,
     body: DispatchNotifyRequest | None = None,
 ) -> dict[str, Any]:
-    """供 CLI / 后台 watcher 在派遣关键状态节点轻量唤醒服务端广播 WS ``dispatch_updated``。"""
+    """供 CLI / 后台 watcher 轻量唤醒服务端广播 WS ``dispatch_updated``，并在二期托管至事件循环。"""
+    from frago.server.services.dispatch_runtime_service import AsyncDispatchRuntimeService
     from frago.session import async_dispatch
 
     rev = (
@@ -5024,12 +5848,27 @@ async def notify_workbench_session_dispatches(
         else await asyncio.to_thread(async_dispatch.get_caller_dispatch_rev, sid)
     )
     job_id = body.job_id if body is not None else None
+    hosted_in_server_loop = False
+    if (
+        body is not None
+        and body.run_in_server_loop
+        and job_id
+        and AsyncDispatchRuntimeService.is_active_runtime()
+    ):
+        hosted_in_server_loop = AsyncDispatchRuntimeService.get_instance().submit_job(job_id)
+
     await callback_inbox_dispatcher.broadcast_dispatch_updated_async(
         sid,
         job_id=job_id,
         dispatch_rev=rev,
     )
-    return {"ok": True, "session_id": sid, "job_id": job_id, "dispatch_rev": rev}
+    return {
+        "ok": True,
+        "session_id": sid,
+        "job_id": job_id,
+        "dispatch_rev": rev,
+        "hosted_in_server_loop": hosted_in_server_loop,
+    }
 
 
 class SessionWatermarkItem(BaseModel):
@@ -5048,10 +5887,16 @@ class SessionWatermarkItem(BaseModel):
 
 
 class SessionReconcileRequest(BaseModel):
-    """批量增量对账请求体（PM-RELEASE-20261216-SESSION-LEDGER-2）。"""
+    """批量增量对账 & Contract 1 停滞会话单飞核实归档请求体。"""
 
     client_boot_id: str | None = None
     sessions: list[SessionWatermarkItem] = []
+    action: Literal["watermarks", "close_stalled"] | None = None
+    session_ids: list[str] | None = None
+    all_stalled: bool = False
+
+
+_RECONCILE_STALLED_SINGLEFLIGHT_LOCK = threading.Lock()
 
 
 def _reconcile_sessions_core(
@@ -5073,6 +5918,7 @@ def _reconcile_sessions_core(
         force_refresh=False,
         reconcile_superseded=False,
         active_only=True,
+        readonly=True,
     )
     inbox_map = _callback_inbox_summaries_by_caller(
         jobs=active_dispatch_jobs,
@@ -5399,18 +6245,91 @@ def _reconcile_sessions_sync(
     return _RECONCILE_ACTION_SINGLETON(client_boot_id=client_boot_id, watermarks=watermarks)
 
 
+def _reconcile_stalled_sessions_sync(
+    *,
+    session_ids: list[str] | None,
+    all_stalled: bool,
+) -> dict[str, Any]:
+    """Contract 1 单条/批量核实归档：服务端二次活体核验 + 单飞锁（严禁误关物理存活进程）。"""
+    from frago.server.services.sync_service import SyncService
+    from frago.server.websocket import get_server_boot_id
+    from frago.session.service import (
+        collect_live_runtime_probes,
+        get_default_session_service,
+    )
+
+    with _RECONCILE_STALLED_SINGLEFLIGHT_LOCK:
+        svc = get_default_session_service()
+        core_live: dict[str, bool] = {}
+        with contextlib.suppress(Exception):
+            core_live = {str(k): bool(v) for k, v in (coreagent_runner.live_states() or {}).items()}
+        probes = collect_live_runtime_probes(core_alive=core_live)
+        target_ids = None if all_stalled else list(session_ids or [])
+        res = svc.reconcile_zombies(
+            apply=True,
+            session_ids=target_ids,
+            live_tmux_ids=set(probes.live_tmux_ids) | set(probes.live_drive_pids),
+            core_alive={
+                **core_live,
+                **{sid: True for sid in probes.live_core_markers},
+            },
+            active_dispatch_targets=set(probes.live_dispatch_targets),
+        )
+        health = SyncService.get_instance().get_index_health_snapshot()
+        return {
+            "server_boot_id": get_server_boot_id(),
+            "action": "close_stalled",
+            "reconciled_ids": res["reconciled_ids"],
+            "reconciled_count": res["reconciled_count"],
+            "still_live_ids": res["skipped_live_ids"],
+            "skipped_fresh_ids": res["skipped_fresh_ids"],
+            "backup_path": res["backup_path"],
+            "tiers": res["tiers"],
+            "session_index_sync": health,
+        }
+
+
 @router.post("/workbench/sessions/reconcile")
 async def reconcile_workbench_sessions(request: SessionReconcileRequest) -> dict[str, Any]:
-    """只读批量增量对账接口（PM-RELEASE-20261216-SESSION-LEDGER-2 Phase 1）。"""
+    """只读批量增量对账接口 + Contract 1 停滞会话服务端二次活体核验单飞归档接口。"""
     from frago.ontology import ActionContractError
+
+    is_close_stalled = (
+        request.action == "close_stalled"
+        or request.all_stalled
+        or (request.session_ids is not None)
+    )
+    if is_close_stalled:
+        try:
+            result = await asyncio.to_thread(
+                _reconcile_stalled_sessions_sync,
+                session_ids=request.session_ids,
+                all_stalled=request.all_stalled,
+            )
+            _invalidate_session_rows_cache()
+            return result
+        except ActionContractError as e:
+            raise HTTPException(
+                status_code=400,
+                detail=_safe_error_detail(
+                    e,
+                    fallback="核实归档请求不符合协议约束，请刷新后重试。",
+                    log_context="reconcile_stalled contract rejected",
+                ),
+            ) from e
 
     watermarks = [item.model_dump() for item in request.sessions]
     try:
-        return await asyncio.to_thread(
+        resp = await asyncio.to_thread(
             _reconcile_sessions_sync,
             client_boot_id=request.client_boot_id,
             watermarks=watermarks,
         )
+        with contextlib.suppress(Exception):
+            from frago.server.services.sync_service import SyncService
+
+            resp["session_index_sync"] = SyncService.get_instance().get_index_health_snapshot()
+        return resp
     except ActionContractError as e:
         raise HTTPException(
             status_code=400,

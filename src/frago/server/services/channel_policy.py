@@ -121,6 +121,14 @@ class ChannelRenderingCapabilitySpec:
     cloud_doc_capability: str
     default_card_theme: str
     allowed_card_themes: tuple[str, ...]
+    decision_card_auto_supersede_on_new_message: bool = False
+    decision_card_width_mode: str = "fill"
+    decision_button_width: str = "fill"
+    decision_button_max_display_units: int = 32
+    supports_native_countdown: bool = False
+    supports_local_datetime_tag: bool = False
+    countdown_patch_milestones_seconds: tuple[int, ...] = (60, 30, 10)
+    countdown_patch_min_interval_seconds: int = 10
 
     @property
     def supports_card_v2(self) -> bool:
@@ -243,6 +251,22 @@ def _parse_capability(family: str, raw: dict[str, Any]) -> ChannelRenderingCapab
         default_card_theme=str(raw.get("default_card_theme", "wathet")),
         allowed_card_themes=tuple(
             str(x) for x in (raw.get("allowed_card_themes") or ("wathet",))
+        ),
+        decision_card_auto_supersede_on_new_message=bool(
+            raw.get("decision_card_auto_supersede_on_new_message", family == "webui")
+        ),
+        decision_card_width_mode=str(raw.get("decision_card_width_mode", "fill")),
+        decision_button_width=str(raw.get("decision_button_width", "fill")),
+        decision_button_max_display_units=int(
+            raw.get("decision_button_max_display_units", 32)
+        ),
+        supports_native_countdown=bool(raw.get("supports_native_countdown", False)),
+        supports_local_datetime_tag=bool(raw.get("supports_local_datetime_tag", False)),
+        countdown_patch_milestones_seconds=tuple(
+            int(x) for x in (raw.get("countdown_patch_milestones_seconds") or (60, 30, 10))
+        ),
+        countdown_patch_min_interval_seconds=int(
+            raw.get("countdown_patch_min_interval_seconds", 10)
         ),
     )
 

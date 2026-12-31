@@ -21,6 +21,7 @@ import {
   countInFlightDispatches,
   emptySessionDispatchesProjection,
   emptyWatermark,
+  evaluateTrailingDecisionCardState,
   filterRecordsForSession,
   getIntentLifecycleState,
   isIntentActive,
@@ -56,6 +57,7 @@ export interface LedgerRuntimeSlice {
   sessionStopped?: boolean;
   stopTurnId?: string | null;
   running?: boolean;
+  status?: string;
   hasRunningWorker?: boolean;
   needDecision?: boolean;
   callbackQueued?: boolean;
@@ -66,6 +68,39 @@ export interface LedgerRuntimeSlice {
   effectiveBlockedByCard?: boolean;
   turnSeq?: number;
   abortEpoch?: number;
+  /** 仅由实时通道（POST /reconcile、WS session_updated 或记录流核销落盘）推进的权威时间戳（ms）。 */
+  realtimeUpdatedAtMs?: number;
+}
+
+export interface DecisionAnswerLandedEvent {
+  sessionId: string;
+  intentIds: string[];
+}
+
+const decisionAnswerLandedListeners = new Set<(event: DecisionAnswerLandedEvent) => void>();
+
+/**
+ * 订阅「记录流首次核销 decision_answer 落盘」事件（零循环依赖，供 L2 SessionSyncEngine 立即广播与对账）。
+ */
+export function subscribeDecisionAnswerLanded(
+  listener: (event: DecisionAnswerLandedEvent) => void
+): () => void {
+  decisionAnswerLandedListeners.add(listener);
+  return () => {
+    decisionAnswerLandedListeners.delete(listener);
+  };
+}
+
+function emitDecisionAnswerLanded(sessionId: string, intentIds: string[]): void {
+  if (!sessionId || intentIds.length === 0 || decisionAnswerLandedListeners.size === 0) return;
+  const event: DecisionAnswerLandedEvent = { sessionId, intentIds };
+  for (const listener of decisionAnswerLandedListeners) {
+    try {
+      listener(event);
+    } catch {
+      /* ignore listener errors */
+    }
+  }
 }
 
 export interface SessionLedgerEntry {
@@ -346,13 +381,18 @@ export interface SessionLedgerState {
       serverBootId?: string | null;
       windowKind?: RecordWindowKind;
     }
-  ) => { accepted: boolean; needsQueueReconcile: boolean };
+  ) => { accepted: boolean; needsQueueReconcile: boolean; settledDecisionIntentIds: string[] };
 
   appendPushedRecords: (
     sessionId: string,
     records: WorkbenchRecord[],
     serverBootId?: string | null
-  ) => { accepted: boolean; needsQueueReconcile: boolean; rejectedForeignCount: number };
+  ) => {
+    accepted: boolean;
+    needsQueueReconcile: boolean;
+    rejectedForeignCount: number;
+    settledDecisionIntentIds: string[];
+  };
 
   prependOlderRecords: (
     sessionId: string,
@@ -959,14 +999,17 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
   },
 
   applyRecordsSnapshot: (sessionId, records, options) => {
-    if (!sessionId) return { accepted: false, needsQueueReconcile: false };
+    if (!sessionId) {
+      return { accepted: false, needsQueueReconcile: false, settledDecisionIntentIds: [] };
+    }
     const scopedIncoming = filterRecordsForSession(records, sessionId);
     if (records.length > 0 && scopedIncoming.length === 0 && !options?.reset) {
-      return { accepted: false, needsQueueReconcile: false };
+      return { accepted: false, needsQueueReconcile: false, settledDecisionIntentIds: [] };
     }
     const now = Date.now();
     let accepted = false;
     let needsQueueReconcile = false;
+    let settledDecisionIntentIds: string[] = [];
 
     set((state) => {
       const entry =
@@ -1026,6 +1069,13 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         ) {
           return state;
         }
+        const matchedDecisionIds = causalCheck.matchedIntentIds.filter((id) => {
+          const matchedIntent = entry.optimistic.find((it) => it.clientIntentId === id);
+          return matchedIntent?.kind === 'decision_answer';
+        });
+        if (matchedDecisionIds.length > 0) {
+          settledDecisionIntentIds = matchedDecisionIds;
+        }
         const nextOptimistic = settleAndPruneIntents(
           entry.optimistic,
           causalCheck.matchedIntentIds,
@@ -1033,10 +1083,26 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           causalCheck.matchedRecordByIntentId,
           now
         );
+        const cardEval =
+          matchedDecisionIds.length > 0
+            ? evaluateTrailingDecisionCardState(prevItems, nextWindowKind)
+            : null;
+        const nextRuntime =
+          matchedDecisionIds.length > 0 && (!cardEval?.trustworthy || !cardEval.hasTrailingUnansweredCard)
+            ? {
+                ...entry.runtime,
+                needDecision: false,
+                blockedByCard: false,
+                realtimeUpdatedAtMs: Math.max(entry.runtime.realtimeUpdatedAtMs ?? 0, now),
+              }
+            : entry.runtime;
         return {
+          ...(matchedDecisionIds.length > 0
+            ? { decisionInboxVersion: state.decisionInboxVersion + 1 }
+            : {}),
           sessionsById: {
             ...state.sessionsById,
-            [sessionId]: { ...entry, optimistic: nextOptimistic },
+            [sessionId]: { ...entry, runtime: nextRuntime, optimistic: nextOptimistic },
           },
         };
       }
@@ -1074,6 +1140,14 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
       });
       needsQueueReconcile = causal.needsQueueReconcile;
 
+      const matchedDecisionIds = causal.matchedIntentIds.filter((id) => {
+        const matchedIntent = entry.optimistic.find((it) => it.clientIntentId === id);
+        return matchedIntent?.kind === 'decision_answer';
+      });
+      if (matchedDecisionIds.length > 0) {
+        settledDecisionIntentIds = matchedDecisionIds;
+      }
+
       const nextOptimistic = settleAndPruneIntents(
         entry.optimistic,
         causal.matchedIntentIds,
@@ -1082,11 +1156,26 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         now
       );
 
+      const cardEval =
+        matchedDecisionIds.length > 0
+          ? evaluateTrailingDecisionCardState(outcome.records, nextWindowKind)
+          : null;
+      const nextRuntime =
+        matchedDecisionIds.length > 0 && (!cardEval?.trustworthy || !cardEval.hasTrailingUnansweredCard)
+          ? {
+              ...entry.runtime,
+              needDecision: false,
+              blockedByCard: false,
+              realtimeUpdatedAtMs: Math.max(entry.runtime.realtimeUpdatedAtMs ?? 0, now),
+            }
+          : entry.runtime;
+
       const nextEntry: SessionLedgerEntry = {
         ...entry,
         dayKey: localDayKey(now),
         syncState: causal.needsQueueReconcile ? 'stale' : entry.syncState,
         watermark: outcome.watermark,
+        runtime: nextRuntime,
         records: {
           items: outcome.records as WorkbenchRecord[],
           hasOlder: nextHasOlder,
@@ -1104,27 +1193,49 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
 
       return {
         serverBootId: outcome.watermark.serverBootId ?? state.serverBootId,
+        ...(matchedDecisionIds.length > 0
+          ? { decisionInboxVersion: state.decisionInboxVersion + 1 }
+          : {}),
         sessionsById: nextMap,
       };
     });
 
-    return { accepted, needsQueueReconcile };
+    if (settledDecisionIntentIds.length > 0) {
+      emitDecisionAnswerLanded(sessionId, settledDecisionIntentIds);
+    }
+
+    return { accepted, needsQueueReconcile, settledDecisionIntentIds };
   },
 
   appendPushedRecords: (sessionId, records, serverBootId) => {
     if (!sessionId || records.length === 0) {
-      return { accepted: false, needsQueueReconcile: false, rejectedForeignCount: 0 };
+      return {
+        accepted: false,
+        needsQueueReconcile: false,
+        rejectedForeignCount: 0,
+        settledDecisionIntentIds: [],
+      };
     }
     const scoped = filterRecordsForSession(records, sessionId);
     const rejectedForeignCount = records.length - scoped.length;
     if (scoped.length === 0) {
-      return { accepted: false, needsQueueReconcile: false, rejectedForeignCount };
+      return {
+        accepted: false,
+        needsQueueReconcile: false,
+        rejectedForeignCount,
+        settledDecisionIntentIds: [],
+      };
     }
     const existing = get().sessionsById[sessionId];
     // 未加载过首屏窗口的会话不直接把零散 WS 碎片当作完整窗口，交由下次切换首拉或对账补齐，
     // 但仍允许已加载窗口或活跃会话即时合并实时推送。
     if (!existing?.records.loaded && get().activeSessionId !== sessionId) {
-      return { accepted: false, needsQueueReconcile: false, rejectedForeignCount };
+      return {
+        accepted: false,
+        needsQueueReconcile: false,
+        rejectedForeignCount,
+        settledDecisionIntentIds: [],
+      };
     }
     // 窗口下界护栏：当当前会话已有尾部窗口时，丢弃比窗口首条 seq 更早的整场历史重推帧，严禁旧历史倒灌窗尾
     const prevItems = existing ? filterRecordsForSession(existing.records.items, sessionId) : [];
@@ -1132,7 +1243,12 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     const held = new Set(prevItems.map((r) => r.id));
     const inWindow = scoped.filter((r) => !held.has(r.id) && r.seq >= windowStart);
     if (inWindow.length === 0) {
-      return { accepted: false, needsQueueReconcile: false, rejectedForeignCount };
+      return {
+        accepted: false,
+        needsQueueReconcile: false,
+        rejectedForeignCount,
+        settledDecisionIntentIds: [],
+      };
     }
     const res = get().applyRecordsSnapshot(sessionId, inWindow, {
       reset: false,
@@ -1184,7 +1300,27 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
       const entry =
         state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
       const existingRuntime = entry.runtime;
-      const hasRuntimeChange = Object.entries(runtime).some(
+      const incomingRealtimeTs =
+        typeof runtime.realtimeUpdatedAtMs === 'number' && runtime.realtimeUpdatedAtMs > 0
+          ? runtime.realtimeUpdatedAtMs
+          : undefined;
+      const prevRealtimeTs = existingRuntime.realtimeUpdatedAtMs ?? 0;
+      const bootChanged = Boolean(
+        options?.serverBootId &&
+          entry.watermark.serverBootId &&
+          options.serverBootId !== entry.watermark.serverBootId
+      );
+      // 同一 bootId 下忽略时间戳严格更旧的乱序实时切片
+      if (!bootChanged && incomingRealtimeTs !== undefined && prevRealtimeTs > 0 && incomingRealtimeTs < prevRealtimeTs) {
+        return state;
+      }
+      const nextRuntimePatch: Partial<LedgerRuntimeSlice> = {
+        ...runtime,
+        ...(incomingRealtimeTs !== undefined
+          ? { realtimeUpdatedAtMs: Math.max(bootChanged ? 0 : prevRealtimeTs, incomingRealtimeTs) }
+          : {}),
+      };
+      const hasRuntimeChange = Object.entries(nextRuntimePatch).some(
         ([k, v]) => existingRuntime[k as keyof LedgerRuntimeSlice] !== v
       );
       if (
@@ -1205,7 +1341,7 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           nowMs: now,
           turnSeq: options?.turnSeq,
           abortEpoch: options?.abortEpoch,
-          runtime: { ...entry.runtime, ...runtime, sessionId },
+          runtime: { ...entry.runtime, ...nextRuntimePatch, sessionId },
         },
         MAX_LIVE_MEMORY_RECORDS
       );
@@ -1813,24 +1949,37 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           continue;
         }
 
+        const bootChanged = Boolean(
+          state.serverBootId &&
+            existing.watermark.serverBootId &&
+            state.serverBootId !== existing.watermark.serverBootId
+        );
+        // 保护由 POST /reconcile 或 WS session_updated 写入的新鲜实时态，防止陈旧的 15s 列表轮询倒盖
+        const existingRealtimeTs = existing.runtime.realtimeUpdatedAtMs ?? 0;
+        const preserveFreshRealtime =
+          !bootChanged &&
+          existingRealtimeTs > 0 &&
+          (latestTs === null || latestTs < existingRealtimeTs);
+        const effectiveRunning = preserveFreshRealtime
+          ? existing.runtime.running ?? running
+          : running;
+        const effectiveNeedDecision = preserveFreshRealtime
+          ? existing.runtime.needDecision ?? needDecision
+          : needDecision;
+
         const nextQueueCountHint = !existing.queue.loaded
           ? queueCount > 0
             ? queueCount
             : undefined
           : existing.runtime.queueCountHint;
         const runtimeChanged =
-          existing.runtime.running !== running ||
-          existing.runtime.needDecision !== needDecision ||
+          existing.runtime.running !== effectiveRunning ||
+          existing.runtime.needDecision !== effectiveNeedDecision ||
           existing.runtime.hasRunningWorker !== hasRunningWorker ||
           Boolean(existing.runtime.callbackQueued) !== callbackQueued ||
           (!existing.queue.loaded && existing.runtime.queueCountHint !== nextQueueCountHint);
         const dayKeyAdvanced = Boolean(summaryDayKey && summaryDayKey > existing.dayKey);
         const incomingRev = typeof cb?.inbox_rev === 'number' ? cb.inbox_rev : null;
-        const bootChanged = Boolean(
-          state.serverBootId &&
-            existing.watermark.serverBootId &&
-            state.serverBootId !== existing.watermark.serverBootId
-        );
         const shouldAdoptInbox =
           Boolean(cb && typeof cb.count === 'number') &&
           (!existing.inbox.loaded ||
@@ -1851,8 +2000,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
             ...nextEntry,
             runtime: {
               ...nextEntry.runtime,
-              running,
-              needDecision,
+              running: effectiveRunning,
+              needDecision: effectiveNeedDecision,
               hasRunningWorker,
               callbackQueued,
               ...(!existing.queue.loaded ? { queueCountHint: nextQueueCountHint } : {}),

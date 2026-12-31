@@ -948,11 +948,17 @@ def _execute_employee_sync_turn(
         turn_kwargs["profile_id"] = profile_id
     if "model" in sig.parameters and model:
         turn_kwargs["model"] = model
-    real_sid, turn_status, answer_text = _run_agent_turn_for_employee(
-        record.agent_kernel,
-        prompt,
-        **turn_kwargs,
-    )
+    from frago.session.wait_heartbeat import wait_stderr_heartbeat
+
+    with wait_stderr_heartbeat(
+        label="employee-wait",
+        session_id=getattr(record, "member_post_id", None),
+    ):
+        real_sid, turn_status, answer_text = _run_agent_turn_for_employee(
+            record.agent_kernel,
+            prompt,
+            **turn_kwargs,
+        )
     if real_sid:
         with contextlib.suppress(Exception):
             from frago.session.async_dispatch import _can_write_relation_ledger
@@ -1766,11 +1772,17 @@ def _execute_employee_clone_sync_turn(
     if "model" in sig.parameters and model:
         turn_kwargs["model"] = model
 
-    real_sid, turn_status, answer_text = _run_agent_turn_for_employee(
-        record.agent_kernel,
-        prompt,
-        **turn_kwargs,
-    )
+    from frago.session.wait_heartbeat import wait_stderr_heartbeat
+
+    with wait_stderr_heartbeat(
+        label="employee-clone-wait",
+        session_id=resume_session_id or record.member_post_id,
+    ):
+        real_sid, turn_status, answer_text = _run_agent_turn_for_employee(
+            record.agent_kernel,
+            prompt,
+            **turn_kwargs,
+        )
     if real_sid and _can_write_relation_ledger():
         with contextlib.suppress(Exception):
             record_relation(

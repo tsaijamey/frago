@@ -37,6 +37,11 @@ import type {
   ProfileItem,
   RoleBinding,
 } from '@/api';
+import { getWebSocketClient, MessageType } from '@/api/websocket';
+import {
+  projectProxyPathAdvisory,
+  type ProxyPathAdvisorySnapshot,
+} from '@/ontology/readonlyProjection';
 import type { MainConfig } from '@/types/pywebview';
 import {
   AlertTriangle,
@@ -448,6 +453,7 @@ export default function GeneralSettings({
   }, [subTabSignal]);
   const [config, setConfig] = useState<MainConfig | null>(null);
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
+  const [proxyAdvisory, setProxyAdvisory] = useState<ProxyPathAdvisorySnapshot | null>(null);
   const [bindings, setBindings] = useState<RoleBinding[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessBinding[]>(DEFAULT_HARNESSES);
   /* 两个默认内核槽位。与上面那张连接表是两件正交的事：连接表答「跑在某一家上时去连
@@ -572,6 +578,11 @@ export default function GeneralSettings({
       setConfig(configData);
       setProfiles(profileData.profiles);
       setBindings(connectionData.bindings);
+      setProxyAdvisory(
+        projectProxyPathAdvisory(
+          (connectionData as { proxy_advisory?: ProxyPathAdvisorySnapshot | null }).proxy_advisory,
+        ),
+      );
       setAgentDefaults(defaultsData);
       if (connectionData.harnesses && connectionData.harnesses.length > 0) {
         setHarnesses(connectionData.harnesses);
@@ -608,6 +619,23 @@ export default function GeneralSettings({
       setLoading(false);
     }
   };
+
+  const affectedProxyIds = useMemo(() => {
+    const set = new Set<string>();
+    if (!proxyAdvisory || proxyAdvisory.status === 'ok') return set;
+    for (const c of proxyAdvisory.affected_connections) {
+      if (c.check_status !== 'migrated_ok') set.add(c.profile_id);
+    }
+    return set;
+  }, [proxyAdvisory]);
+
+  useEffect(() => {
+    const ws = getWebSocketClient();
+    return ws.on(MessageType.DATA_PROXY_ADVISORY_UPDATED, (msg) => {
+      const payload = (msg.data ?? msg) as Record<string, unknown>;
+      setProxyAdvisory(projectProxyPathAdvisory(payload.proxy_advisory ?? payload));
+    });
+  }, []);
 
   const findProfile = (pid: string | null | undefined): ProfileItem | null => {
     if (!pid || pid === 'official' || pid === 'follow') return null;
@@ -2447,6 +2475,28 @@ export default function GeneralSettings({
                               <span className="truncate" title={p.name}>
                                 {p.name}
                               </span>
+                              {affectedProxyIds.has(p.id) && proxyAdvisory ? (
+                                <span
+                                  className={`mrank-proxy-row-badge shrink-0 ${
+                                    proxyAdvisory.severity === 'urgent' ||
+                                    proxyAdvisory.severity === 'expired'
+                                      ? 'is-urgent'
+                                      : 'is-advisory'
+                                  }`}
+                                  data-testid={`profile-proxy-advisory-${p.id}`}
+                                >
+                                  {proxyAdvisory.severity === 'expired' ||
+                                  proxyAdvisory.status === 'expired'
+                                    ? t('settings.models.proxyAdvisory.rowBadgeExpired')
+                                    : proxyAdvisory.severity === 'urgent' &&
+                                        proxyAdvisory.days_remaining !== null
+                                      ? t('settings.models.proxyAdvisory.rowBadgeUrgent', {
+                                          date: proxyAdvisory.cutoff_date || '',
+                                          days: proxyAdvisory.days_remaining,
+                                        })
+                                      : t('settings.models.proxyAdvisory.rowBadgeAdvisory')}
+                                </span>
+                              ) : null}
                               {isRet ? (
                                 <>
                                   <span

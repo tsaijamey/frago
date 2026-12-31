@@ -850,7 +850,19 @@ def _push_records(
     # 128KB，超了连进程都起不来；而中继把这种失败说成「码不可用」，这边又把推送失败
     # 吞掉接着收——于是对话多的那一侧，在对方屏幕上永远是空的。新中继改走标准输入之后
     # 不再有这道坎，但还没升级的中继仍然有，所以这边自己先切小。
+    # 服务端硬脱敏门禁（PM-RELEASE-20261229-TOP2-SECURITY-GATE-1）：
+    # 推往外部中继前强制经共享脱敏管线净化全部高置信凭据与被隐藏参数，零明文外流。
+    from frago.security.redaction import redact_records_for_relay
+
     payload = [asdict(one) for one in records[:batch]]
+    payload, redact_hits, redact_cats = redact_records_for_relay(payload)
+    if redact_hits > 0:
+        logger.info(
+            "team %s：推送中继前服务端脱敏拦截 %d 处敏感片段（categories=%s）",
+            binding.code,
+            redact_hits,
+            sorted(redact_cats.keys()),
+        )
     while len(payload) > 1 and len(json.dumps(payload).encode("utf-8")) > PUSH_BYTES:
         payload = payload[: len(payload) // 2]
     if len(payload) < len(records) or len(records) >= batch:

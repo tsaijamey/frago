@@ -58,6 +58,7 @@ import os
 import re
 import shlex
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -69,6 +70,8 @@ from frago.agent_driver.driver import (
     CompletionVerdict,
     LaunchCtx,
     PaneMatcher,
+    StartupBlockerRule,
+    StartupReadinessSpec,
     register_driver,
 )
 from frago.agent_driver.prompt_carrier import (
@@ -275,6 +278,8 @@ _NEEDS_INPUT_PATTERN = re.compile(
     r"(?i:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
     r"|invalid\s+api\s+key|api\s+key[^\n]{0,40}(?:invalid|expired)"
     r"|not\s+logged\s+in"
+    r"|not\s+signed\s+in"
+    r"|select\s+login\s+method\s*:"
     r"|(?:(?:http|api|status|error|code)[\s:(-]*401\b"
     r"|\b401\s+(?:unauthorized|unauthenticated)\b"
     r"|(?:api\s+error|error|fatal)(?:\s*\([^)]*\))?\s*[:：\-]\s*(?:unauthorized|unauthenticated)\b)"
@@ -295,7 +300,7 @@ _NEEDS_INPUT_STRUCTURED_LINE = re.compile(
     r"(?:error|api\s+error|authentication|warning|fatal)(?:\s*\([^)]*\))?\s*[:：\-]"
     r"|(?:http\s*)?(?:401|403|429)\b"
     r"|(?:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
-    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|authentication\s+failed"
+    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|not\s+signed\s+in|select\s+login\s+method\s*:|authentication\s+failed"
     r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
     r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
     r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
@@ -512,8 +517,13 @@ def _settings_path() -> Path:
     return agy_store.get_app_data_dir() / "settings.json"
 
 
-def _load_settings(path: Path) -> dict[str, Any] | None:
-    """读配置。文件不存在给空表；读不动给 None（调用方据此放弃写入）。"""
+def _onboarding_path() -> Path:
+    """agy 判断是否跳过首次双屏向导的真实状态文件（``cache/onboarding.json``）。"""
+    return agy_store.get_app_data_dir() / "cache" / "onboarding.json"
+
+
+def _load_json_dict(path: Path) -> dict[str, Any] | None:
+    """读 JSON 对象文件。不存在返回空表；损坏或非 dict 返回 None（严禁覆盖）。"""
     if not path.exists():
         return {}
     try:
@@ -521,6 +531,231 @@ def _load_settings(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError, TypeError):
         return None
     return loaded if isinstance(loaded, dict) else None
+
+
+def _load_settings(path: Path) -> dict[str, Any] | None:
+    """读配置。文件不存在给空表；读不动给 None（调用方据此放弃写入）。"""
+    return _load_json_dict(path)
+
+
+def _ensure_onboarding_ready() -> list[str]:
+    """按放行裁决 D1（方案 1A）幂等补齐 agy 首次引导标记，严格遵守四条治理红线。
+
+    1. 仅在 ``settings.json`` 缺少有效 ``colorScheme`` 时补写 ``"dark"``；已有任何合法
+       ``colorScheme`` / ``model`` / ``trustedWorkspaces`` 等键一个字节不动；
+    2. 仅在 ``cache/onboarding.json`` 缺失或 ``onboardingComplete != True`` 时原子写入
+       ``{"consumerOnboardingComplete": true, "enterpriseOnboardingComplete": false,
+       "onboardingComplete": true}``（保留其它已有键，绝不写入任何遥测开启标记）；
+    3. 已有合法终态时零字节写入（mtime 不变）；文件损坏或写失败绝不阻断启动。
+    """
+    applied: list[str] = []
+    try:
+        s_path = _settings_path()
+        s_data = _load_settings(s_path)
+        if s_data is not None:
+            existing_scheme = s_data.get("colorScheme")
+            if not (isinstance(existing_scheme, str) and existing_scheme.strip()):
+                s_data["colorScheme"] = "dark"
+                s_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = s_path.with_name(f"{s_path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(s_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(str(tmp), str(s_path))
+                applied.append("seed_agy_color_scheme")
+    except Exception:
+        logger.warning("could not pre-seed agy colorScheme", exc_info=True)
+
+    try:
+        o_path = _onboarding_path()
+        o_data = _load_json_dict(o_path)
+        if o_data is not None and o_data.get("onboardingComplete") is not True:
+            updated = dict(o_data)
+            updated["consumerOnboardingComplete"] = True
+            updated["enterpriseOnboardingComplete"] = bool(
+                updated.get("enterpriseOnboardingComplete", False)
+            )
+            updated["onboardingComplete"] = True
+            o_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = o_path.with_name(f"{o_path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp), str(o_path))
+            applied.append("seed_agy_onboarding_complete")
+    except Exception:
+        logger.warning("could not pre-seed agy cache/onboarding.json", exc_info=True)
+
+    return applied
+
+
+def _prepare_config_seed(ctx: LaunchCtx) -> list[str]:
+    """Tier B：启动前幂等补齐 agy 目录信任与首次引导标记（先读后判、零覆写、零遥测）。"""
+    applied: list[str] = []
+    try:
+        resolved = os.path.realpath(ctx.cwd)
+        s_data = _load_settings(_settings_path())
+        already_trusted = (
+            isinstance(s_data, dict)
+            and isinstance(s_data.get("trustedWorkspaces"), list)
+            and resolved in s_data["trustedWorkspaces"]
+        )
+        _ensure_workspace_trusted(ctx.cwd)
+        if not already_trusted:
+            after = _load_settings(_settings_path())
+            if (
+                isinstance(after, dict)
+                and isinstance(after.get("trustedWorkspaces"), list)
+                and resolved in after["trustedWorkspaces"]
+            ):
+                applied.append("seed_agy_workspace_trust")
+    except Exception:
+        logger.warning("agy Tier B workspace trust seed failed", exc_info=True)
+    applied.extend(_ensure_onboarding_ready())
+    return applied
+
+
+def _probe_readiness(ctx: LaunchCtx) -> dict[str, Any]:
+    """100% 纯只读探测 agy 启动前置就绪状态（零磁盘写入、零网络请求）。"""
+    located = _locate()
+    installed = bool(located)
+
+    resolved_cwd = os.path.realpath(ctx.cwd) if ctx.cwd else ""
+    s_data = _load_settings(_settings_path())
+    trusted_list = (
+        s_data.get("trustedWorkspaces")
+        if isinstance(s_data, dict) and isinstance(s_data.get("trustedWorkspaces"), list)
+        else []
+    )
+    ws_trusted = bool(resolved_cwd) and resolved_cwd in trusted_list
+    has_color = bool(
+        isinstance(s_data, dict)
+        and isinstance(s_data.get("colorScheme"), str)
+        and s_data["colorScheme"].strip()
+    )
+
+    o_data = _load_json_dict(_onboarding_path())
+    onboarding_done = bool(
+        isinstance(o_data, dict) and o_data.get("onboardingComplete") is True and has_color
+    )
+
+    prerequisites: list[dict[str, Any]] = [
+        {
+            "kind": "binary_installed",
+            "satisfied": installed,
+            "tier": "fail_fast_human_required",
+            "detail": "已检测到 agy CLI" if installed else "未检测到 agy CLI",
+            **({} if installed else {"reason_code": "kernel_unavailable"}),
+        },
+        {
+            "kind": "onboarding_completed",
+            "satisfied": onboarding_done,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "首次引导标记与主题已就绪"
+                if onboarding_done
+                else "缺少 cache/onboarding.json 或 colorScheme（启动前自动幂等补缺，零遥测）"
+            ),
+        },
+        {
+            "kind": "workspace_trusted",
+            "satisfied": ws_trusted,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "当前目录已在 trustedWorkspaces 名单内"
+                if ws_trusted
+                else "当前目录尚未预写信任（启动前自动幂等补缺）"
+            ),
+        },
+        {
+            "kind": "permission_mode_bypassed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "启动命令携带 --dangerously-skip-permissions",
+        },
+        {
+            "kind": "update_modal_suppressed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "独立后台更新器不阻断交互输入框",
+        },
+    ]
+
+    auto_actions: list[str] = []
+    if not onboarding_done:
+        auto_actions.append("seed_agy_onboarding")
+    if not ws_trusted:
+        auto_actions.append("seed_agy_workspace_trust")
+
+    blocking_reasons: list[str] = []
+    if not installed:
+        status = "kernel_missing"
+        blocking_reasons.append("kernel_unavailable")
+    elif auto_actions:
+        status = "needs_auto_prepare"
+    else:
+        status = "ready"
+
+    return {
+        "kernel": "agy",
+        "display_name": "Antigravity CLI",
+        "status": status,
+        "installed": installed,
+        "binary_path": located,
+        "prerequisites": prerequisites,
+        "blocking_reasons": blocking_reasons,
+        "auto_prepare_actions": auto_actions,
+        "telemetry_enabled": False,
+    }
+
+
+_AGY_STARTUP_READINESS_SPEC = StartupReadinessSpec(
+    probe_readiness=_probe_readiness,
+    prepare_env_and_flags=None,
+    prepare_config_seed=_prepare_config_seed,
+    pre_ready_modal_handlers=(),
+    startup_blocker_rules=(
+        StartupBlockerRule(
+            name="agy-onboarding-wizard",
+            reason_code="startup_onboarding_required",
+            pattern=r"Choose\s+your\s+color\s+scheme|Terms\s+of\s+Service\s*&\s*Data\s+Use",
+            streak_required=2,
+            remediation_hint="在终端运行一次 agy 完成首次初始化引导后重试。",
+        ),
+        StartupBlockerRule(
+            name="agy-workspace-trust",
+            reason_code="startup_trust_required",
+            pattern=r"Do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project",
+            streak_required=2,
+            remediation_hint="确认该工作目录信任权限后重试。",
+        ),
+        StartupBlockerRule(
+            name="agy-session-missing",
+            reason_code="startup_session_missing",
+            pattern=r"conversation\s+\S+\s+not\s+found|No\s+conversation\s+found",
+            streak_required=1,
+            remediation_hint="原会话记录不存在，请新建会话继续。",
+        ),
+        StartupBlockerRule(
+            name="agy-quota-billing",
+            reason_code="startup_quota_or_billing_blocked",
+            pattern=(
+                r"quota\s+exceeded|insufficient\s+(?:credit|balance|quota)"
+                r"|subscription[^\n]{0,24}(?:expired|invalid)|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
+            ),
+            streak_required=2,
+            remediation_hint="请检查账号额度或切换可用模型后重试。",
+        ),
+        StartupBlockerRule(
+            name="agy-auth-wall",
+            reason_code="startup_auth_required",
+            pattern=(
+                r"not\s+logged\s+in|not\s+signed\s+in|select\s+login\s+method\s*:"
+                r"|authentication\s+failed|invalid\s+api\s+key"
+                r"|api\s+key[^\n]{0,40}(?:invalid|expired)"
+                r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in)"
+            ),
+            streak_required=2,
+            remediation_hint="请先完成 agy 登录或检查连接凭据后重试。",
+        ),
+    ),
+)
 
 
 def _ensure_workspace_trusted(cwd: str) -> None:
@@ -560,7 +795,7 @@ def _ensure_workspace_trusted(cwd: str) -> None:
             return
         data["trustedWorkspaces"] = [*trusted, resolved]
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(path))
         logger.debug("pre-trusted %s for agy", resolved)
@@ -592,6 +827,7 @@ def _launch(ctx: LaunchCtx) -> str:
     - 不携带 ``initial_prompt``（预热/三段式 fallback）时沿用既有 ``--conversation <ID>``。
     """
     _ensure_workspace_trusted(ctx.cwd)
+    _ensure_onboarding_ready()
     model_part = _model_flag(ctx)
     prompt_part = f" -i {shlex.quote(ctx.initial_prompt)}" if ctx.initial_prompt is not None else ""
 
@@ -641,7 +877,7 @@ def _cold_start_baseline(session: TmuxAgentSession) -> int | None:
     sid = _bound_session_id(session)
     if not sid:
         return None
-    path = agy_store.transcript_path(sid)
+    path = agy_store.display_transcript_path(sid)
     try:
         return int(path.stat().st_size) if path.exists() else 0
     except OSError:
@@ -675,6 +911,8 @@ _AGY_COLD_START_SPEC = ColdStartSpec(
         r"invalid\s+api\s+key",
         r"api\s+key[^\n]{0,40}(?:invalid|expired)",
         r"not\s+logged\s+in",
+        r"not\s+signed\s+in",
+        r"select\s+login\s+method\s*:",
         r"authentication\s+failed",
         r"please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)",
     ),
@@ -847,11 +1085,11 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
 
 
 def transcript_path_for(session: TmuxAgentSession) -> Path | None:
-    """该会话的原文文件路径（探针与投喂验证共用）。未认领时 None。"""
+    """该会话的原文文件路径（流式读取与投喂验证共用，优先未截断的 ``transcript_full.jsonl``）。未认领时 None。"""
     sid = _claim_once(session) or _bound_session_id(session)
     if sid is None:
         return None
-    path = agy_store.transcript_path(sid)
+    path = agy_store.display_transcript_path(sid)
     return path if path.exists() else None
 
 
@@ -937,6 +1175,37 @@ def _dismiss_optional_survey(
     ):
         return pane
     return None
+
+
+_BG_FOOTER_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BG_FOOTER_TASKS_RE = re.compile(r"\b[1-9]\d*\s+tasks?\s*[·•]\s*/tasks\b", re.IGNORECASE)
+_BG_FOOTER_RUNNING_RE = re.compile(
+    r"[●•]\s*\[\d{2}:\d{2}:\d{2}\][^\n]*\brunning\b", re.IGNORECASE
+)
+
+
+def has_active_bg_footer(pane: str) -> bool:
+    """独立纯函数：仅扫描 agy 终端最后 8 行非空文本，识别活跃后台任务底栏指示器。
+
+    识别模式：
+    - ``N task(s) · /tasks``（如 ``2 tasks · /tasks``）
+    - ``● [HH:MM:SS] ... running``
+
+    **硬红线（Top-5 Defense 3）**：本函数严禁并入 :func:`is_terminal_busy`，
+    避免常驻后台任务/cron 反向阻断前台人类输入与 ``send``；仅由
+    ``AgySessionAdapter.probe_turn_completion`` 用作 ``stale_bg_abandoned_complete`` 护栏。
+    """
+    if not pane:
+        return False
+    plain = _BG_FOOTER_ANSI_RE.sub("", pane)
+    non_empty = [line for line in plain.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    footer_tail = "\n".join(non_empty[-8:])
+    return bool(
+        _BG_FOOTER_TASKS_RE.search(footer_tail)
+        or _BG_FOOTER_RUNNING_RE.search(footer_tail)
+    )
 
 
 def is_terminal_busy(pane: str) -> bool:
@@ -1676,11 +1945,15 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             or (_is_fatal_system_error(turn.error) and not _has_live_spinner(pane_now))
         ):
             _reset_idle_streak(session)
+            from frago.agent_driver.startup_readiness import classify_turn_error_verdict
+
+            v_status, v_reason = classify_turn_error_verdict("agy", turn.error)
             return CompletionVerdict(
                 done=True,
                 text=turn.error,
                 marker=turn.turn_id,
-                status="error",
+                status=v_status,
+                reason_code=v_reason,
             )
         fatal_banner = _extract_fatal_pane_banner(pane_now)
         if fatal_banner:
@@ -1776,11 +2049,15 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             turn.turn_id,
             turn.error,
         )
+        from frago.agent_driver.startup_readiness import classify_turn_error_verdict
+
+        v_status, v_reason = classify_turn_error_verdict("agy", turn.error)
         return CompletionVerdict(
             done=True,
             text=turn.error,
             marker=turn.turn_id,
-            status="error",
+            status=v_status,
+            reason_code=v_reason,
         )
     if not turn.final_text.strip():
         if pane_now and _NEEDS_INPUT.matches(pane_now):
@@ -1804,22 +2081,24 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
 
 # ── 流式来源 ────────────────────────────────────────────────────────
 class AgyTranscriptSource(JsonlTranscriptSource):
-    """agy 的记录来源：brain 下 transcript.jsonl 的字节偏移增量读取。
+    """agy 的记录来源：优先 brain 下未截断的 ``transcript_full.jsonl`` 字节偏移增量读取。
 
     转录是 append-only 的 JSONL，claude 那套"文件 + 字节偏移"原样成立，故直接复用
-    ``JsonlTranscriptSource``。只有两处要改：
+    ``JsonlTranscriptSource``。此外做三处适配：
 
-    - **会话编号不在文件名里**。文件名恒为 ``transcript.jsonl``，编号在它上面两级
-      那个目录名上（``brain/<编号>/.system_generated/logs/``），基类按 stem 取的
-      那个值永远是 "transcript"——照它盖上去，这一场就被记到一个叫 transcript 的
-      会话名下。所以由知道自己在读哪一场的本类补上；
-    - 每行转录里也没有编号（agy 只把它记在目录名与摘要库上），交给 adapter 之前先
-      盖上去。
+    - **会话编号不在文件名里**。文件名恒为 ``transcript_full.jsonl`` 或 ``transcript.jsonl``，
+      编号在它上面两级那个目录名上（``brain/<编号>/.system_generated/logs/``），基类按 stem
+      取的值不是会话编号，由知道自己在读哪一场的本类补上；
+    - 每行转录里也没有编号（agy 只把它记在目录名与摘要库上），交给 adapter 之前先盖上去；
+    - **首写窗口平滑升级**：若会话首拍刚落盘时仅见 ``transcript.jsonl``，随后约 1ms 内
+      ``transcript_full.jsonl`` 出现，则按已消费物理行数对齐新文件偏移，既不重发旧行、
+      也不遗漏后续完整行。
     """
 
     def __init__(self, session: TmuxAgentSession) -> None:
         super().__init__("agy", lambda: transcript_path_for(session))
         self._session = session
+        self._consumed_lines = 0
 
     @property
     def native_session_id(self) -> str | None:
@@ -1830,6 +2109,87 @@ class AgyTranscriptSource(JsonlTranscriptSource):
         if sid is None or "session_id" in data:
             return data
         return {**data, "session_id": sid}
+
+    @staticmethod
+    def _offset_after_n_lines(path: Path, n_lines: int) -> int | None:
+        if n_lines <= 0:
+            return 0
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return None
+        pos = 0
+        for _ in range(n_lines):
+            nl = data.find(b"\n", pos)
+            if nl == -1:
+                return None
+            pos = nl + 1
+        return pos
+
+    def _resolve_path(self) -> Path | None:
+        prev_path = self._path
+        try:
+            candidate = self._path_provider()
+        except Exception:
+            logger.debug("agy transcript path_provider raised", exc_info=True)
+            return self._path
+        if candidate is None:
+            return self._path
+        if prev_path is not None and candidate != prev_path:
+            if (
+                prev_path.name == "transcript.jsonl"
+                and candidate.name == "transcript_full.jsonl"
+                and candidate.parent == prev_path.parent
+            ):
+                new_offset = self._offset_after_n_lines(candidate, self._consumed_lines)
+                if new_offset is None:
+                    return None
+                self._path = candidate
+                self._offset = new_offset
+                return self._path
+            self._path = candidate
+            self._offset = 0
+            self._consumed_lines = 0
+            return self._path
+        if prev_path is None:
+            self._path = candidate
+            self._offset = 0
+            self._consumed_lines = 0
+        return self._path
+
+    def seek_to_end(self) -> None:
+        super().seek_to_end()
+        if self._path is None or self._offset <= 0:
+            self._consumed_lines = 0
+            return
+        try:
+            with self._path.open("rb") as fh:
+                self._consumed_lines = fh.read(self._offset).count(b"\n")
+        except OSError:
+            self._consumed_lines = 0
+
+    def poll_once(self) -> list[Any]:
+        path = self._resolve_path()
+        if path is None:
+            return []
+        before_offset = self._offset
+        records = super().poll_once()
+        after_offset = self._offset
+        if self._path is not None:
+            if self._path == path and after_offset > before_offset:
+                try:
+                    with path.open("rb") as fh:
+                        fh.seek(before_offset)
+                        self._consumed_lines += fh.read(after_offset - before_offset).count(b"\n")
+                except OSError:
+                    pass
+            elif self._path != path:
+                try:
+                    with self._path.open("rb") as fh:
+                        self._consumed_lines = fh.read(self._offset).count(b"\n")
+                except OSError:
+                    pass
+        return records
 
 
 def _transcript_source(session: TmuxAgentSession) -> AgyTranscriptSource:
@@ -2190,5 +2550,6 @@ register_driver(
         # 名单由 agy 自己的服务端下发（``agy models``），这里仅作离线兜底。
         known_models=_FALLBACK_KNOWN_MODELS,
         cold_start_spec=_AGY_COLD_START_SPEC,
+        startup_readiness=_AGY_STARTUP_READINESS_SPEC,
     )
 )

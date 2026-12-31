@@ -162,7 +162,22 @@ class UnifiedRecord:
             raise ValueError(f"seq 必须从 0 起递增，收到 {self.seq}")
         if self.kind == "error" and self.raw_available:
             raise ValueError("报错类记录的原文入口恒不可用（响应头带登录凭据）")
+        if self._guard_block_forbids_raw():
+            self.raw_available = False
+
+    def _guard_block_forbids_raw(self) -> bool:
+        gb = self.payload.get("guard_block") if isinstance(self.payload, dict) else None
+        if not isinstance(gb, dict):
+            return False
+        return (
+            gb.get("category") == "secret_leak_guard"
+            or gb.get("can_expand_raw") is False
+        )
 
     def is_raw_readable(self) -> bool:
         """这条记录能不能取原文。服务层据此决定放行还是 403。"""
-        return self.raw_available and self.kind != "error"
+        return (
+            self.raw_available
+            and self.kind != "error"
+            and not self._guard_block_forbids_raw()
+        )

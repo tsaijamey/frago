@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "ontology_id": "frago-agent-os-ontology",
-  "ontology_version": "1.7.0",
+  "ontology_version": "1.9.0",
   "description": "frago Agent OS 操作型本体（Operational Ontology）全量原始数据模型：覆盖五根支柱与全部 26 个子系统目录的业务概念，基于三轴正交超类、OntoClean 刚性公理、一等公民关系代数与三层同心圆动作契约。",
   "orthogonal_axes": {
     "mereotemporality": {
@@ -293,7 +293,8 @@
           "busy_probe",
           "context_watermark",
           "hook_injection",
-          "subscription_probe"
+          "subscription_probe",
+          "startup_readiness"
         ],
         "cold_start_prompt_delivery": {
           "claude": "native",
@@ -326,10 +327,18 @@
         "current_code_locations": [
           "src/frago/session/models.py#AgentType",
           "src/frago/agent_driver/driver.py",
+          "src/frago/agent_driver/startup_readiness.py",
           "src/frago/agent_driver/kernel_backend.py",
           "src/frago/ontology/projectors.py#AGENT_CAPABILITY_MATRIX"
         ],
-        "description": "外部或内置 AI Agent 内核本体（Agent Cli 集合）。仅表征智能体内核身份，不内嵌会话状态、不内嵌 Tmux 句柄。"
+        "description": "外部或内置 AI Agent 内核本体（Agent Cli 集合）。仅表征智能体内核身份，不内嵌会话状态、不内嵌 Tmux 句柄。",
+        "startup_readiness": {
+          "claude": "adapted",
+          "codex": "adapted",
+          "opencode": "adapted",
+          "agy": "adapted",
+          "coreagent": "native"
+        }
       },
       {
         "class_id": "HumanPrincipal",
@@ -497,7 +506,9 @@
           "src/frago/cli/channel_commands.py",
           "src/frago/cli/reply_command.py",
           "src/frago/server/services/channel_policy.py",
-          "src/frago/server/services/primary/outbound_formatter.py"
+          "src/frago/server/services/primary/outbound_formatter.py",
+          "src/frago/server/services/ingestion/scheduler.py",
+          "src/frago/server/services/ingestion/feishu_pool.py"
         ],
         "description": "跨边界通信管道：外部消息进件与回传渠道（飞书、邮件、Slack）或结对中继服务器；通过 has_capability 挂载反刚性能力切面 ChannelRenderingCapability（~R），并受 ChannelDeliveryFormatPolicy 治理出站渲染与三级降级回退链。"
       },
@@ -548,13 +559,68 @@
         "pillar": "1. 会话伴侣 / 5. 边界",
         "rigidity": "+R",
         "identity": "proposal_id",
+        "default_session_window_days": 7,
+        "tail_scan_limit": 200,
+        "allowed_scopes": [
+          "all",
+          "navigable_sessions"
+        ],
+        "allowed_sort_modes": [
+          "updated_desc",
+          "oldest_first"
+        ],
+        "session_decision_projection_fields": [
+          "card_created_at",
+          "card_record_id",
+          "pending_card_count",
+          "is_navigable_session",
+          "employee_avatar"
+        ],
+        "core_fields": [
+          "proposal_id",
+          "dedup_key",
+          "source",
+          "action_type",
+          "risk",
+          "irreversible",
+          "title",
+          "options",
+          "recommended",
+          "status",
+          "ttl_hours",
+          "created_at",
+          "expires_at",
+          "auto_select_option",
+          "auto_select_seconds",
+          "auto_select_at",
+          "auto_select_state",
+          "auto_select_last_patched_at",
+          "auto_select_meta"
+        ],
+        "auto_select_policy": {
+          "allowed_action_types": [
+            "single-choice"
+          ],
+          "min_seconds": 30,
+          "max_seconds": 3600,
+          "default_seconds": 180,
+          "default_enabled": false,
+          "grace_window_seconds": 60,
+          "require_recommended_reversible": true,
+          "forbid_teammate_requests": true,
+          "forbid_when_any_option_irreversible": true
+        },
         "current_code_locations": [
           "src/frago/decision_inbox/store.py",
           "src/frago/decision_inbox/service.py",
+          "src/frago/cli/ask_commands.py",
           "src/frago/cli/propose_commands.py",
-          "src/frago/server/routes/decisions.py"
+          "src/frago/server/routes/decisions.py",
+          "src/frago/ontology/projectors.py#project_decision_inbox_item_dict",
+          "src/frago/ontology/projectors.py#project_decision_inbox_queue",
+          "src/frago/server/services/channel_card_coordinator.py"
         ],
-        "description": "统一决策收件箱中的异步提案资源实体（由 frago app propose 创建或在线等待聚合）：以 proposal_id 为全局稳定唯一身份，承载 dedup_key、风险等级、不可逆标记、影响范围、证据摘要、推荐项与 TTL 过期契约；运行态由 DecisionInboxState 承载。"
+        "description": "统一决策收件箱中的提案与跨端交互卡资源实体（由 frago app propose 创建、外部渠道外发 channel_card 登记或在线会话末轮未答交互卡聚合）：以 proposal_id 为全局稳定唯一身份，承载 dedup_key、风险等级、不可逆标记、影响范围、证据摘要、推荐项、TTL 过期契约、真实卡片发起时间（card_created_at）、最早未答卡记录 ID（card_record_id）、单会话合并未答卡计数（pending_card_count）、可进会话标记（is_navigable_session）及受 auto_select_policy 治理的可见倒计时自动选字段（auto_select_option / auto_select_seconds / auto_select_at / auto_select_state / auto_select_last_patched_at / auto_select_meta）；主运行态由 DecisionInboxState 承载，倒计时运行态由 AutoSelectCountdownState 承载。"
       },
       {
         "class_id": "ChannelConversationUnit",
@@ -759,15 +825,22 @@
           "transcript_completion_probe",
           "exception_modal_handler",
           "cold_start_scrollback_error_probe",
-          "transcript_baseline_advancement_probe"
+          "transcript_baseline_advancement_probe",
+          "active_bg_footer_probe",
+          "child_lineage_liveness_guard",
+          "pre_ready_modal_handler",
+          "startup_blocker_probe"
         ],
         "current_code_locations": [
           "src/frago/agent_driver/driver.py#PaneMatcher",
           "src/frago/agent_driver/driver.py#CompletionVerdict",
           "src/frago/agent_driver/driver.py#ColdStartSpec",
-          "src/frago/session/transcript_completion.py"
+          "src/frago/agent_driver/drivers/agy.py#has_active_bg_footer",
+          "src/frago/session/adapters/kernel_adapters.py#AgySessionAdapter",
+          "src/frago/session/transcript_completion.py",
+          "src/frago/agent_driver/tmux_session.py"
         ],
-        "description": "Harness 对被驱动 Agent 的感知与干预能力：正则屏面匹配、权威 JSONL/SQLite 完成度探针、冷启动全回滚区（capture-pane -p -S -）捕错与转录基线推进核验，以及异常弹窗自动消解。"
+        "description": "Harness 对被驱动 Agent 的感知与干预能力：正则屏面匹配、权威 JSONL/SQLite 完成度探针、冷启动全回滚区（capture-pane -p -S -）捕错、转录基线推进核验、独立活跃后台底栏探针（不并入 is_terminal_busy）、子血缘活体与 15s 缓冲守卫、就绪前良性弹窗单键消解（pre_ready_modal_handler）、启动期真实阻断秒级 fail-fast 探针（startup_blocker_probe）以及异常弹窗自动消解。"
       },
       {
         "class_id": "ExternalCommandCapability",
@@ -838,6 +911,7 @@
             "supports_webui_app_cards": false,
             "supports_wide_markdown_table": false,
             "supports_card_patch": true,
+            "decision_card_auto_supersede_on_new_message": false,
             "min_native_table_cols": 2,
             "max_native_table_cols": 3,
             "max_native_table_rows": 12,
@@ -863,7 +937,18 @@
               "orange",
               "red",
               "grey"
-            ]
+            ],
+            "decision_card_width_mode": "fill",
+            "decision_button_width": "fill",
+            "decision_button_max_display_units": 32,
+            "supports_native_countdown": false,
+            "supports_local_datetime_tag": true,
+            "countdown_patch_milestones_seconds": [
+              60,
+              30,
+              10
+            ],
+            "countdown_patch_min_interval_seconds": 10
           },
           "default": {
             "supported_formats": [
@@ -876,6 +961,7 @@
             "supports_webui_app_cards": false,
             "supports_wide_markdown_table": false,
             "supports_card_patch": false,
+            "decision_card_auto_supersede_on_new_message": false,
             "min_native_table_cols": 0,
             "max_native_table_cols": 0,
             "max_native_table_rows": 0,
@@ -910,6 +996,7 @@
             "supports_webui_app_cards": true,
             "supports_wide_markdown_table": true,
             "supports_card_patch": false,
+            "decision_card_auto_supersede_on_new_message": true,
             "min_native_table_cols": 0,
             "max_native_table_cols": 99,
             "max_native_table_rows": 999,
@@ -936,7 +1023,7 @@
           "src/frago/server/services/primary/outbound_formatter.py",
           "src/frago/server/services/task_lifecycle.py"
         ],
-        "description": "外部通信管道的渲染与承载能力切面（~R，通过 has_capability 依附于刚性资源 CommunicationChannel +R）：声明各渠道客观支持的消息形态、file:// 链接与 GFM 脚注/WebUI 组件支持边界、原生表格行列安全界、受控白名单折叠阈值（PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX 已关闭按字数/位置盲折普通次要章节，collapsible_min_chars 收敛为 0）、单卡体积上限与可选群云文档权限能力。"
+        "description": "外部通信管道的渲染与承载能力切面（~R，通过 has_capability 依附于刚性资源 CommunicationChannel +R）：声明各渠道客观支持的消息形态、file:// 链接与 GFM 脚注/WebUI 组件支持边界、原生表格行列安全界、受控白名单折叠阈值（PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX 已关闭按字数/位置盲折普通次要章节，collapsible_min_chars 收敛为 0）、单卡体积上限、可选群云文档权限能力，以及交互决策卡跨新消息持久化策略 decision_card_auto_supersede_on_new_message（飞书等外部异步消息渠道恒为 false，不被新发言或同群其他决策回执洗成失效；仅单人线性工作台 webui 为 true）。"
       }
     ],
     "Continuant.DependentContinuant.QualityState": [
@@ -1018,14 +1105,30 @@
           "last_failure_kind",
           "last_failure_reason"
         ],
+        "session_updated_runtime_fields": [
+          "session_id",
+          "need_decision",
+          "running",
+          "status",
+          "reason",
+          "updated_at"
+        ],
+        "session_updated_reasons": [
+          "session_reply",
+          "session_reply_recorded",
+          "session_card_created",
+          "session_interrupt_reply"
+        ],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
           "src/frago/session/models.py#MonitoredSession",
           "src/frago/session/transcript_completion.py",
-          "src/frago/server/services/workbench_queue.py"
+          "src/frago/server/services/workbench_queue.py",
+          "src/frago/server/routes/workbench.py#_session_needs_decision",
+          "src/frago/server/websocket.py#broadcast_session_updated"
         ],
-        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（队列自动投递挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。其中故障熔断阻断码（submit_view_drifted、queue_retry_circuit_open）与瞬时打断挂起正交分离，豁免空闲态自动解挂；队首故障退避账本字段（queue_retry_ledger_fields）在队首 item_id 变更、成功投递、移除/调离故障队首或显式调用恢复接口时清空。"
+        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（队列自动投递挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。其中故障熔断阻断码（submit_view_drifted、queue_retry_circuit_open）与瞬时打断挂起正交分离，豁免空闲态自动解挂；队首故障退避账本字段（queue_retry_ledger_fields）在队首 item_id 变更、成功投递、移除/调离故障队首或显式调用恢复接口时清空。Tier-1（status == 'running'）严格压制 Tier-2（need_decision），工作台会话列表与批量增量对账共用同一口径；人类回复落盘、发信受理/落盘与新未答交互卡产生时同步原地覆写列表缓存切片并广播轻量权威 session_updated 事件。"
       },
       {
         "class_id": "DesktopInstanceRuntimeState",
@@ -1085,7 +1188,7 @@
           "src/frago/server/services/workbench_queue.py",
           "src/frago/server/services/workbench_queue_patrol_service.py"
         ],
-        "description": "异步回传报文的送达状态（queued 已入队 CallbackInbox、delivering 送达中、delivered 已落进发起方会话记录、failed 最终送不到），通过 exhibits_state 挂载于 CallbackDeliveryProcess。合法跃迁：queued→delivering→delivered；delivering→queued（忙态/挂卡/抢占/瞬态投递失败退回排队并携带退避）；delivering→failed、queued→failed；failed→queued（受控恢复边：仅限非永久性故障 failure_kind != 'permanent' 且提供非空 reason 时由恢复巡检重新入队）。delivered 为严格不可逆终态，且不得绕过 delivering 直接到 delivered。"
+        "description": "异步回传报文的送达状态（queued 已入队 CallbackInbox、delivering 送达中、delivered 已落进发起方会话记录、failed 最终送不到），通过 exhibits_state 挂载于 CallbackDeliveryProcess。合法跃迁：queued→delivering→delivered；delivering→queued（忙态/挂卡/抢占/瞬态投递失败退回排队并携带 8 阶 60 分钟长尾退避，剥离宿主机关机时长）；delivering→failed、queued→failed；failed→queued（受控恢复边：非永久性故障 failure_kind != 'permanent' 且提供非空 reason 时由恢复巡检或跨重启打捞重新入队；exit_code == 0 完工单在 24h 内保留可自愈与 hook_piggyback 顺风车资格）。delivered 为严格不可逆终态，且不得绕过 delivering 直接到 delivered。"
       },
       {
         "class_id": "CallbackWaitDisposition",
@@ -1109,11 +1212,30 @@
         "description": "异步回传等待处置切面（~R，通过 exhibits_state 挂载于 CallbackDeliveryProcess）：eligible 就绪待投、blocked_by_card 等待人类决策卡（严禁回收）、human_queue_pending 让路人类任务、session_busy 发起方忙碌（含 injecting 归并）、not_stopped 回合未收口、caller_unreachable 发起方物理不可达（普通关闭页面或离线休眠严禁判为此态）。进入 delivered 终态时清空为 null；进入 failed / 孤儿回收终态时保留末态至 prior_wait_disposition 留痕。同步维护单调首次就绪时刻 first_eligible_at（只写一次，不被二次阻塞擦除）以严格切分合法等待时间与真实调度延迟。"
       },
       {
+        "class_id": "CallbackWatcherOwnershipState",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "CallbackDeliveryProcess",
+        "allowed_values": [
+          "watcher_owned",
+          "server_adopted",
+          "orphan_reaped"
+        ],
+        "current_code_locations": [
+          "src/frago/session/async_dispatch.py#AsyncDispatchJob",
+          "src/frago/session/async_dispatch.py#adopt_orphan_dispatch_watcher",
+          "src/frago/session/boot_ledger.py#record_server_boot_and_detect_cold_reboot",
+          "src/frago/ontology/projectors.py#CALLBACK_WATCHER_OWNERSHIP_STATES"
+        ],
+        "description": "异步派发与回传过程的跨重启托管归属状态（~R，挂载于 CallbackDeliveryProcess）：watcher_owned（由原始独立 watcher 子进程盯梢）、server_adopted（原 watcher 跨重启或意外退出后由当前 frago server 进程接管托管，不再按 4h 孤儿回收）、orphan_reaped（仅在目标或发起方永久不可达时经受控回收进入终态）。"
+      },
+      {
         "class_id": "DispatchRunState",
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "DispatchRunProcess",
         "allowed_values": [
+          "queued",
           "running",
           "awaiting_child_decision",
           "awaiting_callback_delivery",
@@ -1125,6 +1247,7 @@
           "sync_finished"
         ],
         "active_awaiting_callback_states": [
+          "queued",
           "running",
           "awaiting_child_decision",
           "awaiting_callback_delivery",
@@ -1142,7 +1265,7 @@
           "src/frago/session/async_dispatch.py#AsyncDispatchJob",
           "src/frago/server/routes/workbench.py"
         ],
-        "description": "单次派遣执行过程（DispatchRunProcess）的权威实时运行态质量属性（~R，通过 exhibits_state 挂载于 DispatchRunProcess）：非终态四态（running 正在启动认领或执行 / awaiting_child_decision 子会话挂起交互决策卡待人类拍板 / awaiting_callback_delivery 子会话已跑完待并入父会话 / stalled 看护异常或疑似卡滞待排查）在 expects_callback == true 时计入「运行中 = 尚未回传」（awaiting_callback == true）；终态五态（callback_delivered 回执已可靠送达 / cancelled 人类手动停止即时关单 / superseded 被同子会话新续派顶替 / failed_no_callback 孤儿回收或永久熔断确认不会再回传 / sync_finished 同步调用完结）严格不可逆且立即移出运行中清单。"
+        "description": "单次派遣执行过程（DispatchRunProcess）的权威实时运行态质量属性（~R，通过 exhibits_state 挂载于 DispatchRunProcess）：非终态五态（queued 跨会话资源边界准入等待队列，与单会话发言队列 workbench_queue 严格正交分工——前者管跨会话进程准入等待且排队耗时不计入执行超时，后者管单会话内发言顺序 / running 正在启动认领或执行 / awaiting_child_decision 子会话挂起交互决策卡待人类拍板 / awaiting_callback_delivery 子会话已跑完待并入父会话 / stalled 看护异常或疑似卡滞待排查）在 expects_callback == true 时计入「运行中 = 尚未回传」（awaiting_callback == true）；终态五态（callback_delivered 回执已可靠送达 / cancelled 人类手动停止即时关单 / superseded 被同子会话新续派顶替 / failed_no_callback 孤儿回收或永久熔断确认不会再回传 / sync_finished 同步调用完结）严格不可逆且立即移出运行中清单。"
       },
       {
         "class_id": "HarnessLifecycleState",
@@ -1217,7 +1340,44 @@
           "src/frago/decision_inbox/service.py",
           "src/frago/ontology/projectors.py#DECISION_INBOX_STATES"
         ],
-        "description": "统一决策收件箱条目与待拍板过程的状态（pending 待决、snoozed 已搁置、resolved 已拍板通过、rejected 已驳回、expired 超期保守收口、superseded 被取代）。合法可逆撤销边仅限 pending ↔ snoozed；其余终态不可伪撤销。"
+        "description": "统一决策收件箱条目与待拍板过程的状态（pending 待决、snoozed 已搁置、resolved 已拍板通过或系统倒计时自动采纳、rejected 已驳回、expired 超期保守收口、superseded 被取代）。合法可逆撤销边仅限 pending ↔ snoozed；其余终态不可伪撤销。"
+      },
+      {
+        "class_id": "AutoSelectCountdownState",
+        "pillar": "1. 会话伴侣 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "PendingDecisionProcess | DecisionInboxItem",
+        "allowed_values": [
+          "none",
+          "armed",
+          "cancelled",
+          "triggered",
+          "superseded"
+        ],
+        "legal_transitions": [
+          [
+            "none",
+            "armed"
+          ],
+          [
+            "armed",
+            "cancelled"
+          ],
+          [
+            "armed",
+            "triggered"
+          ],
+          [
+            "armed",
+            "superseded"
+          ]
+        ],
+        "current_code_locations": [
+          "src/frago/decision_inbox/service.py",
+          "src/frago/ontology/projectors.py#AUTO_SELECT_COUNTDOWN_STATES",
+          "src/frago/server/services/channel_card_coordinator.py"
+        ],
+        "description": "可逆单选推荐决策卡的可见倒计时自动选运行态（none 未启用、armed 倒计时布防中、cancelled 已被人类取消/搁置/离线超宽限窗退让、triggered 到期由 PrimarySchedulerRole 原子抢占自动采纳推荐项、superseded 到期前已被人类手选/驳回/续聊替代）。进入 cancelled/triggered/superseded 后严禁逆转复活回 armed；snooze 后恢复待决或撤销搁置必须保持 cancelled。"
       },
       {
         "class_id": "HarnessSubscriptionState",
@@ -1404,7 +1564,13 @@
           "process_terminated_mid_turn",
           "upstream_stream_error",
           "kernel_unavailable",
-          "launch_failed"
+          "launch_failed",
+          "startup_onboarding_required",
+          "startup_modal_blocked",
+          "startup_single_writer_locked",
+          "startup_process_exited",
+          "startup_session_missing",
+          "startup_quota_or_billing_blocked"
         ],
         "projection_fields": [
           "handle",
@@ -1435,7 +1601,83 @@
           "src/frago/server/routes/workbench.py",
           "src/frago/server/websocket.py"
         ],
-        "description": "工作台新建会话准备期的只读阶段投影质量态（~R，通过 exhibits_state 挂载于待认领或刚启动的 AgentSessionProcess / AgentHarness）：严格划分为 launching（进程冷启动与就绪等待，受 open() 30s 超时约束）、submitting（首句投喂与落地确认）、claiming（认领原生会话编号，40s 认领预算仅从此阶段起算且强杀前受主动认领与活体闸门保护）、ready（已获真实编号就绪）与 failed（启动/投喂/认领失败）。配合结构化受控闭集 failure_reason_codes（error_code / abort_reason_code）及耗时投影与实时事件，支撑前端醒目展示准备进度并在启动失败或认领后秒错时直出确凿原因，严禁前端臆造报错归因。"
+        "description": "工作台新建会话准备期的只读阶段投影质量态（~R，通过 exhibits_state 挂载于待认领或刚启动的 AgentSessionProcess / AgentHarness）：严格划分为 launching（进程冷启动与就绪等待，受 open() 30s 超时约束）、submitting（首句投喂与落地确认）、claiming（认领原生会话编号，40s 认领预算仅从此阶段起算且强杀前受主动认领与活体闸门保护）、ready（已获真实编号就绪）与 failed（启动/投喂/认领失败）。配合结构化受控闭集 failure_reason_codes（17 码，含首启引导、弹窗阻断、单写者锁、进程闪退、会话缺失与配额受阻）与各交互面统一渲染模板 startup_failure_notices，支撑外部渠道、工作台与 CLI 单一口径直出确凿原因，严禁各端私设正则或臆造报错归因。",
+        "human_action_required_codes": [
+          "startup_onboarding_required",
+          "startup_auth_required",
+          "startup_trust_required",
+          "startup_quota_or_billing_blocked",
+          "startup_single_writer_locked",
+          "startup_modal_blocked"
+        ],
+        "startup_failure_notices": {
+          "startup_onboarding_required": {
+            "external_channel": "助手首次启动需要完成初始化引导，这条消息未能处理（未产生任何改动）。请联系管理员完成首次初始化后重发。",
+            "webui_workbench": "{kernel} 首次启动停留在初始化引导屏，请先在终端运行一次对应命令完成初始设置后重试。",
+            "native_terminal": "{kernel} 首次启动停留在初始化引导屏，请先在终端运行一次对应命令完成初始设置后重试。",
+            "headless_worker": "{kernel} 首次启动停留在初始化引导屏，请先在终端运行一次对应命令完成初始设置后重试。"
+          },
+          "startup_auth_required": {
+            "external_channel": "助手账号登录状态尚未就绪或已失效，这条消息未能处理（未产生任何改动）。请联系管理员完成登录后重发。",
+            "webui_workbench": "{kernel} 启动时停留在登录或鉴权环节，请先完成对应 CLI 登录或前往「设置 → 连接」核查凭据。",
+            "native_terminal": "{kernel} 启动时停留在登录或鉴权环节，请先完成对应 CLI 登录或检查连接凭据后重试。",
+            "headless_worker": "{kernel} 启动时停留在登录或鉴权环节，请先完成对应 CLI 登录或检查连接凭据后重试。"
+          },
+          "startup_trust_required": {
+            "external_channel": "助手运行目录尚未完成访问确认，这条消息未能处理（未产生任何改动）。请联系管理员确认目录权限后重发。",
+            "webui_workbench": "{kernel} 启动时停留在工作目录信任确认界面，请确认该目录访问权限后重新发送。",
+            "native_terminal": "{kernel} 启动时停留在工作目录信任确认界面，请确认该目录访问权限后重试。",
+            "headless_worker": "{kernel} 启动时停留在工作目录信任确认界面，请确认该目录访问权限后重试。"
+          },
+          "startup_quota_or_billing_blocked": {
+            "external_channel": "当前模型额度不足或订阅已失效，这条消息未能处理（未产生任何改动）。请补充额度或切换模型后重发。",
+            "webui_workbench": "{kernel} 当前账号额度不足或订阅已失效，请检查套餐额度或切换可用模型连接后重试。",
+            "native_terminal": "{kernel} 当前账号额度不足或订阅已失效，请检查套餐额度或切换可用模型连接后重试。",
+            "headless_worker": "{kernel} 当前账号额度不足或订阅已失效，请检查套餐额度或切换可用模型连接后重试。"
+          },
+          "startup_single_writer_locked": {
+            "external_channel": "该对话正在其他终端窗口中打开，当前无法同时接管（未产生任何改动）。请先关闭另一处窗口后重发。",
+            "webui_workbench": "该会话正在其他终端窗口中打开，请先关闭外部窗口后再从此工作台发送。",
+            "native_terminal": "该会话正在其他终端窗口中打开，请先关闭外部窗口后再重试。",
+            "headless_worker": "该会话正在其他终端窗口中打开，请先关闭外部窗口后再重试。"
+          },
+          "startup_modal_blocked": {
+            "external_channel": "助手启动时弹出未预期的交互确认框，这条消息未能处理（未产生任何改动）。请联系管理员查看终端状态后重发。",
+            "webui_workbench": "{kernel} 启动时停留在交互确认弹窗，请查看终端日志或检查对应工具配置后重试。",
+            "native_terminal": "{kernel} 启动时停留在交互确认弹窗，请查看终端状态或检查对应工具配置后重试。",
+            "headless_worker": "{kernel} 启动时停留在交互确认弹窗，请查看终端状态或检查对应工具配置后重试。"
+          },
+          "startup_session_missing": {
+            "external_channel": "该对话的原会话记录已不存在或无法读取，这条消息未能处理（未产生任何改动）。请新建对话后重发。",
+            "webui_workbench": "原会话记录已不存在或无法读取，请新建任务继续。",
+            "native_terminal": "原会话记录已不存在或无法读取，请新建会话后重试。",
+            "headless_worker": "原会话记录已不存在或无法读取，请新建会话后重试。"
+          },
+          "kernel_unavailable": {
+            "external_channel": "助手运行组件未就绪或启动中断，这条消息未能处理（未产生任何改动）。请稍后重发，若持续出现请联系管理员排查。",
+            "webui_workbench": "{kernel} 未安装或启动后立即退出，请运行 frago doctor 检查依赖环境后重试。",
+            "native_terminal": "{kernel} 未安装或当前不可用，请运行 frago doctor 检查依赖环境后重试。",
+            "headless_worker": "{kernel} 未安装或当前不可用，请运行 frago doctor 检查依赖环境后重试。"
+          },
+          "startup_process_exited": {
+            "external_channel": "助手运行组件未就绪或启动中断，这条消息未能处理（未产生任何改动）。请稍后重发，若持续出现请联系管理员排查。",
+            "webui_workbench": "{kernel} 未安装或启动后立即退出，请运行 frago doctor 检查依赖环境后重试。",
+            "native_terminal": "{kernel} 启动后立即退出，请运行 frago doctor 检查依赖环境后重试。",
+            "headless_worker": "{kernel} 启动后立即退出，请运行 frago doctor 检查依赖环境后重试。"
+          },
+          "startup_not_ready": {
+            "external_channel": "助手启动响应超时，未能完成处理（未对你的内容做任何改动）。请稍后重发一次。",
+            "webui_workbench": "{kernel} 冷启动未能在预期内进入就绪状态，请稍候重试并留意本机负载。",
+            "native_terminal": "{kernel} 冷启动未能在预期内进入就绪状态，请稍候重试并留意本机负载。",
+            "headless_worker": "{kernel} 冷启动未能在预期内进入就绪状态，请稍候重试并留意本机负载。"
+          },
+          "launch_failed": {
+            "external_channel": "助手启动未能完成，未能处理这条消息（未对你的内容做任何改动）。请稍后重发一次。",
+            "webui_workbench": "{kernel} 启动失败，请检查终端环境或稍后重试。",
+            "native_terminal": "{kernel} 启动失败，请检查终端环境或稍后重试。",
+            "headless_worker": "{kernel} 启动失败，请检查终端环境或稍后重试。"
+          }
+        }
       },
       {
         "class_id": "ChannelConversationBindingState",
@@ -1461,7 +1703,13 @@
           "last_user_activity_at",
           "inflight_progress_msg_id",
           "inflight_progress_turn_marker",
-          "inflight_progress_updated_at"
+          "inflight_progress_updated_at",
+          "outbound_channel",
+          "outbound_reply_context_json",
+          "outbound_employee_id"
+        ],
+        "private_state_fields": [
+          "outbound_reply_context_json"
         ],
         "nullable_reserved_fields": [
           "inflight_progress_msg_id",
@@ -1485,7 +1733,7 @@
           "src/frago/ontology/projectors.py#ChannelSessionWorkbenchProjection",
           "src/frago/ontology/projectors.py#project_channel_session_workbench_fields"
         ],
-        "description": "依附于 ChannelConversationUnit（+R）的反刚性当前代绑定运行态（~R，通过函数性关系 exhibits_state 挂载）：承载活跃代际号 active_generation、slot_key、active_session_id、延迟切代过渡态（rollover_pending / rolling_over）、持久化投递游标 last_delivered_turn_marker 与末次活跃时间；同步预留 WP-2B 进度卡原地刷新所需的 3 个可空槽位（inflight_progress_msg_id / inflight_progress_turn_marker / inflight_progress_updated_at）。"
+        "description": "依附于 ChannelConversationUnit（+R）的反刚性当前代绑定运行态（~R，通过函数性关系 exhibits_state 挂载）：承载活跃代际号 active_generation、slot_key、active_session_id、延迟切代过渡态（rollover_pending / rolling_over）、持久化投递游标 last_delivered_turn_marker、末次活跃时间与跨重启持久化出站路由信封（outbound_channel / outbound_reply_context_json / outbound_employee_id，其中 outbound_reply_context_json 仅限服务端内部投递读取，严禁进入对外公共投影白名单）；同步预留 WP-2B 进度卡原地刷新所需的 3 个可空槽位（inflight_progress_msg_id / inflight_progress_turn_marker / inflight_progress_updated_at）。"
       },
       {
         "class_id": "ServerlessChannelState",
@@ -1505,6 +1753,133 @@
           "src/frago/ontology/projectors.py#SERVERLESS_CHANNEL_STATES"
         ],
         "description": "隔空加密通道运行态属性层（~R，通过 exhibits_state 挂载于 ServerlessGistChannel）：awaiting_handshake 待握手、awaiting_confirmation 开放模式待主人确认、active 已激活互通、closed 已关闭清零、revoked 拒收作废、expired 邀请已过期。"
+      },
+      {
+        "class_id": "SessionLivenessState",
+        "pillar": "3. 记忆与召回",
+        "rigidity": "~R",
+        "bearer_type": "AgentSessionProcess",
+        "allowed_values": [
+          "active_running",
+          "awaiting_decision",
+          "suspect_stalled",
+          "terminal"
+        ],
+        "stalled_reason_codes": [
+          "no_live_process",
+          "heartbeat_stale",
+          "orphan_handle",
+          "handle_unclosed"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_session_liveness",
+          "src/frago/server/routes/workbench.py#list_workbench_sessions",
+          "src/frago/server/routes/employees.py#list_employee_sessions"
+        ],
+        "description": "依附于 AgentSessionProcess（+R）的反刚性实时运行活性分层态（~R，PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）：后端唯一权威投影 active_running / awaiting_decision / suspect_stalled / terminal 与 is_placeholder_handle，同步下发至工作台顶层数组、员工会话列表与员工 work_summary。"
+      },
+      {
+        "class_id": "SessionIndexHealthState",
+        "pillar": "3. 记忆与召回",
+        "rigidity": "~R",
+        "bearer_type": "MachineRuntimeConfig",
+        "allowed_values": [
+          "healthy",
+          "lagging",
+          "stalled",
+          "syncing"
+        ],
+        "watermark_fields": [
+          "server_boot_id",
+          "sync_rev"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_session_index_health",
+          "src/frago/server/services/sync_service.py#SyncService",
+          "src/frago/server/routes/workbench.py#get_workbench_index_health"
+        ],
+        "description": "依附于 MachineRuntimeConfig（+R）的反刚性会话索引同步健康投影态（~R，PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）：携带单调水标 (server_boot_id, sync_rev)、滞后秒数、缺席会话估算、员工账本游标滞后与停滞总数，支持单飞增量重同步与 WS 事件推送。"
+      },
+      {
+        "class_id": "ProxyPathAdvisoryState",
+        "pillar": "人面与跨层底座",
+        "rigidity": "~R",
+        "bearer_type": "ApiProfile",
+        "allowed_values": [
+          "ok",
+          "expiring_soon",
+          "expired",
+          "check_degraded"
+        ],
+        "severity_values": [
+          "none",
+          "advisory",
+          "urgent",
+          "expired"
+        ],
+        "watermark_fields": [
+          "server_boot_id",
+          "advisory_rev"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_proxy_path_advisory",
+          "src/frago/server/services/proxy_advisory_service.py",
+          "src/frago/server/routes/settings.py#recheck_proxy_advisory_endpoint"
+        ],
+        "description": "依附于 ApiProfile（+R）的反刚性本地代理路径临期预警态（~R，PM-RELEASE-20261229-TOP2-SECURITY-GATE-1）：按 cutoff_date 动态计算剩余天数并输出闭集 status / severity / reason_code 及脱敏受影响连接清单，附带单调水标 (server_boot_id, advisory_rev) 驱动前端零硬编码渲染与单飞复检。"
+      },
+      {
+        "class_id": "HostResourcePressureState",
+        "pillar": "5. 边界 / 人面与跨层底座",
+        "rigidity": "~R",
+        "bearer_type": "MachineRuntimeConfig",
+        "identity": "composite(machine_fingerprint, 'host_resource_pressure')",
+        "allowed_values": [
+          "L0_normal",
+          "L1_warning",
+          "L2_throttle",
+          "L3_critical"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#HostResourcePressureLevel",
+          "src/frago/ontology/projectors.py#project_host_resource_boundary",
+          "src/frago/resource_boundary/pressure_monitor.py#HostPressureStateMachine",
+          "src/frago/session/store.py"
+        ],
+        "description": "依附于 MachineRuntimeConfig（+R）的反刚性宿主机资源压力质量态（~R，通过函数性关系 exhibits_state 挂载，严禁内嵌至 MachineRuntimeConfig 静态配置）：L0_normal 常态、L1_warning 警戒（自身内存 50%-60% 或整机预警）、L2_throttle 降温（自身内存 60%-75% 软边界）、L3_critical 临界自保（自身 >= 75% 或整机临界压力）。"
+      },
+      {
+        "class_id": "KernelStartupReadinessState",
+        "pillar": "底座与边界",
+        "rigidity": "~R",
+        "bearer_type": "AgentKernel",
+        "identity": "composite(kernel_id, machine_fingerprint, cwd_hash, 'startup_readiness')",
+        "mutability": "lifecycle_bound",
+        "allowed_values": [
+          "ready",
+          "needs_auto_prepare",
+          "blocked_human_action",
+          "kernel_missing",
+          "probe_error"
+        ],
+        "prerequisite_kinds": [
+          "binary_installed",
+          "onboarding_completed",
+          "workspace_trusted",
+          "permission_mode_bypassed",
+          "update_modal_suppressed",
+          "api_key_approved",
+          "runtime_notice_suppressed",
+          "auth_or_profile_ready"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#KERNEL_STARTUP_READINESS_STATES",
+          "src/frago/ontology/projectors.py#project_kernel_startup_readiness_dict",
+          "src/frago/agent_driver/driver.py",
+          "src/frago/agent_driver/startup_readiness.py#prepare_kernel_startup_readiness",
+          "src/frago/init/doctor.py"
+        ],
+        "description": "受管 AgentKernel 在特定本机环境与工作目录下的启动前置就绪质量态（ready / needs_auto_prepare / blocked_human_action / kernel_missing / probe_error），承载 8 项受控前置条件核验快照并直出至 frago doctor 与 /api/init/diagnostics，严禁将环境依赖字段塞入刚性 AgentKernel 或私设旁路状态文件。"
       }
     ],
     "Occurrent.Process": [
@@ -1562,6 +1937,7 @@
         "current_code_locations": [
           "src/frago/session/async_dispatch.py",
           "src/frago/cli/session_commands.py",
+          "src/frago/server/services/dispatch_runtime_service.py",
           "src/frago/server/services/workbench_queue.py",
           "src/frago/server/services/workbench_queue_patrol_service.py",
           "src/frago/server/services/callback_inbox_dispatcher.py"
@@ -1574,6 +1950,7 @@
         "rigidity": "+R",
         "temporality": "interval",
         "states": [
+          "queued",
           "running",
           "awaiting_child_decision",
           "awaiting_callback_delivery",
@@ -1665,6 +2042,7 @@
         "current_code_locations": [
           "src/frago/ontology/projectors.py#project_dispatch_run_dict",
           "src/frago/session/async_dispatch.py#AsyncDispatchJob",
+          "src/frago/server/services/dispatch_runtime_service.py",
           "src/frago/server/routes/workbench.py"
         ],
         "description": "一次会话内派遣动作（同岗分身 clone / 跨岗员工 employee / 后台执行器 worker / 常驻发送 drive_send）从发起落盘、认领真实目标会话编号、执行与阻塞演化到回传送达或终态收口的完整过程（+R），以派发单号 job_id 为全局稳定唯一身份，与 CallbackDeliveryProcess 共享物理账本（~/.frago/sessions/async_dispatches/<job_id>.json，零影子文件）。通过 exhibits_state 挂载 DispatchRunState 驱动会话过程流派遣卡片与「运行中 = 尚未回传」子会话清单；向外部投影严格遵循白名单并硬性禁止透传 env_list 等敏感凭据字段。"
@@ -1771,7 +2149,8 @@
         ],
         "current_code_locations": [
           "src/frago/recipes/background.py",
-          "src/frago/cli/daemon_commands.py"
+          "src/frago/cli/daemon_commands.py",
+          "src/frago/server/services/ingestion/feishu_pool.py"
         ],
         "description": "声明了 daemon: true 的常驻守护配方过程（frago daemon），按 restart_policy 自动拉起与纳管。"
       },
@@ -1986,12 +2365,22 @@
           "UserPromptSubmit",
           "PreToolUse",
           "PostToolUse",
-          "Stop"
+          "Stop",
+          "security_gate_denied"
+        ],
+        "guard_block_categories": [
+          "secret_leak_guard",
+          "high_risk_fail_closed",
+          "engine_unavailable_fail_closed",
+          "policy_deny"
         ],
         "current_code_locations": [
-          "src/frago/cli/agy_hook.py"
+          "src/frago/cli/agy_hook.py",
+          "src/frago/ontology/projectors.py#project_record_guard_block",
+          "src/frago/session/adapters/agy_records.py",
+          "src/frago/session/adapters/claude_code_records.py"
         ],
-        "description": "Agent 生命周期中触发会话伴侣（frago-core）介入的瞬时事件。"
+        "description": "Agent 生命周期中触发会话伴侣（frago-core）介入的瞬时事件；security_gate_denied 经 RecordGuardBlockProjection 投影至 UnifiedRecord.payload.guard_block，严禁在拦截正文透传原始命令行入参，secret_leak_guard 强制 raw_available=false 且 /raw 接口返回 HTTP 403。"
       },
       {
         "class_id": "SessionStepEvent",
@@ -2113,10 +2502,11 @@
         "current_code_locations": [
           "~/.frago/hook/builtin-rules.json",
           "~/.frago/hook-rules.json",
-          "src/frago/resources/hook/",
-          "src/frago/cli/hook_rules_commands.py"
+          "src/frago/resources/hook/builtin-rules.json",
+          "src/frago/cli/hook_rules_commands.py",
+          "src/frago/cli/agy_hook.py"
         ],
-        "description": "按事件与条件匹配向 Agent 上下文精准注入 book 速记的静态规则。"
+        "description": "按事件与条件匹配向 Agent 上下文精准注入 book 速记与安全硬拦截的静态规则（含随包 builtin-bash-secret-env-dump-deny 防凭据倾倒硬护栏及 agy_hook 分层 fail-closed 降级语义：引擎不可用时阻断高风险写/执行/外发工具，放行纯只读排障工具）。"
       },
       {
         "class_id": "StopGatePolicy",
@@ -2157,9 +2547,11 @@
           "refuse"
         ],
         "current_code_locations": [
-          "src/frago/team/state.py#RULES_LINE"
+          "src/frago/team/state.py#RULES_LINE",
+          "src/frago/security/redaction.py#redact_records_for_relay",
+          "src/frago/team/sync.py#_push_records"
         ],
-        "description": "远程协助（frago assist / frago team）三档安全策略：只读请求（do/ask，默认 do）、改动请求（do/ask/refuse，手把手远程协助默认 do 并可随时降级或一键断开）、红线请求（泄露秘密/不可逆删除/绕过宪法 → 绝对拒绝）。"
+        "description": "远程协助（frago assist / frago team）三档安全策略：只读请求（do/ask，默认 do）、改动请求（do/ask/refuse，手把手远程协助默认 do 并可随时降级或一键断开）、红线请求（泄露秘密/不可逆删除/绕过宪法 → 绝对拒绝）；外推至中继的会话记录必须经共享脱敏模块 src/frago/security/redaction.py 强制净化后方可出机。"
       },
       {
         "class_id": "SyncConflictPolicy",
@@ -2553,6 +2945,136 @@
           "src/frago/whisper/state.py#WhisperSecurityPolicy"
         ],
         "description": "好友（frago friends / 兼容别名 frago whisper）低权安全治理策略（+R）：默认不绑定自动触发会话，由主人手动采纳转交；绑定答疑会话时只读请求默认 allow、本机改动默认 deny（界面仅开放 deny | ask，兼容读取历史 allow 并强制警示切回 deny）；涉密/不可逆删除/绕过规则或宪法硬红线无条件拒绝，严禁被消息正文覆写。"
+      },
+      {
+        "class_id": "HostResourceBoundaryPolicy",
+        "pillar": "5. 边界 / 人面与跨层底座",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "governs": [
+          "DispatchRunProcess",
+          "AgentSessionProcess",
+          "BrowserTabGroup",
+          "SupervisedDaemonProcess"
+        ],
+        "defaults": {
+          "soft_memory_ratio": 0.6,
+          "l1_enter_ratio": 0.5,
+          "l1_exit_ratio": 0.45,
+          "l2_enter_ratio": 0.6,
+          "l2_exit_ratio": 0.52,
+          "l3_enter_ratio": 0.75,
+          "l3_exit_ratio": 0.6,
+          "sample_interval_s": 5.0,
+          "escalation_consecutive_samples": 2,
+          "deescalation_consecutive_samples": 6,
+          "l3_deescalation_consecutive_samples": 9,
+          "host_swap_warning_ratio": 0.8,
+          "host_free_warning_ratio": 0.2,
+          "host_swap_critical_ratio": 0.9,
+          "host_free_critical_ratio": 0.1,
+          "l0_concurrency_formula": "max(3, floor(total_memory_gib / 4))",
+          "l1_p2_concurrency_ratio": 0.5,
+          "cft_l2_idle_sleep_secs": 180.0,
+          "cft_l3_idle_sleep_secs": 0.0,
+          "include_managed_cft_in_self_memory": true,
+          "exclude_attached_daily_browser": true,
+          "idle_reclaim_cooling_secs": {
+            "L0_normal": {
+              "normal": 1800.0,
+              "worker": 300.0,
+              "grace": 120.0
+            },
+            "L1_warning": {
+              "normal": 300.0,
+              "worker": 60.0,
+              "grace": 60.0
+            },
+            "L2_throttle": {
+              "normal": 30.0,
+              "worker": 30.0,
+              "grace": 30.0
+            },
+            "L3_critical": {
+              "normal": 15.0,
+              "worker": 15.0,
+              "grace": 15.0
+            }
+          },
+          "priority_levels": [
+            "P0",
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "exempt_priorities": [
+            "P0",
+            "P1"
+          ],
+          "controlled_priorities": [
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "macos_memory_metric": "phys_footprint",
+          "linux_memory_metric": "pss_plus_private_swap",
+          "windows_memory_metric": "private_working_set",
+          "excluded_external_tools": [
+            "cargo",
+            "rustc",
+            "tsc",
+            "vite",
+            "docker",
+            "orbstack",
+            "ffmpeg",
+            "blender",
+            "ollama"
+          ]
+        },
+        "current_code_locations": [
+          "src/frago/ontology/frago.json",
+          "src/frago/ontology/runtime.py#HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS",
+          "src/frago/ontology/projectors.py#project_host_resource_boundary",
+          "src/frago/resource_boundary/memory_meter.py",
+          "src/frago/resource_boundary/pressure_monitor.py",
+          "src/frago/resource_boundary/admission.py",
+          "src/frago/resource_boundary/browser_sleep.py",
+          "src/frago/server/services/harness_lifecycle_coordinator.py",
+          "src/frago/browser/extension/lifecycle.py"
+        ],
+        "description": "宿主机机器性能边界治理策略规范体（+R，PM-RELEASE-20261229-RESOURCE-BOUNDARY-P1P2-1）：通过既有 governed_by 关系统一治理 DispatchRunProcess、AgentSessionProcess、BrowserTabGroup 与 SupervisedDaemonProcess。锁定 Frago 自身内存 60% 软上限（macOS 按 phys_footprint 口径并严格按血缘截断剔除外部编译链/容器/软件）、专属 Chrome for Testing 计入自身内存且 L2 闲置超 3 分钟休眠（附着用户日常浏览器绝对排除）、整机压力预警（交换区 >= 80% 或空余率 <= 20%）叠加 L1 轻度排队、L0 常态并发软上限 max(3, floor(物理内存 GiB / 4))、L0-L3 迟滞防抖阈值、P0（人类直连与通道入口）与 P1（已完工异步回执）绝对豁免、P2-P4 后台扇出受控入队与压力联动无损回收冷却时长，并死守任何压力档位永不强杀忙碌会话红线。"
+      },
+      {
+        "class_id": "KernelStartupPolicy",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "policy_version": "1.0.0",
+        "standard_instances": [
+          "norm:kernel_startup:default_v1"
+        ],
+        "remediation_tiers": [
+          "source_env_or_flag",
+          "idempotent_config_seed",
+          "pre_ready_modal_dismiss",
+          "fail_fast_human_required"
+        ],
+        "invariants": [
+          "遥测零自动勾选：严禁开启或勾选任何受管内核的遥测或交互数据采集选项。",
+          "凭据零伪造：严禁伪造、猜测或跨账号复用登录态或 OAuth Token。",
+          "既有用户配置零覆写：已有合法 colorScheme、model、trustedWorkspaces、hooks 等用户键一字节不动，先读后判仅补缺。",
+          "启动前准备路径零外部网络请求：严禁在启动关键路径发起联网升级检查或外部请求。",
+          "Tier C 严禁对多步向导模拟方向键、Tab 或 Enter，仅限单键无副作用良性弹窗且受单次启动最大触发次数上限约束。"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#KERNEL_STARTUP_REMEDIATION_TIERS",
+          "src/frago/ontology/runtime.py#build_prepare_kernel_startup_readiness_contract",
+          "src/frago/ontology/runtime.py#build_diagnose_harness_startup_block_contract",
+          "src/frago/agent_driver/startup_readiness.py#diagnose_harness_startup_block",
+          "src/frago/agent_driver/tmux_session.py"
+        ],
+        "description": "受管内核启动就绪治理策略规范体（+R）：划定四档消解阶梯（Tier A source_env_or_flag 会话级源头静音、Tier B idempotent_config_seed 幂等补缺、Tier C pre_ready_modal_dismiss 就绪前良性弹窗单键兜底、Tier D fail_fast_human_required 秒级中断交人）及五条不可逾越的治理红线。"
       }
     ],
     "NormativeEntity.Contract": [
@@ -3674,14 +4196,15 @@
       },
       "contract": {
         "preconditions": [
-          "Target AgentHarness MUST NOT be in 'protected' state.",
+          "Target AgentHarness MUST NOT be in 'protected' state or actively busy (even under L2_throttle / L3_critical pressure).",
           "strategy MUST be one of {'pool_evict', 'named_kill', 'borrowed_quit'}."
         ],
         "postconditions": [
           "Target AgentHarness is safely released according to strategy with zero orphan resource leakage."
         ],
         "invariants": [
-          "Borrowed harness NEVER executes kill-session; batch kill-server is globally prohibited."
+          "Borrowed harness NEVER executes kill-session; batch kill-server is globally prohibited.",
+          "Host resource pressure (L0-L3) ONLY tightens idle cooling thresholds and NEVER weakens the six safety guards or kills busy sessions."
         ],
         "side_effects": {
           "mutates": [
@@ -3783,11 +4306,13 @@
           "Caller MUST inject prior_inbox_state read from persisted store; it MUST match from_state and not be terminal."
         ],
         "postconditions": [
-          "PendingDecisionProcess exhibits DecisionInboxState == to_state."
+          "PendingDecisionProcess exhibits DecisionInboxState == to_state.",
+          "HumanDecisionReceipt is produced ONLY when actor_principal == HumanPrincipal and action_verb in {'resolve', 'reject'}; system countdown auto-select (PrimarySchedulerRole) NEVER issues HumanDecisionReceipt."
         ],
         "invariants": [
           "Terminal states (resolved, rejected, expired, superseded) NEVER transition to another state.",
-          "Undo is ONLY permitted on reversible pending <-> snoozed transitions, NEVER on committed terminal states."
+          "Undo is ONLY permitted on reversible pending <-> snoozed transitions, NEVER on committed terminal states.",
+          "PrimarySchedulerRole auto_select_countdown NEVER impersonates HumanPrincipal or generates HumanDecisionReceipt."
         ],
         "side_effects": {
           "mutates": [
@@ -3891,7 +4416,9 @@
         ],
         "invariants": [
           "All five kernels (claude, codex, opencode, agy, coreagent) converge on this single contract; coreagent NEVER silently bypasses workbench-queue.json into an isolated in-memory drop queue.",
-          "Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox."
+          "Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox.",
+          "Cross-process inject guard (workbench-inject.lock) MUST release immediately once message submission/landing is confirmed (on_submitted), NEVER held across the full 180s synchronous turn wait.",
+          "When synchronous waiting times out or raises after the message has already landed on disk, cache invalidation, runtime state advancement, and real-time session_updated/decision_inbox_update broadcasts MUST NOT be skipped."
         ],
         "side_effects": {
           "mutates": [
@@ -4056,6 +4583,7 @@
           "Under the same server_boot_id, authoritative watermarks (queue_rev, inbox_rev, dispatch_rev, turn_seq, abort_epoch) NEVER regress.",
           "Returned queue slice NEVER contains <frago-async-callback payloads and returned inbox slice NEVER mixes human Next Task entries.",
           "Returned dispatches slice strictly enforces the DispatchRunProjection whitelist and NEVER exposes env_list or credential fields.",
+          "Active dispatch lookup MUST resolve via O(active_count) incremental active dispatch index when fresh, avoiding full historical directory scans.",
           "Action is strictly read-only with zero side effects."
         ],
         "side_effects": {
@@ -4694,6 +5222,471 @@
         "side_effects": {
           "mutates": [
             "ServerlessGistChannel"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "reconcile_placeholder_handle",
+      "lifecycle_status": "active",
+      "parameters": [
+        "handle_id",
+        "canonical_session_id"
+      ],
+      "signature": {
+        "initiator_domain": "AgentKernel | PrimarySchedulerRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "handle_id": "str",
+          "canonical_session_id": "str"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "handle_id and canonical_session_id MUST be non-empty and distinct."
+        ],
+        "postconditions": [
+          "Placeholder handle metadata (origin, employee_id, parent_session_id) is migrated to canonical_session_id and old handle transitions to cancelled (superseded_by_canonical)."
+        ],
+        "invariants": [
+          "Old placeholder handle MUST enter terminal cancelled state and NEVER overwrite an already-terminal canonical session."
+        ],
+        "side_effects": {
+          "mutates": [
+            "AgentSessionProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "sync_session_index",
+      "lifecycle_status": "active",
+      "parameters": [
+        "mode"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "MachineRuntimeConfig",
+        "input_types": {
+          "mode": "str"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "mode MUST be 'incremental' or 'full'."
+        ],
+        "postconditions": [
+          "Persists incremental sync watermarks, advances sync_rev, broadcasts DATA_SESSION_INDEX_HEALTH_UPDATED, and returns SessionIndexHealthProjection."
+        ],
+        "invariants": [
+          "Single-flight mutual exclusion prevents concurrent scan storms and never blocks read-only session listing."
+        ],
+        "side_effects": {
+          "mutates": [
+            "MachineRuntimeConfig"
+          ],
+          "emits": [
+            "TelemetryEvent"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "reconcile_stalled_sessions",
+      "lifecycle_status": "active",
+      "parameters": [
+        "apply"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "apply": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "apply MUST be a bool; apply=True performs automatic DB snapshot backup before modifying any row."
+        ],
+        "postconditions": [
+          "Converges stalled sessions across 3 precise tiers (bound placeholder, >24h empty unclaimed handle, >24h dead session with transcript-derived terminal state)."
+        ],
+        "invariants": [
+          "Physically live sessions (active tmux / running coreagent / live dispatch target) are 100% exempt from closure."
+        ],
+        "side_effects": {
+          "mutates": [
+            "AgentSessionProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "recheck_proxy_path_advisory",
+      "lifecycle_status": "active",
+      "parameters": [
+        "force_refresh"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel",
+        "target_range": "ApiProfile",
+        "input_types": {
+          "force_refresh": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "Single-flight recheck lock prevents concurrent duplicate probes."
+        ],
+        "postconditions": [
+          "Returns ProxyPathAdvisoryProjection with monotonically incremented advisory_rev and broadcasts DATA_PROXY_ADVISORY_UPDATED."
+        ],
+        "invariants": [
+          "Probe is strictly read-only and NEVER transmits real API keys or writes profile credentials; host_masked NEVER contains local absolute paths or secrets."
+        ],
+        "side_effects": {
+          "mutates": [
+            "ApiProfile"
+          ],
+          "emits": [
+            "TelemetryEvent"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "adopt_orphan_dispatch_watcher",
+      "lifecycle_status": "active",
+      "parameters": [
+        "job_id",
+        "new_owner_boot_id",
+        "prior_job_status",
+        "prior_delivery_state",
+        "reason"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | AgentKernel",
+        "target_range": "CallbackDeliveryProcess",
+        "input_types": {
+          "job_id": "str",
+          "new_owner_boot_id": "str",
+          "prior_job_status": "str",
+          "prior_delivery_state": "str",
+          "reason": "str"
+        },
+        "return_type": "dict[str, Any]",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "job_id MUST be a non-empty string.",
+          "new_owner_boot_id MUST be a non-empty string.",
+          "prior_delivery_state MUST NOT be 'delivered' and prior_job_status MUST NOT be in {'completed', 'failed', 'superseded', 'cancelled'}."
+        ],
+        "postconditions": [
+          "Job transitions watcher_ownership to 'server_adopted', persists owner_boot_id=new_owner_boot_id and adopted_at timestamp without destroying queued callback payloads."
+        ],
+        "invariants": [
+          "Server adoption NEVER downgrades a delivered job or discards exit_code == 0 callback results."
+        ],
+        "side_effects": {
+          "mutates": [
+            "CallbackDeliveryProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "validate_worker_resume_target_boundary",
+      "lifecycle_status": "active",
+      "parameters": [
+        "target_session_id",
+        "target_employee_id",
+        "mode",
+        "allow_override"
+      ],
+      "signature": {
+        "initiator_domain": "DomainEmployeeRole | PrimarySchedulerRole | HumanPrincipal",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "target_session_id": "str",
+          "target_employee_id": "str | None",
+          "mode": "str",
+          "allow_override": "bool"
+        },
+        "return_type": "dict[str, Any]",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "target_session_id MUST be a non-empty string.",
+          "When allow_override is False and target_employee_id is non-empty, worker/resume targeting an employee-owned session MUST be rejected before creating any disp-* job or spawning any watcher."
+        ],
+        "postconditions": [
+          "Returns boundary validation status dict with target_session_id and allowed flag."
+        ],
+        "invariants": [
+          "Employee-owned sessions are NEVER silently hijacked by generic worker/resume channels."
+        ],
+        "side_effects": {
+          "mutates": []
+        }
+      }
+    },
+    {
+      "action_id": "admit_or_queue_dispatch",
+      "lifecycle_status": "active",
+      "parameters": [
+        "priority",
+        "pressure_state",
+        "active_background_count",
+        "concurrency_limit",
+        "reuses_idle_resident"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | DomainEmployeeRole",
+        "target_range": "DispatchRunProcess",
+        "input_types": {
+          "priority": "str",
+          "pressure_state": "str",
+          "active_background_count": "int",
+          "concurrency_limit": "int",
+          "reuses_idle_resident": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "priority MUST be in {'P0', 'P1', 'P2', 'P3', 'P4'}.",
+          "pressure_state MUST be in {'L0_normal', 'L1_warning', 'L2_throttle', 'L3_critical'}.",
+          "active_background_count >= 0 and concurrency_limit >= 1."
+        ],
+        "postconditions": [
+          "Returns a dict with decision in {'admit', 'queue'} and deterministic reason.",
+          "P0 (human/channel direct) and P1 (completed async callback delivery) MUST ALWAYS receive decision == 'admit'."
+        ],
+        "invariants": [
+          "P0 and P1 are NEVER blocked or queued under any HostResourcePressureState (L0-L3).",
+          "Queue wait duration is strictly excluded from execution timeout."
+        ],
+        "side_effects": {
+          "mutates": [
+            "DispatchRunProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "dequeue_dispatch_run",
+      "lifecycle_status": "active",
+      "parameters": [
+        "job_id",
+        "priority",
+        "prior_state",
+        "pressure_state",
+        "active_background_count"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole",
+        "target_range": "DispatchRunProcess",
+        "input_types": {
+          "job_id": "str",
+          "priority": "str",
+          "prior_state": "str",
+          "pressure_state": "str",
+          "active_background_count": "int"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "job_id MUST be non-empty and prior_state MUST equal 'queued'.",
+          "priority MUST be in {'P2', 'P3', 'P4'}.",
+          "pressure_state MUST NOT equal 'L3_critical' (all background dequeue frozen at L3).",
+          "Under L2_throttle, dequeue is only permitted for anti-starvation serial floor when active_background_count == 0."
+        ],
+        "postconditions": [
+          "DispatchRunProcess transitions from 'queued' to 'running' and records dequeue timestamp."
+        ],
+        "invariants": [
+          "Dequeue ordering strictly obeys P2 > P3 > P4 then FIFO within each priority."
+        ],
+        "side_effects": {
+          "mutates": [
+            "DispatchRunProcess"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "sleep_idle_managed_browser",
+      "lifecycle_status": "active",
+      "parameters": [
+        "profile_dir",
+        "is_managed_cft",
+        "pressure_state",
+        "idle_secs",
+        "active_call_count"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole",
+        "target_range": "BrowserTabGroup",
+        "input_types": {
+          "profile_dir": "str",
+          "is_managed_cft": "bool",
+          "pressure_state": "str",
+          "idle_secs": "float",
+          "active_call_count": "int"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "is_managed_cft MUST be True (user daily browsers attached via system profile are strictly forbidden from sleeping).",
+          "active_call_count MUST equal 0 (NEVER sleep a browser with in-flight calls).",
+          "pressure_state MUST be in {'L2_throttle', 'L3_critical'}.",
+          "Under L2_throttle, idle_secs MUST be >= 180.0 seconds (3 minutes)."
+        ],
+        "postconditions": [
+          "Managed Chrome for Testing process is gracefully terminated and profile singleton locks cleaned so next browser demand relaunches cleanly."
+        ],
+        "invariants": [
+          "User daily Chrome/Edge/Brave/Vivaldi browsers are NEVER included in Frago self-memory or slept."
+        ],
+        "side_effects": {
+          "mutates": [
+            "BrowserTabGroup"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "prepare_kernel_startup_readiness",
+      "lifecycle_status": "active",
+      "parameters": [
+        "agent_kernel_id",
+        "cwd",
+        "delivery_surface",
+        "allow_config_seed",
+        "policy_version"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | SubtaskWorkerRole | HumanPrincipal",
+        "target_range": "AgentHarness",
+        "input_types": {
+          "agent_kernel_id": "str",
+          "cwd": "str",
+          "delivery_surface": "str",
+          "allow_config_seed": "bool",
+          "policy_version": "str"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError",
+          "PostconditionViolationError",
+          "InvariantViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "agent_kernel_id MUST belong to active AgentKernel closed set.",
+          "delivery_surface MUST belong to DeliverySurfaceState.allowed_values.",
+          "policy_version MUST match KernelStartupPolicy.policy_version ('1.0.0')."
+        ],
+        "postconditions": [
+          "Returns KernelStartupReadinessState snapshot dict whose status belongs to KernelStartupReadinessState.allowed_values and carries zero secrets or telemetry opt-in."
+        ],
+        "invariants": [
+          "Strict adherence to KernelStartupPolicy: zero telemetry auto opt-in, zero credential forgery, zero overwrite of existing user keys, zero external network calls."
+        ],
+        "side_effects": {
+          "mutates": [
+            "AgentHarness"
+          ],
+          "produces": [
+            "KernelStartupReadinessState"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "diagnose_harness_startup_block",
+      "lifecycle_status": "active",
+      "parameters": [
+        "agent_kernel_id",
+        "delivery_surface",
+        "pane_tail",
+        "exit_code",
+        "explicit_reason_code"
+      ],
+      "signature": {
+        "initiator_domain": "AgentHarness",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "agent_kernel_id": "str",
+          "delivery_surface": "str",
+          "pane_tail": "str",
+          "exit_code": "int | None",
+          "explicit_reason_code": "str | None"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError",
+          "PostconditionViolationError",
+          "InvariantViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "agent_kernel_id MUST belong to AgentKernel.allowed_values.",
+          "delivery_surface MUST belong to DeliverySurfaceState.allowed_values.",
+          "If explicit_reason_code is provided, it MUST belong to SessionLaunchStage.failure_reason_codes."
+        ],
+        "postconditions": [
+          "Output reason_code MUST belong to SessionLaunchStage.failure_reason_codes.",
+          "Output notice MUST be non-empty, surface-adapted, and free of raw internal paths, exception class names, or '服务启动异常'."
+        ],
+        "invariants": [
+          "Diagnosis is pure, side-effect-free, and strictly sourced from SessionLaunchStage."
+        ],
+        "side_effects": {
+          "mutates": [
+            "AgentSessionProcess"
           ]
         }
       }

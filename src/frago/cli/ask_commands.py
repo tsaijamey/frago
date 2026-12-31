@@ -328,6 +328,74 @@ def _parse_single_option(
     }
 
 
+def parse_allowed_operators(
+    raw_values: tuple[str, ...] | list[str],
+    *,
+    on_error: Any,
+) -> tuple[list[str], list[str]]:
+    """解析并校验 ``--allowed-operator`` / ``--assignee`` 参数。
+
+    支持三种输入形态：
+    - 原始用户 ID（如 ``"ou_xxx"``）
+    - ``"ID|显示名"``（如 ``"ou_xxx|汪婷"``）
+    - ``"@sender"`` 或 ``"@sender|发起人"``（大小写不敏感，规范为 ``"@sender"``）
+
+    返回 ``(allowed_operators, allowed_operator_labels)``；仅当至少有一项提供非空显示名时
+    ``allowed_operator_labels`` 才非空（与 ``allowed_operators`` 按位置对齐，未写显示名者回落用其 ID）。
+    """
+    operators: list[str] = []
+    raw_labels: list[str] = []
+    seen_ids: set[str] = set()
+    has_any_label = False
+
+    for idx, raw_val in enumerate(raw_values, start=1):
+        text = str(raw_val or "").strip()
+        if not text:
+            on_error(
+                f'第 {idx} 个 --allowed-operator / --assignee 不能为空。'
+                f'格式必须为 "ID"、"ID|显示名" 或 "@sender"（例如 "ou_xxx|汪婷"、"@sender|发起人"）。'
+            )
+        if "|" in text:
+            parts = [p.strip() for p in text.split("|")]
+            if len(parts) > 2:
+                on_error(
+                    f'第 {idx} 个 --allowed-operator / --assignee 格式错误（收到 {raw_val!r}）。'
+                    f'格式必须为 "ID" 或 "ID|显示名"（最多包含 1 个竖线分隔符）。'
+                )
+            op_id, label = parts[0], parts[1]
+        else:
+            op_id, label = text, ""
+
+        if not op_id:
+            on_error(
+                f'第 {idx} 个 --allowed-operator / --assignee 缺少用户 ID（收到 {raw_val!r}）。'
+                f'格式必须为 "ID"、"ID|显示名" 或 "@sender"（例如 "ou_xxx|汪婷"）。'
+            )
+        if any(ch.isspace() for ch in op_id):
+            on_error(
+                f'第 {idx} 个 --allowed-operator / --assignee 的用户 ID {op_id!r} 不能包含空白字符。'
+                f'格式必须为 "ID"、"ID|显示名" 或 "@sender"。'
+            )
+
+        norm_id = "@sender" if op_id.lower() == "@sender" else op_id
+        if norm_id in seen_ids:
+            on_error(
+                f"指定的决策人 ID {norm_id!r} 重复出现；每个 --allowed-operator / --assignee 的 ID 必须唯一。"
+            )
+        seen_ids.add(norm_id)
+        operators.append(norm_id)
+        if label:
+            has_any_label = True
+        raw_labels.append(label)
+
+    labels = (
+        [lbl or op for op, lbl in zip(operators, raw_labels, strict=True)]
+        if has_any_label
+        else []
+    )
+    return operators, labels
+
+
 def validate_and_build_component(
     *,
     component_type: str,
@@ -342,6 +410,10 @@ def validate_and_build_component(
     from_teammate: bool,
     request: str | None,
     changes: str | None,
+    allowed_operators: tuple[str, ...] = (),
+    require_all: bool = False,
+    auto_select_after: int | None = None,
+    no_auto_select: bool = False,
 ) -> dict[str, Any]:
     """按组件类型校验所有输入参数，生成前端 UI 交互组件所需的结构化数据。"""
     _check_unattended_ask_guard()
@@ -458,6 +530,42 @@ def validate_and_build_component(
     clean_draft = draft.rstrip("\n") if isinstance(draft, str) else None
     clean_request = request.strip() if from_teammate and isinstance(request, str) and request.strip() else None
     clean_changes = changes.strip() if from_teammate and isinstance(changes, str) and changes.strip() else None
+    parsed_allowed_ops, parsed_allowed_labels = parse_allowed_operators(
+        allowed_operators,
+        on_error=lambda msg: _raise_for_component(component_type, msg),
+    )
+    if require_all and not parsed_allowed_ops:
+        _raise_for_component(
+            component_type,
+            "--require-all / --countersign（全员会签模式）必须同时通过 --assignee / --allowed-operator 指定至少 1 位决策人"
+            '（例如 --assignee "ou_xxx|汪婷" --assignee "ou_yyy|纪宏伟" --require-all）。',
+        )
+
+    # ── 校验可见倒计时自动选参数（严守本体 auto_select_policy 与双层安全门禁） ──
+    if auto_select_after is not None and no_auto_select:
+        _raise_for_component(
+            component_type,
+            "--auto-select-after 与 --no-auto-select 互斥，不能同时传入。",
+        )
+    if auto_select_after is not None:
+        from frago.decision_inbox.service import (
+            InvalidDecisionTransitionError,
+            validate_auto_select_request,
+        )
+
+        rec_key_single = next(
+            (o["key"] for o in parsed_options if o.get("recommended")), None
+        )
+        try:
+            validate_auto_select_request(
+                action_type=component_type,
+                options=parsed_options,
+                recommended=rec_key_single,
+                auto_select_after=auto_select_after,
+                from_who="teammate" if from_teammate else None,
+            )
+        except InvalidDecisionTransitionError as exc:
+            _raise_for_component(component_type, str(exc))
 
     data: dict[str, Any] = {
         "type": component_type,
@@ -479,6 +587,16 @@ def validate_and_build_component(
             data["request"] = clean_request
         if clean_changes is not None:
             data["changes"] = clean_changes
+    if parsed_allowed_ops:
+        data["allowed_operators"] = parsed_allowed_ops
+        if parsed_allowed_labels:
+            data["allowed_operator_labels"] = parsed_allowed_labels
+    if require_all:
+        data["require_all"] = True
+    if auto_select_after is not None:
+        data["auto_select_after"] = int(auto_select_after)
+    if no_auto_select:
+        data["auto_select_disabled"] = True
 
     return {
         "frago_ui_component": UI_COMPONENT_MARKER,
@@ -559,6 +677,33 @@ def _common_component_options(func: Any) -> Any:
             default=None,
             help="选填（需配 --from-teammate）：会改本机什么。",
         ),
+        click.option(
+            "--allowed-operator",
+            "--assignee",
+            "allowed_operators_raw",
+            multiple=True,
+            help='选填：指定允许操作此卡片的决策人（可多次传入），格式为 "ID"、"ID|显示名" 或 "@sender"（如 "ou_xxx|汪婷"、"@sender|发起人"）。',
+        ),
+        click.option(
+            "--require-all",
+            "--countersign",
+            "require_all",
+            is_flag=True,
+            default=False,
+            help="选填：启用全员会签模式（须配合 --assignee / --allowed-operator 使用，需全部指定决策人逐一确认后卡片才冻结并汇总回调）。",
+        ),
+        click.option(
+            "--auto-select-after",
+            type=int,
+            default=None,
+            help="选填（仅全可逆 single-choice 且含唯一 --recommended）：可见倒计时自动选秒数（30–3600，建议 180）；含任意不可逆项或结对请求一律拒绝。",
+        ),
+        click.option(
+            "--no-auto-select",
+            is_flag=True,
+            default=False,
+            help="选填：显式豁免全局默认倒计时自动选，强制留待人工拍板（与 --auto-select-after 互斥）。",
+        ),
     ]
     for dec in reversed(decorators):
         func = dec(func)
@@ -586,6 +731,10 @@ def _make_subcommand(component_type: str, short_help: str) -> click.Command:
         from_teammate: bool,
         request: str | None,
         changes: str | None,
+        allowed_operators_raw: tuple[str, ...],
+        require_all: bool,
+        auto_select_after: int | None,
+        no_auto_select: bool,
     ) -> None:
         payload = validate_and_build_component(
             component_type=component_type,
@@ -600,6 +749,10 @@ def _make_subcommand(component_type: str, short_help: str) -> click.Command:
             from_teammate=from_teammate,
             request=request,
             changes=changes,
+            allowed_operators=allowed_operators_raw,
+            require_all=require_all,
+            auto_select_after=auto_select_after,
+            no_auto_select=no_auto_select,
         )
         # 单行紧凑输出，避免 agent 在命令后接 `| tail -N` / `| head -N` 按行截断时把多行 JSON 切碎。
         click.echo(json.dumps(payload, ensure_ascii=False))

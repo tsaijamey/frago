@@ -30,6 +30,7 @@ function nextClientIntentId(prefix: string): string {
 export interface HttpErrorMeta {
   errorKind?: string | null;
   blockReason?: string | null;
+  reasonCode?: string | null;
 }
 
 export function classifyHttpErrorCode(
@@ -41,6 +42,7 @@ export function classifyHttpErrorCode(
   if (status === 409) {
     const errorKind = typeof meta?.errorKind === 'string' ? meta.errorKind.trim() : '';
     const blockReason = typeof meta?.blockReason === 'string' ? meta.blockReason.trim() : '';
+    const reasonCode = typeof meta?.reasonCode === 'string' ? meta.reasonCode.trim() : '';
     if (errorKind === 'busy' || blockReason === 'running') {
       return 'session_busy';
     }
@@ -50,14 +52,46 @@ export function classifyHttpErrorCode(
     if (errorKind === 'submit_unconfirmed') {
       return 'submit_unconfirmed';
     }
-    if (errorKind === 'session_record_missing') {
+    // 优先识别本体细粒度启动阻断 reason_code（兼容 error_kind=startup_auth_or_trust_blocked 附带精准 reason_code 的新契约）
+    if (
+      reasonCode === 'startup_onboarding_required' ||
+      errorKind === 'startup_onboarding_required'
+    ) {
+      return 'startup_onboarding_required';
+    }
+    if (reasonCode === 'startup_modal_blocked' || errorKind === 'startup_modal_blocked') {
+      return 'startup_modal_blocked';
+    }
+    if (
+      reasonCode === 'startup_single_writer_locked' ||
+      errorKind === 'startup_single_writer_locked'
+    ) {
+      return 'startup_single_writer_locked';
+    }
+    if (
+      reasonCode === 'startup_quota_or_billing_blocked' ||
+      errorKind === 'startup_quota_or_billing_blocked'
+    ) {
+      return 'startup_quota_or_billing_blocked';
+    }
+    if (errorKind === 'session_record_missing' || reasonCode === 'startup_session_missing') {
       return 'session_record_missing';
     }
-    if (errorKind === 'startup_auth_or_trust_blocked') {
+    if (
+      errorKind === 'startup_auth_or_trust_blocked' ||
+      reasonCode === 'startup_auth_required' ||
+      reasonCode === 'startup_trust_required'
+    ) {
       return 'startup_auth_or_trust_blocked';
     }
-    if (errorKind === 'startup_process_exited') {
+    if (errorKind === 'startup_process_exited' || reasonCode === 'startup_process_exited') {
       return 'startup_process_exited';
+    }
+    if (errorKind === 'startup_not_ready' || reasonCode === 'startup_not_ready') {
+      return 'startup_not_ready';
+    }
+    if (errorKind === 'kernel_unavailable' || reasonCode === 'kernel_unavailable') {
+      return 'kernel_unavailable';
     }
     return 'session_conflict';
   }
@@ -71,19 +105,22 @@ export function classifyHttpErrorCode(
 }
 
 /**
- * 仅提取后端错误响应体的结构化枚举字段（error_kind / block_reason），
+ * 仅提取后端错误响应体的结构化枚举字段（error_kind / block_reason / reason_code），
  * 严守 R3-C5：不读取、不拼接、不向界面透传 errBody.detail。
  */
 async function parseHttpErrorMeta(res: Response): Promise<{
   blockReason: string | null;
   errorKind: string | null;
+  reasonCode: string | null;
 }> {
   let blockReason: string | null = null;
   let errorKind: string | null = null;
+  let reasonCode: string | null = null;
   try {
     const errBody = (await res.json()) as {
       block_reason?: unknown;
       error_kind?: unknown;
+      reason_code?: unknown;
     };
     if (typeof errBody?.block_reason === 'string' && errBody.block_reason.trim()) {
       blockReason = errBody.block_reason.trim();
@@ -91,10 +128,13 @@ async function parseHttpErrorMeta(res: Response): Promise<{
     if (typeof errBody?.error_kind === 'string' && errBody.error_kind.trim()) {
       errorKind = errBody.error_kind.trim();
     }
+    if (typeof errBody?.reason_code === 'string' && errBody.reason_code.trim()) {
+      reasonCode = errBody.reason_code.trim();
+    }
   } catch {
     /* non-JSON error body */
   }
-  return { blockReason, errorKind };
+  return { blockReason, errorKind, reasonCode };
 }
 
 function isAbortError(err: unknown): boolean {
@@ -220,8 +260,12 @@ export async function sendSessionMessage(params: SendCommandParams): Promise<Sen
     );
 
     if (!res.ok) {
-      const { blockReason, errorKind } = await parseHttpErrorMeta(res);
-      const errorCode = classifyHttpErrorCode(res.status, kind, { errorKind, blockReason });
+      const { blockReason, errorKind, reasonCode } = await parseHttpErrorMeta(res);
+      const errorCode = classifyHttpErrorCode(res.status, kind, {
+        errorKind,
+        blockReason,
+        reasonCode,
+      });
       const latest = useSessionLedgerStore.getState();
       const { accepted } = latest.transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
         errorCode,
@@ -494,8 +538,12 @@ export async function interruptSendSessionMessage(params: {
       }
     );
     if (!res.ok) {
-      const { blockReason, errorKind } = await parseHttpErrorMeta(res);
-      const errorCode = classifyHttpErrorCode(res.status, 'outbound', { errorKind, blockReason });
+      const { blockReason, errorKind, reasonCode } = await parseHttpErrorMeta(res);
+      const errorCode = classifyHttpErrorCode(res.status, 'outbound', {
+        errorKind,
+        blockReason,
+        reasonCode,
+      });
       const latest = useSessionLedgerStore.getState();
       const { accepted } = latest.transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
         errorCode,

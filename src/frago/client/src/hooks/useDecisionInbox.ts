@@ -10,6 +10,7 @@ import {
   type DecisionInboxCounts,
   type DecisionInboxItem,
   type DecisionInboxMutationResponse,
+  type DecisionInboxQueryParams,
   type RejectDecisionRequest,
   type ResolveDecisionRequest,
 } from '@/api';
@@ -24,6 +25,8 @@ export interface DecisionInboxFeedback {
 }
 
 export interface UseDecisionInboxOptions {
+  /** 可选查询参数（默认 `{ status: 'all', source: 'all' }` 保持 1.0 全量兼容；2.0 公共区传 `{ scope: 'navigable_sessions', sort: 'oldest_first' }`）。 */
+  query?: DecisionInboxQueryParams;
   onMutated?: (
     item: DecisionInboxItem,
     action: 'resolve' | 'reject' | 'snooze' | 'unsnooze' | 'undo',
@@ -60,6 +63,7 @@ export function useDecisionInbox(options: UseDecisionInboxOptions = {}) {
   const { t } = useTranslation();
   const [items, setItems] = useState<DecisionInboxItem[]>([]);
   const [counts, setCounts] = useState<DecisionInboxCounts>(EMPTY_COUNTS);
+  const [total, setTotal] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -78,12 +82,41 @@ export function useDecisionInbox(options: UseDecisionInboxOptions = {}) {
     };
   }, []);
 
+  const queryScope = options.query?.scope;
+  const querySort = options.query?.sort;
+  const queryStatus = options.query?.status;
+  const querySource = options.query?.source;
+  const queryExcludeSessionId = options.query?.exclude_session_id;
+  const queryLimit = options.query?.limit;
+  const queryWindowDays = options.query?.window_days;
+
   const refresh = useCallback(async () => {
     try {
-      const data = await getDecisionInbox({ status: 'all', source: 'all' });
+      const hasCustomQuery =
+        queryScope !== undefined ||
+        querySort !== undefined ||
+        queryStatus !== undefined ||
+        querySource !== undefined ||
+        queryExcludeSessionId !== undefined ||
+        queryLimit !== undefined ||
+        queryWindowDays !== undefined;
+      const params: DecisionInboxQueryParams = hasCustomQuery
+        ? {
+            ...(queryScope ? { scope: queryScope } : {}),
+            ...(querySort ? { sort: querySort } : {}),
+            ...(queryStatus ? { status: queryStatus } : {}),
+            ...(querySource ? { source: querySource } : {}),
+            ...(queryExcludeSessionId ? { exclude_session_id: queryExcludeSessionId } : {}),
+            ...(queryLimit !== undefined ? { limit: queryLimit } : {}),
+            ...(queryWindowDays !== undefined ? { window_days: queryWindowDays } : {}),
+          }
+        : { status: 'all', source: 'all' };
+      const data = await getDecisionInbox(params);
       if (!mountedRef.current) return;
-      setItems(Array.isArray(data?.items) ? data.items : []);
+      const nextItems = Array.isArray(data?.items) ? data.items : [];
+      setItems(nextItems);
       setCounts(data?.counts ?? EMPTY_COUNTS);
+      setTotal(typeof data?.total === 'number' ? data.total : nextItems.length);
       setError(null);
     } catch (err) {
       if (!mountedRef.current) return;
@@ -93,7 +126,15 @@ export function useDecisionInbox(options: UseDecisionInboxOptions = {}) {
         setLoading(false);
       }
     }
-  }, []);
+  }, [
+    queryScope,
+    querySort,
+    queryStatus,
+    querySource,
+    queryExcludeSessionId,
+    queryLimit,
+    queryWindowDays,
+  ]);
 
   const decisionInboxVersion = useSessionLedgerStore((state) => state.decisionInboxVersion);
   const lastInboxVersionRef = useRef(decisionInboxVersion);
@@ -243,6 +284,7 @@ export function useDecisionInbox(options: UseDecisionInboxOptions = {}) {
   return {
     items,
     counts,
+    total,
     loading,
     mutatingId,
     error,

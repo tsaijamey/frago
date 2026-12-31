@@ -150,6 +150,11 @@ class PrimaryAgentService:
         #   mtime 没变就跳过全量解析——空闲会话（绝大多数时间）不再每 1.5s 重读重解几 MB。
         self._watch_mtime: dict[str, float] = {}
         self._bootstrapping_convs: set[str] = set()
+        # 持久化受监看外部渠道对话集合与增量同步游标（覆盖跨重启及 CallbackInbox 唤醒）。
+        self._watched_channel_convs: set[str] = set()
+        self._channel_watch_sync_ts: int = 0
+        self._channel_watch_last_poll_mono: float = 0.0
+        self._store_watch_sync_enabled: bool = False
         # G3: conv_key → 最近一次调度绑定的路由元数据（agent_kernel / cwd / employee_id / profile_id / fingerprint）
         self._conv_session_meta: dict[str, dict[str, Any]] = {}
         # Phase 7 (token-rotation 改就地 /compact)：正在执行 /compact 的 conv 集合，
@@ -247,6 +252,16 @@ class PrimaryAgentService:
         # 预构造常驻执行器，避免多个 conv worker 首次并发派发时竞争 lazy-init。
         self._get_pa_tmux_runner()
         self._register_decision_channel_hook()
+        # 启动前先从本体 SQLite 回灌持久化出站路由与近期活跃受监看对话，
+        # 确保重启窗口内刚完成的终答与后续异步回传零漏投。
+        hydrated = self._hydrate_channel_routes_from_store()
+        if hydrated:
+            logger.info(
+                "PA startup hydrated %d external channel route(s) (%d watched)",
+                hydrated,
+                len(self._watched_channel_convs),
+            )
+        self._store_watch_sync_enabled = True
         self._queue_consumer_task = asyncio.create_task(self._queue_consumer_loop())
         self._transcript_watch_task = asyncio.create_task(self._transcript_watch_loop())
         # 后台预热最近用过的 conv（串行、不阻塞 server 启动），消首句冷启动。
@@ -297,7 +312,12 @@ class PrimaryAgentService:
             logger.debug("Unregister decision channel delivery hook failed", exc_info=True)
         if self._pa_tmux_runner is not None:
             try:
-                self._pa_tmux_runner.shutdown()
+                from frago.server.services.pa_tmux_runner import _accepts_kwarg
+
+                if _accepts_kwarg(self._pa_tmux_runner.shutdown, "detach_live_tmux"):
+                    self._pa_tmux_runner.shutdown(detach_live_tmux=True)
+                else:
+                    self._pa_tmux_runner.shutdown()
             except Exception:
                 logger.debug("PA tmux runner shutdown error", exc_info=True)
             self._pa_tmux_runner = None
@@ -481,6 +501,29 @@ class PrimaryAgentService:
             if resolved_emp:
                 route_entry["employee_id"] = resolved_emp
             self._conv_route_cache[ck_str] = route_entry
+            if not is_cli_channel:
+                self._watched_channel_convs.add(ck_str)
+                try:
+                    from frago.session.service import (
+                        SessionOntologyService,
+                        can_write_ontology_store,
+                    )
+
+                    session_svc = SessionOntologyService()
+                    if can_write_ontology_store(session_svc):
+                        session_svc.upsert_channel_outbound_route(
+                            ck_str,
+                            channel=str(channel),
+                            reply_context=merged_ctx if isinstance(merged_ctx, dict) else None,
+                            session_id=resolved_sid or None,
+                            employee_id=resolved_emp or None,
+                        )
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "Persist outbound channel route failed on enqueue (conv=%s)",
+                        ck_str,
+                        exc_info=True,
+                    )
 
         await self._message_queue.put(msg)
         logger.debug("Message enqueued: type=%s", msg.get("type", "unknown"))
@@ -629,7 +672,10 @@ class PrimaryAgentService:
                     except Exception:
                         logger.debug("Preheat embed_skills failed for conv=%s", conv_key, exc_info=True)
 
-                self._conv_session_meta[conv_key] = {
+                prev_meta = self._conv_session_meta.get(conv_key) or {}
+                preheat_meta: dict[str, Any] = {
+                    **prev_meta,
+                    "conv_key": conv_key,
                     "agent_kernel": resolved.agent_kernel,
                     "cwd": resolved.cwd,
                     "employee_id": resolved.employee_id,
@@ -637,6 +683,7 @@ class PrimaryAgentService:
                     "fingerprint": resolved.fingerprint,
                     "skills": list(resolved.skills),
                 }
+                self._conv_session_meta[conv_key] = preheat_meta
                 self._bootstrapping_convs.add(conv_key)
 
                 def _on_ready(_key: str, _ck: str = conv_key) -> None:
@@ -738,10 +785,38 @@ class PrimaryAgentService:
         return pa_watcher.watch_poll(self, conv_key, since_mtime)
 
     def _seed_marker(
-        self, conv_key: str | None, *, session_id: str | None = None
+        self,
+        conv_key: str | None,
+        *,
+        session_id: str | None = None,
+        force_anchor_tail: bool = False,
     ) -> None:
         """锚 baseline marker（delegates to watcher）。"""
-        pa_watcher.seed_marker(self, conv_key, session_id=session_id)
+        pa_watcher.seed_marker(
+            self,
+            conv_key,
+            session_id=session_id,
+            force_anchor_tail=force_anchor_tail,
+        )
+
+    def _hydrate_channel_routes_from_store(self) -> int:
+        """启动时从 SQLite channel_conversations 回灌持久化出站路由与受监看对话集。"""
+        return pa_watcher.hydrate_channel_routes_on_startup(self)
+
+    def ensure_conv_watched(
+        self,
+        conv_key: str,
+        *,
+        session_id: str | None = None,
+        clear_mtime: bool = True,
+    ) -> bool:
+        """将外部渠道对话纳入转发器监看集合（供 CallbackInbox 唤醒与跨重启自愈调用）。"""
+        return pa_watcher.ensure_conv_watched(
+            self,
+            conv_key,
+            session_id=session_id,
+            clear_mtime=clear_mtime,
+        )
 
     async def _flush_conv_delivery(
         self,

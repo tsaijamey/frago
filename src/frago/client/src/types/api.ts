@@ -10,7 +10,23 @@ import type {
   EmployeeAvatarResolved,
   EmployeeAvatarSpec,
 } from '@/utils/employeeAvatar';
-import type { EmployeeWorkSummaryProjection } from '@/ontology/runtime';
+import type {
+  EmployeeWorkSummaryProjection,
+  ProxyAdvisoryAffectedConnection,
+  ProxyAdvisoryCheckStatus,
+  ProxyAdvisoryMigrationStepCode,
+  ProxyAdvisoryReasonCode,
+  ProxyAdvisorySeverity,
+  ProxyAdvisoryStatus,
+  ProxyPathAdvisorySnapshot,
+  RecordGuardBlockProjection,
+  SessionIndexHealthReasonCode,
+  SessionIndexHealthSnapshot,
+  SessionIndexHealthStatus,
+  SessionLivenessFields,
+  SessionLivenessTier,
+  StalledReasonCode,
+} from '@/ontology/runtime';
 
 export interface ServerInfo {
   version: string;
@@ -27,6 +43,8 @@ export interface ServerStatus {
   projects_count: number;
   tasks_running: number;
   tab_count: number;
+  session_index_sync?: SessionIndexHealthSnapshot | null;
+  proxy_advisory?: ProxyPathAdvisorySnapshot | null;
 }
 
 export interface RecipeItem {
@@ -1095,6 +1113,7 @@ export interface ModelRankingsResponse {
   routing_reason?: string;
   harness_quotas?: HarnessQuotaItem[];
   quota_signals?: RuntimeQuotaSignalItem[];
+  proxy_advisory?: ProxyPathAdvisorySnapshot | null;
   summary: ModelRankingSummary;
   recommendations: ModelRankingRecommendations;
   items: ModelRankingItem[];
@@ -1149,6 +1168,7 @@ export interface ConnectionsResponse {
   bindings: RoleBinding[];
   vendor_cores: VendorCore[];
   harnesses?: HarnessBinding[];
+  proxy_advisory?: ProxyPathAdvisorySnapshot | null;
 }
 
 /**
@@ -1990,7 +2010,7 @@ export interface SessionChildrenResponse {
 // 统一待拍板收件箱（Decision Inbox / PM-RELEASE-20261124-TODO-TOP2-1）
 // ============================================================
 
-export type DecisionInboxSource = 'schedule' | 'session';
+export type DecisionInboxSource = 'schedule' | 'session' | 'channel_card';
 export type DecisionInboxActionType =
   | 'single-choice'
   | 'multi-choice'
@@ -2044,9 +2064,17 @@ export interface DecisionInboxItem {
   employee_id: string | null;
   employee_name: string | null;
   employee_color: string | null;
+  employee_avatar?: EmployeeAvatarResolved | null;
+  work_source?: string | null;
+  channel_label?: string | null;
   status: DecisionInboxStatus;
   ttl_hours: number | null;
   created_at: number;
+  card_created_at?: number;
+  card_record_id?: string | null;
+  card_record_ids?: string[];
+  pending_card_count?: number;
+  is_navigable_session?: boolean;
   updated_at: number;
   last_seen_at: number;
   expires_at: number | null;
@@ -2054,6 +2082,16 @@ export interface DecisionInboxItem {
   last_reversible_from_state: string | null;
   resolution: Record<string, unknown> | null;
   schedule_notified_at?: number | null;
+}
+
+export interface DecisionInboxQueryParams {
+  status?: 'all' | 'pending' | 'snoozed';
+  source?: 'all' | 'schedule' | 'session';
+  scope?: 'all' | 'navigable_sessions';
+  sort?: 'updated_desc' | 'oldest_first';
+  exclude_session_id?: string;
+  limit?: number;
+  window_days?: number;
 }
 
 export interface DecisionInboxCounts {
@@ -2066,6 +2104,7 @@ export interface DecisionInboxCounts {
 export interface DecisionInboxListResponse {
   items: DecisionInboxItem[];
   counts: DecisionInboxCounts;
+  total?: number;
 }
 
 export interface DecisionInboxMutationResponse {
@@ -2163,6 +2202,69 @@ export type DesktopNarrationMode = 'broadcast' | 'mute_audio' | 'silent';
 
 export interface DesktopNarrationModeResponse {
   narration_mode: DesktopNarrationMode;
+}
+
+export type {
+  ProxyAdvisoryAffectedConnection,
+  ProxyAdvisoryCheckStatus,
+  ProxyAdvisoryMigrationStepCode,
+  ProxyAdvisoryReasonCode,
+  ProxyAdvisorySeverity,
+  ProxyAdvisoryStatus,
+  ProxyPathAdvisorySnapshot,
+  RecordGuardBlockProjection,
+  SessionIndexHealthReasonCode,
+  SessionIndexHealthSnapshot,
+  SessionIndexHealthStatus,
+  SessionLivenessFields,
+  SessionLivenessTier,
+  StalledReasonCode,
+};
+
+export interface TriggerSessionIndexSyncRequest {
+  mode?: 'incremental' | 'full';
+}
+
+export interface TriggerSessionIndexSyncResponse
+  extends Partial<Omit<SessionIndexHealthSnapshot, 'status'>> {
+  ok?: boolean;
+  status?: SessionIndexHealthStatus | string;
+  already_running?: boolean;
+  health?: SessionIndexHealthSnapshot | null;
+  session_index_sync?: SessionIndexHealthSnapshot | null;
+  error?: string | null;
+}
+
+export interface ReconcileSessionsRequest {
+  session_ids: string[];
+}
+
+export interface ReconcileSessionsResponse {
+  ok?: boolean;
+  reconciled_ids?: string[];
+  still_alive_ids?: string[];
+  still_live_ids?: string[];
+  failed_ids?: string[];
+  reconciled_count?: number;
+  still_alive_count?: number;
+  still_live_count?: number;
+  error?: string | null;
+}
+
+export interface RecheckProxyAdvisoryResponse {
+  ok?: boolean;
+  proxy_advisory?: ProxyPathAdvisorySnapshot | null;
+  server_boot_id?: string | null;
+  advisory_rev?: number;
+  status?: ProxyAdvisoryStatus;
+  severity?: ProxyAdvisorySeverity;
+  reason_code?: ProxyAdvisoryReasonCode;
+  cutoff_date?: string | null;
+  days_remaining?: number | null;
+  checked_at?: string | null;
+  affected_connections?: ProxyAdvisoryAffectedConnection[];
+  migration_step_codes?: ProxyAdvisoryMigrationStepCode[];
+  error?: string | null;
 }
 
 

@@ -702,8 +702,13 @@ class PaTmuxRunner:
                 hit = True
         return hit
 
-    def shutdown(self) -> None:
-        """关闭全部常驻会话（server 停机用）。"""
+    def shutdown(self, *, detach_live_tmux: bool = False) -> None:
+        """关闭全部常驻会话（server 停机用）。
+
+        当 ``detach_live_tmux=True`` 时（8093 优雅重启场景），仅释放进程内池句柄而不杀在活
+        tmux 会话，避免会话内触发重启时误杀正在执行的代理回合；新服务启动后经 ``_adopt``
+        无损接管并继续监看投递。
+        """
         for key in list(self._coreagent_keys):
             from frago.server.services import coreagent_runner
             from frago.server.services.routing.channel_route_resolver import (
@@ -719,4 +724,7 @@ class PaTmuxRunner:
         self._session_fingerprints.clear()
         self._unsubmitted_bootstrap_keys.clear()
         self._conv_active_slots.clear()
-        self._pool.shutdown()
+        if _accepts_kwarg(self._pool.shutdown, "detach_live_tmux"):
+            self._pool.shutdown(detach_live_tmux=detach_live_tmux)
+        else:
+            self._pool.shutdown()

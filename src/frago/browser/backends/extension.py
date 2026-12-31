@@ -50,18 +50,48 @@ class ExtensionChromeBackend(ChromeBackend):
         self.timeout = timeout
         self._client: DaemonClient | None = None
 
-    def _rpc(self, method: str, params: dict) -> Any:
-        client = DaemonClient(self.sock_path)
+    def _rpc(self, method: str, params: dict, *, _allow_wake_retry: bool = True) -> Any:
         try:
-            resp = client.call(method, params, timeout=self.timeout)
-        finally:
-            client.close()
+            client = DaemonClient(self.sock_path)
+            try:
+                resp = client.call(method, params, timeout=self.timeout)
+            finally:
+                client.close()
+        except (FileNotFoundError, ConnectionError, OSError):
+            if _allow_wake_retry and self._try_wake_slept_cft(method):
+                return self._rpc(method, params, _allow_wake_retry=False)
+            raise
         if "error" in resp and resp["error"] is not None:
             err = resp["error"]
-            raise ExtensionBackendError(err.get("code", -32000),
+            err_code = err.get("code", -32000)
+            # If managed CfT was put to sleep by host resource boundary, smoothly relaunch on demand.
+            if (
+                _allow_wake_retry
+                and err_code == -32002
+                and self._try_wake_slept_cft(method)
+            ):
+                return self._rpc(method, params, _allow_wake_retry=False)
+            raise ExtensionBackendError(err_code,
                                         err.get("message", ""),
                                         err.get("data"))
         return resp.get("result")
+
+    def _try_wake_slept_cft(self, method: str) -> bool:
+        """Auto-relaunch Frago-managed CfT if it was recently slept by resource-boundary guard."""
+        if method in ("system.info", "system.activity"):
+            return False
+        try:
+            from frago.resource_boundary.browser_sleep import (
+                ensure_managed_cft_awake,
+                was_managed_cft_recently_slept,
+            )
+
+            if not was_managed_cft_recently_slept():
+                return False
+            res = ensure_managed_cft_awake(bridge_timeout=min(30.0, max(5.0, self.timeout)))
+            return bool(res.get("woken"))
+        except Exception:
+            return False
 
     # --- ChromeBackend -------------------------------------------------
 

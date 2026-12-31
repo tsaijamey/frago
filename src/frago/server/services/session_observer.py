@@ -1053,17 +1053,7 @@ def records_have_trailing_unanswered_card(records: Sequence[UnifiedRecord]) -> b
     """检查主会话末轮记录中是否存在尚未被人类回答的交互决策卡（后端与清洗脚本同源判定）。"""
     from frago.server.services import workbench_queue
 
-    for rec in reversed(records):
-        if rec.agent_path:
-            continue
-        if workbench_queue.is_card_answer_record(rec):
-            return False
-        payload = rec.payload if isinstance(rec.payload, dict) else {}
-        if rec.kind == "user.say" and spoken_text(payload) is not None:
-            return False
-        if workbench_queue.record_has_interactive_card(rec, records):
-            return True
-    return False
+    return bool(workbench_queue.extract_trailing_unanswered_cards(records))
 
 
 def record_line(record: UnifiedRecord) -> str | None:

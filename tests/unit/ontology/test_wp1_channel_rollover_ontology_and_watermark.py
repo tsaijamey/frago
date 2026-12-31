@@ -56,7 +56,7 @@ class TestOntologyV150SchemaAndContracts:
 
     def test_schema_v150_classes_capabilities_events_and_audit_fields(self) -> None:
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.7.0"
+        assert insp.schema["ontology_version"] == "1.9.0"
         assert insp.validate_schema_integrity() == []
 
         unit = insp.get_domain_class("ChannelConversationUnit")
@@ -99,6 +99,23 @@ class TestOntologyV150SchemaAndContracts:
         assert cap["channel_profiles"]["feishu"]["supports_card_patch"] is True
         assert cap["channel_profiles"]["default"]["supports_card_patch"] is False
         assert cap["channel_profiles"]["webui"]["supports_card_patch"] is False
+        assert cap["channel_profiles"]["feishu"]["decision_card_auto_supersede_on_new_message"] is False
+        assert cap["channel_profiles"]["default"]["decision_card_auto_supersede_on_new_message"] is False
+        assert cap["channel_profiles"]["webui"]["decision_card_auto_supersede_on_new_message"] is True
+
+        from frago.ontology import channel_auto_supersedes_decision_cards
+        from frago.server.services.channel_policy import get_channel_policy
+
+        assert channel_auto_supersedes_decision_cards("feishu") is False
+        assert channel_auto_supersedes_decision_cards("feishu:cli_aba5fc84cff8dbcd") is False
+        assert channel_auto_supersedes_decision_cards("slack") is False
+        assert channel_auto_supersedes_decision_cards(None, conv_key="feishu:oc_grp1") is False
+        assert channel_auto_supersedes_decision_cards(None, source="channel_card") is False
+        assert channel_auto_supersedes_decision_cards("webui") is True
+        assert channel_auto_supersedes_decision_cards(None, source="session") is True
+        assert get_channel_policy("feishu").capability.decision_card_auto_supersede_on_new_message is False
+        assert get_channel_policy("feishu:cli_xxx").capability.decision_card_auto_supersede_on_new_message is False
+        assert get_channel_policy("webui").capability.decision_card_auto_supersede_on_new_message is True
 
         evt = insp.get_domain_class("ChannelMessageEvent")
         assert evt is not None
@@ -540,9 +557,9 @@ class TestSqliteSchemaV2MigrationAndBackfill:
             encoding="utf-8",
         )
 
-        # 1st open triggers v1 -> v2 -> v3 upgrade and lossless G1 backfill
+        # 1st open triggers v1 -> v2 -> v3 -> v4 upgrade and lossless G1 backfill
         store = SessionOntologyStore(db_path)
-        assert store.schema_version() == "3"
+        assert store.schema_version() == "4"
 
         convs = {c["conv_key"]: c for c in store.list_channel_conversations()}
         assert set(convs) == {
@@ -624,7 +641,7 @@ class TestSqliteSchemaV2MigrationAndBackfill:
 
         # Re-open idempotent
         store2 = SessionOntologyStore(db_path)
-        assert store2.schema_version() == "3"
+        assert store2.schema_version() == "4"
         assert len(store2.get_channel_conversation_generations("feishu:cli_bot:oc_agy1")) == 1
         store2.close()
 

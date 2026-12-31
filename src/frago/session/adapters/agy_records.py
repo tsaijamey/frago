@@ -596,9 +596,44 @@ def _drafts_for(
     # 走到这里：既不是记账、也不是用户输入或模型产出。``source`` 为 MODEL 的就是某个工具
     # 跑完写下的那一步（见模块说明），工具名是 ``type`` 的小写形式。
     if record.get("source") == "MODEL" and isinstance(rtype, str):
+        from frago.ontology.projectors import project_record_guard_block
+        from frago.security.redaction import redact_string
+
         name = rtype.lower()
         queue = pending.get(name)
         body = record.get("content")
+        body_str = body if isinstance(body, str) else ""
+        status = _result_status(record.get("status"))
+        guard_block = None
+        if status != "ok":
+            guard_block = project_record_guard_block(
+                status=status,
+                body=body_str,
+                tool_name=name,
+            )
+            if guard_block is not None:
+                status = "denied"
+                if guard_block.get("hide_call_args") or guard_block.get("category") == "secret_leak_guard":
+                    body_str = redact_string(body_str)
+
+        payload: dict[str, Any] = {
+            # 配不上调用时按行号编一个：宁可让界面知道"这一步有结果、不知道对应
+            # 哪次调用"，也不能把它挂到别的调用上去。
+            "call_id": queue.pop(0) if queue else f"ag{line}",
+            "tool_name": name,
+            "tool_family": tool_family_of(name),
+            "status": status,
+            "body": body_str,
+            # agy 自己交代了正文被截过（``truncated_fields`` 里列着 ``content``）。
+            # 照着说，NEVER 把一段截断的正文摆成完整的。
+            "truncation": "clipped" if _is_clipped(record) else "none",
+            "truncation_ref": None,
+        }
+        raw_avail = True
+        if guard_block is not None:
+            payload["guard_block"] = guard_block
+            if guard_block.get("category") == "secret_leak_guard" or guard_block.get("can_expand_raw") is False:
+                raw_avail = False
         return (
             [
                 _Draft(
@@ -606,19 +641,8 @@ def _drafts_for(
                     ts=ts,
                     kind="tool.result",
                     group_id=turn,
-                    payload={
-                        # 配不上调用时按行号编一个：宁可让界面知道"这一步有结果、不知道对应
-                        # 哪次调用"，也不能把它挂到别的调用上去。
-                        "call_id": queue.pop(0) if queue else f"ag{line}",
-                        "tool_name": name,
-                        "tool_family": tool_family_of(name),
-                        "status": _result_status(record.get("status")),
-                        "body": body if isinstance(body, str) else "",
-                        # agy 自己交代了正文被截过（``truncated_fields`` 里列着 ``content``）。
-                        # 照着说，NEVER 把一段截断的正文摆成完整的。
-                        "truncation": "clipped" if _is_clipped(record) else "none",
-                        "truncation_ref": None,
-                    },
+                    payload=payload,
+                    raw_available=raw_avail,
                     line=line,
                 )
             ],
@@ -744,6 +768,34 @@ def translate_session(session_id: str) -> list[UnifiedRecord]:
     drafts: list[_Draft] = []
     for _line, _record, produced in _walk(session_id):
         drafts.extend(produced)
+
+    # 若工具结果命中 secret_leak_guard / hide_call_args，则连带抹除配对 tool.call 的原始入参并禁用 /raw。
+    hidden_calls: dict[str, dict[str, Any]] = {}
+    for draft in drafts:
+        if draft.kind == "tool.result":
+            gb = draft.payload.get("guard_block")
+            if isinstance(gb, dict) and (
+                gb.get("hide_call_args") is True
+                or gb.get("category") == "secret_leak_guard"
+                or gb.get("can_expand_raw") is False
+            ):
+                cid = draft.payload.get("call_id")
+                if isinstance(cid, str) and cid:
+                    hidden_calls[cid] = gb
+    if hidden_calls:
+        for draft in drafts:
+            if draft.kind == "tool.call":
+                cid = draft.payload.get("call_id")
+                if isinstance(cid, str) and cid in hidden_calls:
+                    gb = hidden_calls[cid]
+                    draft.payload = {
+                        **draft.payload,
+                        "args": {},
+                        "guard_block": gb,
+                    }
+                    if gb.get("category") == "secret_leak_guard" or gb.get("can_expand_raw") is False:
+                        draft.raw_available = False
+
     records = [
         UnifiedRecord(
             id=draft.id,
@@ -807,7 +859,11 @@ def detect_employee_id(
 
     loaded_records = records
     if loaded_records is None:
-        path: Path | None = Path(transcript_path) if transcript_path else None
+        path: Path | None = (
+            agy_store.prefer_full_transcript_path(Path(transcript_path))
+            if transcript_path
+            else None
+        )
         if path is None or not path.is_file():
             path = agy_store.display_transcript_path(conversation_id) if conversation_id else None
         if path is not None and path.is_file():
@@ -878,7 +934,11 @@ def review_context(
     ``should_review`` 为 True，让引擎照旧干活——**首拍少跑一次的代价，远小于它悄悄
     再也不跑**（那正是这套东西上一次栽的地方）。
     """
-    path: Path | None = Path(transcript_path) if transcript_path else None
+    path: Path | None = (
+        agy_store.prefer_full_transcript_path(Path(transcript_path))
+        if transcript_path
+        else None
+    )
     if path is None or not path.is_file():
         path = agy_store.display_transcript_path(conversation_id) if conversation_id else None
     if path is None or not path.is_file():
@@ -951,10 +1011,12 @@ class AgyRecordAdapter:
         return records[start : start + limit]
 
     def read_raw(self, session_id: str, record_id: str) -> dict[str, Any] | None:
-        """取单条记录的原文。取不到返回 None，NEVER 抛。
-
-        agy 的转录是明文 JSON，没有加密与凭据，因此不设「这一类不给原文」的例外。
-        """
+        """取单条记录的原文。取不到或命中防泄密拦截禁展开规则时返回 None（服务层返 403），NEVER 抛。"""
+        # 先走完整翻译态确认配对 tool.call / tool.result 是否被 secret_leak_guard 禁止取原文
+        translated = translate_session(session_id)
+        rec = next((r for r in translated if r.id == record_id), None)
+        if rec is None or not rec.is_raw_readable():
+            return None
         for _line, record, produced in _walk(session_id):
             for draft in produced:
                 if draft.id != record_id:

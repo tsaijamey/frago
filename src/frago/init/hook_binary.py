@@ -97,6 +97,32 @@ def get_hook_deploy_path() -> Path:
     return Path.home() / ".frago" / "bin"
 
 
+def resolve_core_binary_readonly() -> tuple[Path | None, str, str | None]:
+    """Read-only probe for the built-in frago-core binary without creating directories.
+
+    Single source of truth shared by ``frago.init.checker.check_frago_core``
+    and ``frago.agent_driver.startup_readiness.probe_coreagent_readiness`` so
+    diagnostics never emit contradictory installation verdicts on a fresh
+    machine.
+
+    Returns:
+        ``(path, source, error)`` where ``source`` is:
+        - ``"deployed"``: binary exists at ``~/.frago/bin/frago-core(.exe)``;
+        - ``"bundled"``: not yet deployed to ``~/.frago/bin``, but the bundled
+          platform binary inside the installed package is available;
+        - ``"missing"``: neither deployed nor bundled binary is available.
+    """
+    deployed = get_hook_deploy_path() / get_binary_name()
+    if deployed.is_file():
+        return deployed, "deployed", None
+
+    try:
+        bundled = get_bundled_binary_path()
+        return bundled, "bundled", None
+    except (FileNotFoundError, RuntimeError) as exc:
+        return None, "missing", str(exc)
+
+
 def get_hook_deploy_dir() -> Path:
     """Return ~/.frago/bin/, creating it if needed."""
     deploy_dir = get_hook_deploy_path()
@@ -532,6 +558,35 @@ def _agy_hook_entry() -> dict[str, Any]:
     return entry
 
 
+def check_agy_hook_readiness() -> dict[str, Any]:
+    """只读启动自检：核验 agy hooks.json 指向的 frago CLI 与 frago-core 引擎存在且可执行。"""
+    issues: list[str] = []
+    cli_path = shutil.which("frago")
+    cli_ok = bool(cli_path and os.path.isfile(cli_path) and os.access(cli_path, os.X_OK))
+    if not cli_ok:
+        issues.append("frago_cli_not_executable")
+
+    engine_path = str(get_hook_deploy_path() / get_binary_name())
+    engine_ok = os.path.isfile(engine_path) and os.access(engine_path, os.X_OK)
+    if not engine_ok:
+        # 退查随包二进制（冷启动尚未 deploy 时给出明确告警）
+        try:
+            bundled = get_bundled_binary_path()
+            if not (bundled.is_file() and os.access(bundled, os.X_OK)):
+                issues.append("frago_core_engine_not_executable")
+        except Exception:
+            issues.append("frago_core_engine_missing")
+
+    return {
+        "ok": len(issues) == 0,
+        "cli_path": cli_path,
+        "cli_executable": cli_ok,
+        "engine_path": engine_path,
+        "engine_executable": engine_ok,
+        "issues": issues,
+    }
+
+
 def sync_agy_hook_events() -> None:
     """把 frago 条目写进 agy 的 hooks.json，用户与别家插件的条目一个字节不动。
 
@@ -566,6 +621,9 @@ def sync_agy_hook_events() -> None:
     entry = _agy_hook_entry()
     if data.get(AGY_HOOK_NAME) == entry:
         logger.debug("agy hooks.json 已是目标形状")
+        readiness = check_agy_hook_readiness()
+        if not readiness["ok"]:
+            logger.warning("agy hook 自检发现异常：%s", readiness["issues"])
         return
 
     data[AGY_HOOK_NAME] = entry
@@ -578,3 +636,6 @@ def sync_agy_hook_events() -> None:
         logger.warning("agy hooks.json 写不动", exc_info=True)
         return
     logger.info("agy hook 已登记：%s", path)
+    readiness = check_agy_hook_readiness()
+    if not readiness["ok"]:
+        logger.warning("agy hook 登记后自检发现异常：%s", readiness["issues"])

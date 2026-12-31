@@ -31,14 +31,17 @@ import {
 import { useWorkbenchSessions, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { useEmployeeModalQueue } from '@/hooks/useEmployeeModalQueue';
 import { useDecisionInbox } from '@/hooks/useDecisionInbox';
-import { useOptimisticSessionIntents } from '@/hooks/useOptimisticSessionProjection';
+import { useSessionIndexHealth } from '@/hooks/useSessionIndexHealth';
+import { useSessionRealtimeOverlays } from '@/hooks/useOptimisticSessionProjection';
 import { useSessionLaunch, type SessionLaunch } from '@/hooks/useSessionLaunch';
 import {
-  hasOptimisticRunningProjection,
+  isDecisionItemClearedByOverlay,
   normalizeSessionOrigin,
   projectEmployeeWorkSummaryWithOptimistic,
-  projectSessionsWithOptimistic,
+  projectSessionsWithRealtimeOverlay,
+  resolveDecisionCardCreatedAtMs,
 } from '@/ontology/runtime';
+import type { DecisionInboxItem } from '@/types/api';
 import { useDisabledHarnesses, type PendingLaunch } from '@/hooks/useAgentClients';
 import { isHarnessDisabled } from '@/ontology/readonlyProjection';
 import type { NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
@@ -55,6 +58,7 @@ import {
 import GitHubGuardBanner from '@/components/github/GitHubGuardBanner';
 import { UnconfiguredModelBanner } from '@/components/init';
 import AutoUpdateBanner from '@/components/layout/AutoUpdateBanner';
+import SessionIndexHealthBanner from '@/components/sessionWorkbench/SessionIndexHealthBanner';
 import AutoUpdateRestartModal from '@/components/layout/AutoUpdateRestartModal';
 import EnvironmentModal from '@/components/layout/EnvironmentModal';
 import TmuxSessionsModal from '@/components/layout/TmuxSessionsModal';
@@ -274,8 +278,12 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     selectedId: nav.sessionId,
   });
 
-  // P2-2: 接入全局待拍板收件箱，避免漏计 24h 以前挂起拍板会话
-  const decisionInbox = useDecisionInbox();
+  // P2-2 + PM-RELEASE-20261229-RIGHT-ASIDE-DECISIONS-S2:
+  // 接入全局可进会话最老优先待确认收件箱（覆盖近 7 天会话、外部渠道去重与全站同源 counts），
+  // 供 L3 右侧公共区零抖动排除 currentSessionId 后截前 3 条展示，同时同步驱动顶栏与 Dock 待拍板计数。
+  const decisionInbox = useDecisionInbox({
+    query: { scope: 'navigable_sessions', sort: 'oldest_first' },
+  });
   const reloadWorkbench = workbenchState.reload;
   const refreshDecisionInbox = decisionInbox.refresh;
 
@@ -284,6 +292,8 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     reloadWorkbench();
     void refreshDecisionInbox();
   }, [reloadEmployees, reloadWorkbench, refreshDecisionInbox]);
+
+  const indexHealth = useSessionIndexHealth({ onSynced: reloadAll });
 
   useAutoRefresh(reloadAll, { intervalMs: REFRESH_MS });
 
@@ -321,34 +331,40 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
 
   const hasMoreToolsAlert = claudeHot || envAttentionCount > 0;
 
-  // 轻本体只读乐观态投影（仅订阅 decision_answer / outbound 意图，带 Stability Gate）
-  const { intentsBySession: optimisticIntentsBySession, nowMs: optimisticNowMs } =
-    useOptimisticSessionIntents();
+  // 轻本体全站统一实时状态叠加（合并 optimistic + reconcile/session_updated runtime + full_tail 流内已答硬护栏，带 Stability Gate）
+  const {
+    overlaysBySession,
+    intentsBySession: optimisticIntentsBySession,
+    nowMs: optimisticNowMs,
+  } = useSessionRealtimeOverlays();
 
   const rawKnownEmployeeIds = useMemo(
     () => new Set(employees.map((e) => e.member_post_id)),
     [employees]
   );
 
+  // 修复次生隐患 F5：严格消费 useWorkbenchSessions 暴露的未投影 rawSessions（兼容未提供 rawSessions 的单测 stub）
+  const rawWorkbenchSessions = workbenchState.rawSessions ?? workbenchState.sessions;
+
   const rawSessionById = useMemo(() => {
     const map = new Map<string, WorkbenchSession>();
-    for (const s of workbenchState.sessions) map.set(s.session_id, s);
+    for (const s of rawWorkbenchSessions) map.set(s.session_id, s);
     return map;
-  }, [workbenchState.sessions]);
+  }, [rawWorkbenchSessions]);
 
   const { sessionsByEmployee: rawSessionsByEmployee } = useMemo(
-    () => partitionSessionsByOwnership(workbenchState.sessions, rawKnownEmployeeIds),
-    [workbenchState.sessions, rawKnownEmployeeIds]
+    () => partitionSessionsByOwnership(rawWorkbenchSessions, rawKnownEmployeeIds),
+    [rawWorkbenchSessions, rawKnownEmployeeIds]
   );
 
   const projectedWorkbenchSessions = useMemo(
     () =>
-      projectSessionsWithOptimistic(
-        workbenchState.sessions,
-        optimisticIntentsBySession,
+      projectSessionsWithRealtimeOverlay(
+        rawWorkbenchSessions,
+        overlaysBySession,
         optimisticNowMs
       ),
-    [workbenchState.sessions, optimisticIntentsBySession, optimisticNowMs]
+    [rawWorkbenchSessions, overlaysBySession, optimisticNowMs]
   );
 
   const projectedEmployees = useMemo(() => {
@@ -361,6 +377,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         optimisticIntentsBySession,
         {
           extraSessions: rawSessionsByEmployee.get(emp.member_post_id),
+          overlaysBySessionId: overlaysBySession,
           nowMs: optimisticNowMs,
         }
       );
@@ -369,7 +386,13 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       return { ...emp, work_summary: nextSummary };
     });
     return changed ? out : employees;
-  }, [employees, rawSessionsByEmployee, optimisticIntentsBySession, optimisticNowMs]);
+  }, [
+    employees,
+    rawSessionsByEmployee,
+    optimisticIntentsBySession,
+    overlaysBySession,
+    optimisticNowMs,
+  ]);
 
   // 员工索引与会话归属
   const employeeById = useMemo(() => {
@@ -401,15 +424,20 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
   const activeModalQueueItems = useMemo(
     () =>
       modalQueue.queue.filter((item) => {
-        const raw = rawSessionById.get(item.sessionId);
-        const snapTs = raw ? Math.max(raw.last_active_at || 0, raw.last_reply_at || 0) : 0;
-        return !hasOptimisticRunningProjection(
-          optimisticIntentsBySession[item.sessionId],
-          snapTs,
+        const raw = rawSessionById.get(item.sessionId) ?? null;
+        return !isDecisionItemClearedByOverlay(
+          {
+            proposal_id: `session:${item.sessionId}`,
+            session_id: item.sessionId,
+            card_record_id: item.recordId,
+            created_at: item.enqueuedAt,
+          },
+          overlaysBySession[item.sessionId],
+          raw,
           optimisticNowMs
         );
       }),
-    [modalQueue.queue, rawSessionById, optimisticIntentsBySession, optimisticNowMs]
+    [modalQueue.queue, rawSessionById, overlaysBySession, optimisticNowMs]
   );
 
   const pendingDecisionEmployeeIds = useMemo(() => {
@@ -452,17 +480,20 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     let clearedInboxSessionPending = 0;
     for (const item of decisionInbox.items) {
       if (item.status !== 'pending' || !item.session_id) continue;
-      const raw = rawSessionById.get(item.session_id);
-      const snapTs = raw ? Math.max(raw.last_active_at || 0, raw.last_reply_at || 0) : 0;
+      const sid = item.session_id.trim();
+      if (!sid) continue;
       if (
-        hasOptimisticRunningProjection(
-          optimisticIntentsBySession[item.session_id],
-          snapTs,
+        isDecisionItemClearedByOverlay(
+          item,
+          overlaysBySession[sid],
+          rawSessionById.get(sid) ?? null,
           optimisticNowMs
         )
       ) {
         clearedInboxPending += 1;
-        if (item.source === 'session') clearedInboxSessionPending += 1;
+        if (item.source === 'session' || item.source === 'channel_card') {
+          clearedInboxSessionPending += 1;
+        }
       }
     }
     const inboxPending = Math.max(0, (decisionInbox.counts.pending ?? 0) - clearedInboxPending);
@@ -483,7 +514,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     decisionInbox.counts.pending,
     decisionInbox.counts.session,
     rawSessionById,
-    optimisticIntentsBySession,
+    overlaysBySession,
     optimisticNowMs,
   ]);
 
@@ -525,6 +556,11 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
   const [l3RestoreScroll, setL3RestoreScroll] = useState<{
     sessionId: string;
     scrollTop: number;
+  } | null>(null);
+  const [l3DecisionJumpTarget, setL3DecisionJumpTarget] = useState<{
+    sessionId: string;
+    recordId: string;
+    at: number;
   } | null>(null);
   const [fetchedSessionMetaById, setFetchedSessionMetaById] = useState<
     Record<string, WorkbenchSession>
@@ -1273,22 +1309,109 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     [allLaunches, dismissSessionLaunch]
   );
 
+  // 右侧「待确认决策」公共区点击跳转：支持跨员工、独立会话与近 7 天历史会话直达，自动切回对话页签并定位高亮目标未答卡片
+  const handleOpenPendingDecisionFromAside = useCallback(
+    (item: DecisionInboxItem) => {
+      const targetSid = (item.session_id ?? '').trim();
+      if (!targetSid) return;
+      const existing =
+        sessionById.get(targetSid) ??
+        fetchedSessionMetaById[targetSid] ??
+        (cachedSelectedSession?.session_id === targetSid ? cachedSelectedSession : null);
+
+      const resolvedOwnerFromExisting = existing
+        ? resolveSessionEmployeeOwner(existing, sessionById)
+        : null;
+      const itemEmpId = (item.employee_id ?? '').trim() || null;
+      const targetEmpId =
+        itemEmpId && employeeById.has(itemEmpId)
+          ? itemEmpId
+          : resolvedOwnerFromExisting && employeeById.has(resolvedOwnerFromExisting.employeeId)
+            ? resolvedOwnerFromExisting.employeeId
+            : null;
+
+      let snapshot: WorkbenchSession | null = existing;
+      if (!snapshot) {
+        const cardTsMs = resolveDecisionCardCreatedAtMs(item) || Date.now();
+        const emp = targetEmpId ? employeeById.get(targetEmpId) ?? null : null;
+        snapshot = {
+          session_id: targetSid,
+          family: 'agy',
+          title: item.session_title?.trim() || item.title?.trim() || targetSid,
+          directory: emp?.cwd || '',
+          created_at: cardTsMs,
+          last_active_at: cardTsMs,
+          last_reply_at: cardTsMs,
+          agent_paths: [],
+          status: 'done',
+          digest_done: null,
+          digest_stuck: null,
+          origin: item.work_source === 'channel' ? 'channel' : 'human',
+          parent_session_id: null,
+          employee_id: targetEmpId ?? itemEmpId,
+          employee_title: emp?.title ?? item.employee_name ?? null,
+          need_decision: true,
+          lifecycle_state: 'awaiting_input',
+          channel_label: item.channel_label ?? null,
+        };
+      }
+
+      setL3DecisionJumpTarget({
+        sessionId: targetSid,
+        recordId: (item.card_record_id ?? '').trim(),
+        at: Date.now(),
+      });
+      handleOpenSessionL3(targetSid, targetEmpId, snapshot);
+
+      if (!existing) {
+        void fetchWorkbenchSessionMeta<WorkbenchSession>(targetSid).then((meta) => {
+          if (meta && meta.session_id) {
+            setFetchedSessionMetaById((prev) => ({ ...prev, [meta.session_id]: meta }));
+          }
+        });
+      }
+    },
+    [
+      sessionById,
+      fetchedSessionMetaById,
+      cachedSelectedSession,
+      employeeById,
+      handleOpenSessionL3,
+    ]
+  );
+
   const handleOpenDecisionQueue = useCallback(() => {
-    if (modalQueue.queue.length > 0) {
+    if (activeModalQueueItems.length > 0) {
       setDecisionModalOpen(true);
       modalQueue.openHead();
       return;
     }
     const pendingSessionItem = decisionInbox.items.find(
-      (item) => item.status === 'pending' && item.session_id
+      (item) =>
+        item.status === 'pending' &&
+        Boolean(item.session_id?.trim()) &&
+        !isDecisionItemClearedByOverlay(
+          item,
+          overlaysBySession[(item.session_id ?? '').trim()],
+          rawSessionById.get((item.session_id ?? '').trim()) ?? null,
+          optimisticNowMs
+        )
     );
-    if (pendingSessionItem?.session_id) {
-      handleOpenSessionL3(pendingSessionItem.session_id);
+    if (pendingSessionItem) {
+      handleOpenPendingDecisionFromAside(pendingSessionItem);
       return;
     }
     setDecisionModalOpen(true);
     modalQueue.openHead();
-  }, [modalQueue, decisionInbox.items, handleOpenSessionL3]);
+  }, [
+    activeModalQueueItems.length,
+    modalQueue,
+    decisionInbox.items,
+    overlaysBySession,
+    rawSessionById,
+    optimisticNowMs,
+    handleOpenPendingDecisionFromAside,
+  ]);
 
   const handleCloseDecisionModal = useCallback(
     (dismissToCapsule?: boolean) => {
@@ -1488,6 +1611,14 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
 
       {/* C-5: 全局守卫横幅轻量化悬浮槽位 */}
       <div className="v2-banner-slot" data-testid="v2-banner-slot">
+        <SessionIndexHealthBanner
+          variant="os2"
+          health={indexHealth.health}
+          syncing={indexHealth.syncing}
+          recovered={indexHealth.recovered}
+          onTriggerSync={() => void indexHealth.triggerSync('incremental')}
+          onDismissRecovered={indexHealth.dismissRecovered}
+        />
         <GitHubGuardBanner />
         <UnconfiguredModelBanner onOpenInitWizard={onOpenInitWizard ?? (() => {})} />
         <AutoUpdateBanner />
@@ -1698,6 +1829,15 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             initialScrollTop={
               l3RestoreScroll && l3RestoreScroll.sessionId === nav.sessionId
                 ? l3RestoreScroll.scrollTop
+                : null
+            }
+            pendingDecisionItems={decisionInbox.items}
+            rawSessionById={rawSessionById}
+            employeeById={employeeById}
+            onOpenPendingDecision={handleOpenPendingDecisionFromAside}
+            decisionJumpTarget={
+              l3DecisionJumpTarget && l3DecisionJumpTarget.sessionId === nav.sessionId
+                ? { recordId: l3DecisionJumpTarget.recordId, at: l3DecisionJumpTarget.at }
                 : null
             }
             onSessionReplied={(sid) => {

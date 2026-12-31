@@ -28,7 +28,6 @@ import {
   ArrowLeft,
   Check,
   Crosshair,
-  Eye,
   FileCode2,
   Layers,
   Loader2,
@@ -39,13 +38,16 @@ import {
   countInFlightDispatches,
   isHarnessDisabled,
   isQueueCircuitBreakerBlockReason,
-  projectSessionWithOptimistic,
-  projectSessionsWithOptimistic,
+  projectSessionWithRealtimeOverlay,
+  projectSessionsWithRealtimeOverlay,
   type DispatchRunProjection,
+  type SessionLedgerOverlaySlice,
 } from '@/ontology/runtime';
 import { useDisabledHarnesses } from '@/hooks/useAgentClients';
-import { useOptimisticSessionIntents } from '@/hooks/useOptimisticSessionProjection';
+import { useSessionRealtimeOverlays } from '@/hooks/useOptimisticSessionProjection';
 import { isSessionWaitingDecision } from '@/utils/employeeModalQueue';
+import type { DecisionInboxItem } from '@/types/api';
+import type { EmployeePost } from '@/hooks/useEmployees';
 import {
   createStableWorkbenchNoticeSelector,
   selectLatestFailedIntent,
@@ -93,6 +95,7 @@ import {
 } from '@/components/sessionWorkbench/SessionWorkbenchPage';
 import { sessionLifecycleOf, shortAge } from '@/components/sessionWorkbench/SessionItem';
 import { cleanV2SessionTitle, isV2SessionRunning } from './osV2Logic';
+import OsV2RightAsidePendingDecisions from './OsV2RightAsidePendingDecisions';
 
 export interface OsV2ReturnParentInfo {
   parentSessionId: string;
@@ -137,6 +140,16 @@ export interface OsV2TaskFocusCanvasProps {
   onReturnToParent?: () => void;
   initialScrollTop?: number | null;
   onSessionReplied?: (sessionId: string) => void;
+  /** 右侧顶部「待确认决策」公共区数据源（已按最老升序，前端本地零抖动排除 currentSessionId 并截前 3 条）。 */
+  pendingDecisionItems?: readonly DecisionInboxItem[];
+  /** 未经乐观投影的原始会话索引，供右侧公共区实时消退对账使用。 */
+  rawSessionById?: ReadonlyMap<string, WorkbenchSession>;
+  /** 员工索引，用于右侧公共区展示归属员工头像与名称。 */
+  employeeById?: ReadonlyMap<string, EmployeePost>;
+  /** 点击右侧公共区某条待确认决策卡后跳转至目标会话并定位高亮目标未答卡片。 */
+  onOpenPendingDecision?: (item: DecisionInboxItem) => void;
+  /** 外部（如右侧公共区点击）传入的未答决策卡定位目标，触发自动切回对话页签并滚动高亮。 */
+  decisionJumpTarget?: { recordId: string; at: number } | null;
 }
 
 export default function OsV2TaskFocusCanvas({
@@ -165,32 +178,49 @@ export default function OsV2TaskFocusCanvas({
   onReturnToParent,
   initialScrollTop = null,
   onSessionReplied,
+  pendingDecisionItems = [],
+  rawSessionById,
+  employeeById,
+  onOpenPendingDecision,
+  decisionJumpTarget = null,
 }: OsV2TaskFocusCanvasProps) {
   const { t } = useTranslation();
   const showToast = useUIStore((s) => s.showToast);
   const disabledHarnesses = useDisabledHarnesses();
 
-  const { intentsBySession: optimisticIntentsBySession, nowMs: optimisticNowMs } =
-    useOptimisticSessionIntents();
+  const ledgerEntry = useSessionLedgerStore((state) =>
+    sessionId ? state.sessionsById[sessionId] : undefined
+  );
+  const { overlaysBySession, nowMs: optimisticNowMs } = useSessionRealtimeOverlays();
+
+  const currentSessionOverlay = useMemo<SessionLedgerOverlaySlice | null>(() => {
+    if (!session) return null;
+    const sid = session.session_id;
+    const mapOverlay = overlaysBySession[sid];
+    if (mapOverlay) return mapOverlay;
+    if (!ledgerEntry || ledgerEntry.sessionId !== sid) return null;
+    return {
+      optimistic: ledgerEntry.optimistic,
+      runtime: ledgerEntry.runtime,
+      records: {
+        items: ledgerEntry.records.items,
+        loaded: ledgerEntry.records.loaded,
+        windowKind: ledgerEntry.records.windowKind ?? null,
+      },
+    };
+  }, [session, overlaysBySession, ledgerEntry]);
+
   const projectedSession = useMemo(
     () =>
       session
-        ? projectSessionWithOptimistic(
-            session,
-            optimisticIntentsBySession[session.session_id],
-            optimisticNowMs
-          )
+        ? projectSessionWithRealtimeOverlay(session, currentSessionOverlay, optimisticNowMs)
         : null,
-    [session, optimisticIntentsBySession, optimisticNowMs]
+    [session, currentSessionOverlay, optimisticNowMs]
   );
   const projectedSiblings = useMemo(
     () =>
-      projectSessionsWithOptimistic(
-        siblingSessions,
-        optimisticIntentsBySession,
-        optimisticNowMs
-      ),
-    [siblingSessions, optimisticIntentsBySession, optimisticNowMs]
+      projectSessionsWithRealtimeOverlay(siblingSessions, overlaysBySession, optimisticNowMs),
+    [siblingSessions, overlaysBySession, optimisticNowMs]
   );
 
   const baseRunning = projectedSession ? isV2SessionRunning(projectedSession) : false;
@@ -347,10 +377,26 @@ export default function OsV2TaskFocusCanvas({
   const hasBottomCoaxialBar =
     sessionDispatches.dispatches.active_count > 0 || callbackInbox.inbox.count > 0;
 
-  const [scrollTarget, setScrollTarget] = useState<{ recordId: string; at: number } | null>(null);
+  const [scrollTarget, setScrollTarget] = useState<{
+    recordId: string;
+    at: number;
+    highlightDecisionCard?: boolean;
+  } | null>(null);
   const [abortLocateSeq, setAbortLocateSeq] = useState(0);
   const [resumePrefillNotice, setResumePrefillNotice] = useState<string | null>(null);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+
+  const decisionJumpAt = decisionJumpTarget?.at ?? 0;
+  const decisionJumpRecordId = decisionJumpTarget?.recordId ?? '';
+  useEffect(() => {
+    if (!decisionJumpAt) return;
+    setCiteDrawer(null);
+    setScrollTarget({
+      recordId: decisionJumpRecordId,
+      at: decisionJumpAt,
+      highlightDecisionCard: true,
+    });
+  }, [decisionJumpAt, decisionJumpRecordId]);
 
   const openRelatedSession = useCallback(
     (targetSid: string) => {
@@ -616,9 +662,6 @@ export default function OsV2TaskFocusCanvas({
     showToast(readyCopy, 'info');
   }, [sessionId, isToolAborted, abortedToolInfo?.name, showToast, t]);
 
-  const ledgerEntry = useSessionLedgerStore((state) =>
-    sessionId ? state.sessionsById[sessionId] : undefined
-  );
   const wsConnected = useSessionLedgerStore((state) => state.wsConnected);
   const wsReconciling = useSessionLedgerStore((state) => state.wsReconciling);
   const reconcileOffline = useSessionLedgerStore((state) => state.reconcileOffline);
@@ -762,9 +805,21 @@ export default function OsV2TaskFocusCanvas({
   const relTime = !isWarming && projectedSession
     ? shortAge(activityTs(projectedSession))
     : '';
-  const obsState = observer.state;
-  const recentHappened = obsState?.happened?.slice(0, 4) ?? [];
   const visibleSiblings = projectedSiblings.slice(0, 8);
+
+  const handleSelectPendingDecision = useCallback(
+    (item: DecisionInboxItem) => {
+      if (onOpenPendingDecision) {
+        onOpenPendingDecision(item);
+        return;
+      }
+      const targetSid = (item.session_id ?? '').trim();
+      if (targetSid) {
+        openRelatedSession(targetSid);
+      }
+    },
+    [onOpenPendingDecision, openRelatedSession]
+  );
 
   const abortBannerDesc = useMemo(() => {
     if (isToolAborted) {
@@ -1052,6 +1107,7 @@ export default function OsV2TaskFocusCanvas({
                         : null
                     }
                     sessionFiles={sessionFiles.files}
+                    observer={observer}
                     onRevealFile={handleRevealFile}
                     onPackPrompt={(payload) =>
                       setPackedPrompt({ ...payload, at: (packedSeq.current += 1) })
@@ -1199,97 +1255,18 @@ export default function OsV2TaskFocusCanvas({
           </DecisionCardContext.Provider>
         </div>
 
-        {/* 右 ~30%：真实观察者旁路摘要（含中断/失败摘要联动）+ 真实会话文件 + 同属任务速切（含红点联动） */}
+        {/* 右 ~30%：全站最老前三待确认决策公共区（排除 current，0 条整块收起）+ 真实会话文件 + 同属任务速切（含红点联动） */}
         <aside className="v2-l3-aside" data-testid="v2-l3-aside">
-          {/* 伴随卡 1：观察者旁路摘要 */}
-          <section className="v2-tile-dense v2-aside-card" data-testid="v2-l3-observer-card">
-            <div className="v2-aside-title">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                <Eye size={14} strokeWidth={1.6} />
-                <span>{t('osV2.l3.observerTitle')}</span>
-              </span>
-              {isToolAborted ? (
-                <span className="v2-badge danger" data-testid="v2-l3-aside-abort-badge">
-                  {t('osV2.abort.asideAborted')}
-                </span>
-              ) : isGeneralError ? (
-                <span className="v2-badge danger" data-testid="v2-l3-aside-error-badge">
-                  {t('osV2.abort.asideError')}
-                </span>
-              ) : observer.loading ? (
-                <Loader2 size={13} className="cs-spin" />
-              ) : null}
-            </div>
-
-            {isWarming || launchFailed ? (
-              <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                {t('osV2.l3.observerEmpty')}
-              </div>
-            ) : obsState && obsState.status === 'unbound' && !isToolAborted && !isGeneralError ? (
-              <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                {t('osV2.l3.observerUnbound')}
-              </div>
-            ) : (obsState &&
-                (obsState.phase_goal ||
-                  obsState.tail?.text ||
-                  obsState.decision ||
-                  recentHappened.length > 0)) ||
-              isToolAborted ||
-              isGeneralError ? (
-              <div>
-                {obsState?.phase_goal ? (
-                  <div className="v2-obs-item">
-                    <div className="v2-obs-label">{t('osV2.l3.phaseGoal')}</div>
-                    <div>{obsState.phase_goal}</div>
-                  </div>
-                ) : null}
-
-                {isToolAborted || isGeneralError ? (
-                  <div className="v2-obs-item" data-testid="v2-l3-aside-abort-detail">
-                    <div className="v2-obs-label" style={{ color: 'var(--v2-danger)' }}>
-                      {isToolAborted
-                        ? t('osV2.abort.asideInterruptLabel')
-                        : t('osV2.abort.asideFailureLabel')}
-                    </div>
-                    <div style={{ color: 'var(--v2-danger)' }}>{abortBannerDesc}</div>
-                  </div>
-                ) : null}
-
-                {obsState?.decision ? (
-                  <div className="v2-obs-item">
-                    <div className="v2-obs-label" style={{ color: 'var(--v2-amber)' }}>
-                      {t('osV2.l3.decisionNeed')}
-                    </div>
-                    <div style={{ color: 'var(--text-primary)' }}>{obsState.decision}</div>
-                  </div>
-                ) : null}
-
-                {obsState?.tail?.text ? (
-                  <div className="v2-obs-item">
-                    <div className="v2-obs-label">{t('osV2.l3.currentTail')}</div>
-                    <div>{obsState.tail.text}</div>
-                  </div>
-                ) : null}
-
-                {recentHappened.length > 0 ? (
-                  <div className="v2-obs-item">
-                    <div className="v2-obs-label">{t('osV2.l3.happened')}</div>
-                    <ul style={{ margin: 0, paddingLeft: 16 }}>
-                      {recentHappened.map((line, i) => (
-                        <li key={i} style={{ marginBottom: 3 }}>
-                          {line}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-              </div>
-            ) : (
-              <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                {t('osV2.l3.observerEmpty')}
-              </div>
-            )}
-          </section>
+          {/* 伴随卡 1：待确认决策公共区（仅导流队列，不在此直接作答；其余为 0 时整块隐藏） */}
+          <OsV2RightAsidePendingDecisions
+            items={pendingDecisionItems}
+            currentSessionId={sessionId}
+            overlaysBySession={overlaysBySession}
+            rawSessionById={rawSessionById}
+            employeeById={employeeById}
+            nowMs={optimisticNowMs}
+            onSelectDecision={handleSelectPendingDecision}
+          />
 
           {/* 伴随卡 2：真实会话文件清单 */}
           <section className="v2-tile-dense v2-aside-card" data-testid="v2-l3-files-card">

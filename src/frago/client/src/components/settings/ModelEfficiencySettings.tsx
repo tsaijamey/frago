@@ -25,11 +25,13 @@ import { formatShortTimestamp } from './modelEfficiencyHelpers';
 interface ModelEfficiencySettingsProps {
   onOpenGeneralSubTab: (sub: GeneralSubTab) => void;
   onActiveModelCountChange?: (count: number) => void;
+  onProxyAdvisoryBadgeChange?: (show: boolean) => void;
 }
 
 export default function ModelEfficiencySettings({
   onOpenGeneralSubTab,
   onActiveModelCountChange,
+  onProxyAdvisoryBadgeChange,
 }: ModelEfficiencySettingsProps) {
   const { t } = useTranslation();
   const {
@@ -37,15 +39,19 @@ export default function ModelEfficiencySettings({
     refreshing,
     probingHarnesses,
     clearingSignalKeys,
+    recheckingProxyAdvisory,
     initialLoadErrorCode,
     refreshErrorCode,
     cooldownErrorCode,
     cooldownClearFeedback,
+    proxyAdvisoryErrorCode,
     harnessErrorCodes,
     refreshCompletedAt,
     subscriptions,
     rankings,
     routingLamp,
+    proxyAdvisory,
+    proxyAdvisoryShowBadge,
     connections,
     readyItems,
     unavailableItems,
@@ -60,8 +66,10 @@ export default function ModelEfficiencySettings({
     triggerFullRefresh,
     retryHarnessProbe,
     clearQuotaSignals,
+    recheckProxy,
     dismissRefreshNotice,
     dismissCooldownNotice,
+    dismissProxyAdvisoryNotice,
   } = useModelEfficiency();
 
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
@@ -72,6 +80,12 @@ export default function ModelEfficiencySettings({
       onActiveModelCountChange?.(activeModelCount);
     }
   }, [activeModelCount, initialLoadErrorCode, loading, onActiveModelCountChange]);
+
+  useEffect(() => {
+    if (!loading) {
+      onProxyAdvisoryBadgeChange?.(proxyAdvisoryShowBadge);
+    }
+  }, [loading, onProxyAdvisoryBadgeChange, proxyAdvisoryShowBadge]);
 
   const handleToggleRowExpand = (candidateKey: string) => {
     setExpandedKey((prev) => (prev === candidateKey ? null : candidateKey));
@@ -245,6 +259,11 @@ export default function ModelEfficiencySettings({
       {/* Runtime Model Routing Status Lamp (Top Bar下方, Zone A 上方) */}
       <ModelRoutingLampBar
         routingLamp={routingLamp}
+        proxyAdvisory={proxyAdvisory}
+        recheckingProxyAdvisory={recheckingProxyAdvisory}
+        proxyAdvisoryErrorCode={proxyAdvisoryErrorCode}
+        onRecheckProxy={() => void recheckProxy()}
+        onDismissProxyAdvisoryNotice={dismissProxyAdvisoryNotice}
         recommendations={rankings?.recommendations}
         readyItems={readyItems}
         neverProbed={isNeverProbed}
@@ -289,6 +308,7 @@ export default function ModelEfficiencySettings({
       {/* Zone C */}
       <ProfileConnectionsSection
         connections={connections}
+        proxyAdvisory={proxyAdvisory}
         readyItems={readyItems}
         onJumpToProfiles={() => onOpenGeneralSubTab('profiles')}
       />

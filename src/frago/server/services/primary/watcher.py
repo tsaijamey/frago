@@ -10,11 +10,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_STARTUP_WATCH_WINDOW_SECONDS = 7 * 86400
+_DEFAULT_STORE_SYNC_INTERVAL_SECONDS = 3.0
+_ACTIVE_WATCH_STATES: frozenset[str] = frozenset(
+    {"active", "rollover_pending", "rolling_over"}
+)
 
 
 def _resolve_conv_transcript_target(svc: Any, conv_key: str) -> tuple[str, str]:
@@ -28,14 +35,14 @@ def _resolve_conv_transcript_target(svc: Any, conv_key: str) -> tuple[str, str]:
 
     default_kernel = "coreagent" if is_kernel_disabled("claude") else "claude"
     meta = getattr(svc, "_conv_session_meta", {}).get(conv_key)
-    if meta:
+    if meta and meta.get("agent_kernel"):
         return str(meta.get("agent_kernel") or default_kernel), str(
             meta.get("cwd") or str(Path.home())
         )
     runner = getattr(svc, "_pa_tmux_runner", None)
     if runner is not None and hasattr(runner, "session_meta"):
         rmeta = runner.session_meta(conv_key)
-        if rmeta:
+        if rmeta and rmeta.get("agent_kernel"):
             return str(rmeta.get("agent_kernel") or default_kernel), str(
                 rmeta.get("cwd") or str(Path.home())
             )
@@ -74,7 +81,8 @@ def _verdict_to_turn_completion(
         done=done,
         final_text=text,
         last_uuid=marker,
-        tool_decision_cards=[],
+        session_id=native_sid or None,
+        tool_decision_cards=list(getattr(verdict, "tool_decision_cards", ()) or ()),
     )
 
 
@@ -117,7 +125,10 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
         path = locate_transcript(sid, cwd=cwd)
         if path is None:
             return None
-        return evaluate_file(path)
+        tc = evaluate_file(path)
+        if tc is not None and not getattr(tc, "session_id", None):
+            tc.session_id = sid
+        return tc
 
     if kernel == "coreagent":
         from frago.server.services.routing.channel_route_resolver import (
@@ -130,7 +141,10 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
         path = coreagent_store.find_session_file(core_sid)
         if path is None:
             return None
-        return evaluate_file(path)
+        tc = evaluate_file(path)
+        if tc is not None and not getattr(tc, "session_id", None):
+            tc.session_id = core_sid
+        return tc
 
     from frago.server.services.routing.channel_route_resolver import (
         session_id_for_conv_kernel,
@@ -154,7 +168,8 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
                 done=bool(turn.done),
                 final_text=turn.text or "",
                 last_uuid=marker if turn.done else None,
-                tool_decision_cards=[],
+                session_id=native_sid or None,
+                tool_decision_cards=list(getattr(turn, "tool_decision_cards", ()) or ()),
             )
         verdict = adapter.probe_turn_completion(native_sid)
         if getattr(verdict, "unknown", False):
@@ -207,7 +222,10 @@ def watch_poll(
             return None, None
         if since_mtime is not None and mtime <= since_mtime:
             return mtime, None  # 未变，跳过全量解析
-        return mtime, evaluate_file(path)
+        tc = evaluate_file(path)
+        if tc is not None and not getattr(tc, "session_id", None):
+            tc.session_id = sid
+        return mtime, tc
 
     if kernel == "coreagent":
         from frago.server.services.routing.channel_route_resolver import (
@@ -226,7 +244,10 @@ def watch_poll(
             return None, None
         if since_mtime is not None and mtime <= since_mtime:
             return mtime, None
-        return mtime, evaluate_file(path)
+        tc = evaluate_file(path)
+        if tc is not None and not getattr(tc, "session_id", None):
+            tc.session_id = core_sid
+        return mtime, tc
 
     if kernel == "opencode":
         from frago.server.services.routing.channel_route_resolver import (
@@ -262,7 +283,8 @@ def watch_poll(
                 done=bool(turn.done),
                 final_text=turn.text or "",
                 last_uuid=marker,
-                tool_decision_cards=[],
+                session_id=native_sid or None,
+                tool_decision_cards=list(getattr(turn, "tool_decision_cards", ()) or ()),
             )
         verdict = get_kernel_session_adapter("opencode").probe_turn_completion(native_sid)
         if getattr(verdict, "unknown", False):
@@ -414,17 +436,336 @@ def _should_advance_marker(deliver_result: Any) -> bool:
     return True
 
 
-def seed_marker(
-    svc: Any, conv_key: str | None, *, session_id: str | None = None
-) -> None:
-    """把该 ``(conv_key, session_id)`` 的 last_delivered_marker 锚到 transcript 当前 tail（baseline）。
+def _watched_convs_set(svc: Any) -> set[str]:
+    watched = getattr(svc, "_watched_channel_convs", None)
+    if not isinstance(watched, set):
+        watched = set()
+        svc._watched_channel_convs = watched
+    return watched
 
-    仅允许在真冷启动或显式换代/compact 初始化时调用；严禁常规热轮调用覆写未投终答。
+
+def _apply_hydrated_route_to_caches(
+    svc: Any,
+    conv_key: str,
+    route: dict[str, Any],
+    row: dict[str, Any] | None = None,
+    *,
+    session_svc: Any | None = None,
+) -> dict[str, Any]:
+    """将持久化出站路由回灌进内存路由缓存（不覆盖进程内已有的更新路由）。"""
+    route_cache = getattr(svc, "_conv_route_cache", None)
+    if not isinstance(route_cache, dict):
+        route_cache = {}
+        svc._conv_route_cache = route_cache
+    existing = route_cache.get(conv_key)
+    if not isinstance(existing, dict) or not existing:
+        route_cache[conv_key] = dict(route)
+        effective_route = dict(route)
+    else:
+        effective_route = dict(existing)
+        if not effective_route.get("reply_context") and route.get("reply_context"):
+            effective_route["reply_context"] = dict(route["reply_context"])
+        if not effective_route.get("session_id") and route.get("session_id"):
+            effective_route["session_id"] = route["session_id"]
+        if not effective_route.get("employee_id") and route.get("employee_id"):
+            effective_route["employee_id"] = route["employee_id"]
+        route_cache[conv_key] = effective_route
+
+    rc_cache = getattr(svc, "_reply_context_cache", None)
+    if isinstance(rc_cache, dict):
+        reply_ctx = effective_route.get("reply_context")
+        ch = str(effective_route.get("channel") or "").strip()
+        if isinstance(reply_ctx, dict) and reply_ctx:
+            rc_cache.setdefault(f"conv:{conv_key}", dict(reply_ctx))
+            if ch:
+                rc_cache.setdefault(f"channel:{ch}", dict(reply_ctx))
+
+    if isinstance(row, dict):
+        meta_map = getattr(svc, "_conv_session_meta", None)
+        if isinstance(meta_map, dict):
+            cur_meta = meta_map.get(conv_key)
+            if not isinstance(cur_meta, dict):
+                cur_meta = {}
+                meta_map[conv_key] = cur_meta
+            cur_meta.setdefault("conv_key", conv_key)
+            slot_key = str(row.get("slot_key") or "").strip()
+            if slot_key:
+                cur_meta["slot_key"] = slot_key
+            active_sid = str(row.get("active_session_id") or "").strip()
+            if active_sid:
+                cur_meta["session_id"] = active_sid
+                if session_svc is not None and not cur_meta.get("agent_kernel"):
+                    try:
+                        rec = session_svc.store.get(active_sid)
+                        if rec is not None:
+                            if getattr(rec, "agent_kernel", None):
+                                cur_meta["agent_kernel"] = str(rec.agent_kernel)
+                            if getattr(rec, "cwd", None) and not cur_meta.get("cwd"):
+                                cur_meta["cwd"] = str(rec.cwd)
+                            if getattr(rec, "employee_id", None) and not cur_meta.get("employee_id"):
+                                cur_meta["employee_id"] = str(rec.employee_id)
+                    except Exception:  # noqa: BLE001
+                        logger.debug(
+                            "Lookup session kernel during route hydration failed (sid=%s)",
+                            active_sid,
+                            exc_info=True,
+                        )
+            emp = str(row.get("outbound_employee_id") or "").strip()
+            if emp and not cur_meta.get("employee_id"):
+                cur_meta["employee_id"] = emp
+            gen = row.get("active_generation")
+            if gen is not None:
+                cur_meta["generation"] = int(gen)
+    return effective_route
+
+
+def hydrate_conv_route_from_store(svc: Any, conv_key: str) -> dict[str, Any] | None:
+    """按需从 SQLite ``channel_conversations`` 懒加载并缓存单条外部渠道出站路由。"""
+    clean_conv = str(conv_key or "").strip()
+    if not clean_conv or clean_conv == "__fallback__":
+        return None
+    try:
+        from frago.session.service import (
+            SessionOntologyService,
+            can_write_ontology_store,
+            resolve_persisted_outbound_route,
+        )
+
+        session_svc = SessionOntologyService()
+        if not can_write_ontology_store(session_svc):
+            return None
+        row = session_svc.get_channel_conversation(clean_conv)
+        if not isinstance(row, dict):
+            return None
+        route = resolve_persisted_outbound_route(row)
+        if not route:
+            return None
+        return _apply_hydrated_route_to_caches(
+            svc, clean_conv, route, row, session_svc=session_svc
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("Hydrate persisted route failed for conv=%s", clean_conv, exc_info=True)
+        return None
+
+
+def hydrate_channel_routes_on_startup(
+    svc: Any,
+    *,
+    active_window_seconds: int = _DEFAULT_STARTUP_WATCH_WINDOW_SECONDS,
+) -> int:
+    """服务启动时从 SQLite ``channel_conversations`` 回灌出站路由与近期活跃受监看集。
+
+    防惊群契约：
+    - 存在 ``last_delivered_turn_marker``：按持久化游标锚定，重启窗口内新产出的终答会立即补投；
+    - 切代新代尚无本代游标（``last_delivered_session_id != active_session_id``）：保留 ``None``，不吞新代首答；
+    - 升级前老行 ``last_delivered_turn_marker IS NULL``：启动回灌时锚定到当前 transcript 尾部，
+      防止升级/重启后把历史旧消息惊群重发给用户，仅投递此后新产出的回复。
+    """
+    try:
+        from frago.session.service import (
+            SessionOntologyService,
+            can_write_ontology_store,
+            resolve_persisted_outbound_route,
+        )
+
+        session_svc = SessionOntologyService()
+        if not can_write_ontology_store(session_svc):
+            return 0
+        rows = session_svc.list_channel_conversations()
+    except Exception:  # noqa: BLE001
+        logger.debug("Startup hydrate channel routes failed", exc_info=True)
+        return 0
+
+    now_ts = int(time.time())
+    cutoff_ts = now_ts - max(0, int(active_window_seconds))
+    max_updated = int(getattr(svc, "_channel_watch_sync_ts", 0) or 0)
+    watched = _watched_convs_set(svc)
+    hydrated_count = 0
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_updated = int(row.get("updated_at") or 0)
+        if row_updated > max_updated:
+            max_updated = row_updated
+        state = str(row.get("state") or "").strip()
+        if state not in _ACTIVE_WATCH_STATES:
+            continue
+        conv_key = str(row.get("conv_key") or "").strip()
+        if not conv_key or conv_key == "__fallback__":
+            continue
+        route = resolve_persisted_outbound_route(row)
+        if not route:
+            continue
+        _apply_hydrated_route_to_caches(svc, conv_key, route, row, session_svc=session_svc)
+        hydrated_count += 1
+
+        active_sid = str(row.get("active_session_id") or "").strip()
+        if not active_sid:
+            continue
+        if active_window_seconds > 0 and row_updated < cutoff_ts:
+            continue
+
+        watched.add(conv_key)
+        persisted_marker = str(row.get("last_delivered_turn_marker") or "").strip()
+        persisted_sid = str(row.get("last_delivered_session_id") or "").strip()
+        marker_key = (conv_key, active_sid)
+        if marker_key in svc._last_delivered_marker:
+            continue
+        if persisted_marker:
+            if not persisted_sid or persisted_sid == active_sid:
+                svc._last_delivered_marker[marker_key] = persisted_marker
+            else:
+                svc._last_delivered_marker[marker_key] = None
+        else:
+            # 老对话升级无持久化游标：启动锚定当前尾部防历史消息惊群重发。
+            try:
+                tc = svc._eval_conv_transcript(conv_key)
+            except Exception:  # noqa: BLE001
+                tc = None
+            svc._last_delivered_marker[marker_key] = tc.last_uuid if tc else None
+
+    svc._channel_watch_sync_ts = max_updated
+    svc._channel_watch_last_poll_mono = time.monotonic()
+    return hydrated_count
+
+
+def ensure_conv_watched(
+    svc: Any,
+    conv_key: str,
+    *,
+    session_id: str | None = None,
+    clear_mtime: bool = True,
+) -> bool:
+    """将指定外部渠道对话纳入转发器监看集合，并按需回灌路由与清 mtime 缓存。"""
+    clean_conv = str(conv_key or "").strip()
+    if not clean_conv or clean_conv == "__fallback__":
+        return False
+    watched = _watched_convs_set(svc)
+    watched.add(clean_conv)
+    route = (getattr(svc, "_conv_route_cache", None) or {}).get(clean_conv)
+    if not isinstance(route, dict) or not route:
+        route = hydrate_conv_route_from_store(svc, clean_conv)
+    clean_sid = str(session_id or "").strip()
+    if clean_sid:
+        meta_map = getattr(svc, "_conv_session_meta", None)
+        if isinstance(meta_map, dict):
+            entry = meta_map.setdefault(clean_conv, {})
+            entry["session_id"] = clean_sid
+        if isinstance(route, dict):
+            svc._conv_route_cache.setdefault(clean_conv, dict(route))["session_id"] = clean_sid
+    if clear_mtime and isinstance(getattr(svc, "_watch_mtime", None), dict):
+        svc._watch_mtime.pop(clean_conv, None)
+    return bool(route)
+
+
+def sync_watched_convs_from_store(
+    svc: Any,
+    *,
+    min_interval_s: float = _DEFAULT_STORE_SYNC_INTERVAL_SECONDS,
+) -> int:
+    """轻量索引轮询跨进程变更（如独立进程触发的 CallbackInbox 唤醒超过 7 天窗口的老对话）。"""
+    if not getattr(svc, "_store_watch_sync_enabled", False):
+        return 0
+    now_mono = time.monotonic()
+    last_mono = float(getattr(svc, "_channel_watch_last_poll_mono", 0.0) or 0.0)
+    if min_interval_s > 0.0 and (now_mono - last_mono) < min_interval_s:
+        return 0
+    svc._channel_watch_last_poll_mono = now_mono
+
+    try:
+        from frago.session.service import (
+            SessionOntologyService,
+            can_write_ontology_store,
+            resolve_persisted_outbound_route,
+        )
+
+        session_svc = SessionOntologyService()
+        if not can_write_ontology_store(session_svc):
+            return 0
+        since_ts = int(getattr(svc, "_channel_watch_sync_ts", 0) or 0)
+        rows = session_svc.list_channel_conversations_updated_since(since_ts)
+    except Exception:  # noqa: BLE001
+        logger.debug("Incremental channel watch sync failed", exc_info=True)
+        return 0
+
+    added = 0
+    max_ts = int(getattr(svc, "_channel_watch_sync_ts", 0) or 0)
+    watched = _watched_convs_set(svc)
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_updated = int(row.get("updated_at") or 0)
+        if row_updated > max_ts:
+            max_ts = row_updated
+        state = str(row.get("state") or "").strip()
+        if state not in _ACTIVE_WATCH_STATES:
+            continue
+        conv_key = str(row.get("conv_key") or "").strip()
+        active_sid = str(row.get("active_session_id") or "").strip()
+        if not conv_key or conv_key == "__fallback__" or not active_sid:
+            continue
+        route = resolve_persisted_outbound_route(row)
+        if not route:
+            continue
+        _apply_hydrated_route_to_caches(svc, conv_key, route, row, session_svc=session_svc)
+        if conv_key not in watched:
+            added += 1
+        watched.add(conv_key)
+        if isinstance(getattr(svc, "_watch_mtime", None), dict):
+            svc._watch_mtime.pop(conv_key, None)
+    svc._channel_watch_sync_ts = max_ts
+    return added
+
+
+def seed_marker(
+    svc: Any,
+    conv_key: str | None,
+    *,
+    session_id: str | None = None,
+    force_anchor_tail: bool = False,
+) -> None:
+    """把该 ``(conv_key, session_id)`` 的 last_delivered_marker 锚定到权威基线。
+
+    契约（PM-RELEASE-20261228-CHANNEL-RESTART-DELIVERY-1）：
+    - 默认（``force_anchor_tail=False``，用于重启预热与冷接管）：优先读取 SQLite
+      ``channel_conversations.last_delivered_turn_marker``；若已存在持久化投递游标且与当前
+      ``session_id`` 匹配（或未绑 ``last_delivered_session_id``），锚定为该持久化游标，
+      严禁用当前 transcript 尾部覆写，防止吞掉重启窗口内刚完成的未投终答；
+      若切代至新 ``session_id``（``last_delivered_session_id != session_id``），
+      保持 ``None`` 以确保新代首轮终答不被旧代游标误吞；
+    - 仅当数据库无持久化游标（老对话首次接管或纯新建首跑）或显式 ``force_anchor_tail=True``
+      （如 ``/compact`` 压缩收尾）时，才锚定为当前 transcript 尾部防历史消息惊群重发。
     """
     if not conv_key:
         return
     tc = svc._eval_conv_transcript(conv_key)
-    sid = (session_id or "").strip() or resolve_conv_session_id(svc, conv_key)
+    tc_sid = str(getattr(tc, "session_id", "") or "").strip() if tc is not None else ""
+    sid = (session_id or "").strip() or tc_sid or resolve_conv_session_id(svc, conv_key)
+
+    if not force_anchor_tail:
+        try:
+            from frago.session.service import (
+                SessionOntologyService,
+                can_write_ontology_store,
+            )
+
+            session_svc = SessionOntologyService()
+            if can_write_ontology_store(session_svc):
+                row = session_svc.get_channel_conversation(conv_key)
+                if isinstance(row, dict):
+                    persisted_marker = str(row.get("last_delivered_turn_marker") or "").strip()
+                    persisted_sid = str(row.get("last_delivered_session_id") or "").strip()
+                    if persisted_marker:
+                        if not persisted_sid or not sid or persisted_sid == sid:
+                            svc._last_delivered_marker[(conv_key, sid)] = persisted_marker
+                            return
+                        # 切代后新代尚未投递：绝不以当前尾部覆盖，也不混用旧代游标
+                        svc._last_delivered_marker.setdefault((conv_key, sid), None)
+                        return
+        except Exception:  # noqa: BLE001
+            logger.debug("Read persisted marker in seed_marker failed for conv=%s", conv_key, exc_info=True)
+
     svc._last_delivered_marker[(conv_key, sid)] = tc.last_uuid if tc else None
 
 
@@ -486,6 +827,8 @@ async def flush_conv_delivery(
             route = dict(cached) if isinstance(cached, dict) and cached else None
 
         if not route:
+            route = hydrate_conv_route_from_store(svc, conv_key)
+        if not route:
             return False
 
         since = None if bypass_mtime_cache else svc._watch_mtime.get(conv_key)
@@ -498,8 +841,10 @@ async def flush_conv_delivery(
         if not marker:
             return False
 
+        tc_sid = str(getattr(tc, "session_id", "") or "").strip()
         session_id = (
-            str(route.get("session_id") or "").strip()
+            tc_sid
+            or str(route.get("session_id") or "").strip()
             or resolve_conv_session_id(svc, conv_key)
         )
         employee_id = (
@@ -571,13 +916,25 @@ async def flush_conv_delivery(
 
 
 async def watch_tick(svc: Any, fallback_key: str) -> None:
-    """转发器一拍：遍历活会话，经单对话投递锁刷清每条新终答。"""
+    """转发器一拍：遍历内存池活会话与持久化外部受监看对话并集，经单对话投递锁刷清每条新终答。"""
+    sync_watched_convs_from_store(svc)
+
+    ordered_keys: list[str] = []
+    seen: set[str] = set()
     runner = svc._pa_tmux_runner
-    if runner is None:
-        return
-    for key in runner.active_session_keys():
-        if key == fallback_key:
-            continue  # fallback 无 conv 归属，无处投递
+    if runner is not None:
+        for key in runner.active_session_keys():
+            if key and key != fallback_key and key not in seen:
+                ordered_keys.append(key)
+                seen.add(key)
+    watched = getattr(svc, "_watched_channel_convs", None)
+    if isinstance(watched, set) and watched:
+        for key in sorted(watched):
+            if key and key != fallback_key and key not in seen:
+                ordered_keys.append(key)
+                seen.add(key)
+
+    for key in ordered_keys:
         await flush_conv_delivery(
             svc,
             key,

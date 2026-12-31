@@ -480,6 +480,9 @@ class CodexTurn:
     last_stop_at: str | None = None
     """本轮终结记录的 ISO8601 时间戳；未终结时为 None。"""
 
+    tool_decision_cards: tuple[dict[str, Any], ...] = ()
+    """本轮工具调用通过 ``frago (app )?ask`` 产出的结构化决策卡列表。"""
+
 
 def latest_turn_from_path(path: Path) -> CodexTurn | None:
     """从指定 rollout JSONL 文件读取最新一轮的完成状态、停止时刻与终答。"""
@@ -487,12 +490,16 @@ def latest_turn_from_path(path: Path) -> CodexTurn | None:
     if not records:
         return None
 
+    from frago.decision_inbox.card_parser import extract_tool_decision_card_if_valid
+
     started_turn: str | None = None
     complete: dict[str, Any] | None = None
     last_is_complete = False
     assistant_text: str | None = None
     stop_reason: str | None = None
     last_stop_at: str | None = None
+    turn_tool_calls: dict[str, tuple[str, Any]] = {}
+    turn_tool_cards: list[dict[str, Any]] = []
 
     for record in records:
         payload = _payload(record)
@@ -505,6 +512,8 @@ def latest_turn_from_path(path: Path) -> CodexTurn | None:
                 last_is_complete = False
                 stop_reason = None
                 last_stop_at = None
+                turn_tool_calls.clear()
+                turn_tool_cards.clear()
             elif kind == "task_complete":
                 complete = payload
                 last_is_complete = True
@@ -524,15 +533,46 @@ def latest_turn_from_path(path: Path) -> CodexTurn | None:
                 msg = payload.get("message")
                 if isinstance(msg, str) and msg.strip():
                     assistant_text = msg.strip()
-        elif (
-            record.get("type") == "response_item"
-            and kind == "message"
-            and payload.get("role") == "assistant"
-        ):
-            text = _message_text(payload)
-            if text:
-                assistant_text = text
+        elif record.get("type") == "response_item":
+            if kind == "message" and payload.get("role") == "assistant":
+                text = _message_text(payload)
+                if text:
+                    assistant_text = text
+            elif kind in ("function_call", "custom_tool_call"):
+                call_id = str(payload.get("call_id") or payload.get("id") or "").strip()
+                tname = str(payload.get("name") or "").strip()
+                targs = payload.get("arguments")
+                if targs is None:
+                    targs = payload.get("input")
+                if call_id:
+                    turn_tool_calls[call_id] = (tname, targs)
+            elif kind in ("function_call_output", "custom_tool_call_output"):
+                call_id = str(payload.get("call_id") or payload.get("id") or "").strip()
+                paired = turn_tool_calls.get(call_id) if call_id else None
+                if paired is not None:
+                    raw_output = payload.get("output")
+                    output_text = (
+                        raw_output
+                        if isinstance(raw_output, str)
+                        else json.dumps(raw_output, ensure_ascii=False)
+                        if raw_output is not None
+                        else ""
+                    )
+                    is_err = bool(payload.get("is_error") is True)
+                    if (
+                        not is_err
+                        and isinstance(output_text, str)
+                        and re.search(r"(?i)process exited with code\s+[1-9]\d*", output_text)
+                    ):
+                        # Codex exec output envelope often encodes "Process exited with code N"
+                        is_err = True
+                    detail = extract_tool_decision_card_if_valid(
+                        paired[0], paired[1], output_text, is_error=is_err
+                    )
+                    if detail is not None:
+                        turn_tool_cards.append(detail)
 
+    cards_tuple = tuple(turn_tool_cards)
     if complete is None and not last_is_complete:
         # 窗口里只有开始、没有结束：本轮还在跑。
         return CodexTurn(
@@ -542,6 +582,7 @@ def latest_turn_from_path(path: Path) -> CodexTurn | None:
             error=None,
             stop_reason=None,
             last_stop_at=None,
+            tool_decision_cards=cards_tuple,
         )
     if not last_is_complete:
         return CodexTurn(
@@ -551,6 +592,7 @@ def latest_turn_from_path(path: Path) -> CodexTurn | None:
             error=None,
             stop_reason=None,
             last_stop_at=None,
+            tool_decision_cards=cards_tuple,
         )
 
     payload = complete or {}
@@ -568,6 +610,7 @@ def latest_turn_from_path(path: Path) -> CodexTurn | None:
         error=error or None,
         stop_reason=stop_reason or "end_turn",
         last_stop_at=last_stop_at,
+        tool_decision_cards=cards_tuple,
     )
 
 

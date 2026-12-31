@@ -54,6 +54,8 @@ from frago.agent_driver.driver import (
     CompletionVerdict,
     LaunchCtx,
     PaneMatcher,
+    StartupBlockerRule,
+    StartupReadinessSpec,
     register_driver,
 )
 from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError, _pane_tail
@@ -73,6 +75,8 @@ logger = logging.getLogger(__name__)
 # 留着审批门就等于让第一次写文件卡住整轮。真人自己敲 codex 时这些开关一个都不在。
 _BASE_FLAGS = (
     "-c check_for_update_on_startup=false "
+    "-c notice.hide_full_access_warning=true "
+    "-c notice.hide_rate_limit_model_nudge=true "
     "--dangerously-bypass-hook-trust "
     "--dangerously-bypass-approvals-and-sandbox"
 )
@@ -122,20 +126,29 @@ _LOCK_SCREEN = (
     r"|this\s+conversation\s+is\s+open\s+in\s+another\s+app"
 )
 _FATAL_STARTUP = re.compile(rf"(?i){_LOCK_SCREEN}")
+# codex-cli 0.155.1 启动后 ~1.2s 先渲染含 ``model: loading`` 的过渡横幅（此时无页脚），
+# 约 2.8s 才切入登录菜单或真正就绪态。若无稳定页脚，绝不能在该过渡帧上抢跑判就绪。
+_MODEL_LOADING = re.compile(
+    r"(?mi)^\s*│?\s*model:\s+loading(?:\s+/model\b|\s*│|\s*$)"
+)
 
 
 class _CodexReady:
-    """就绪 = 结构信号在 **且** 屏上没有致命的启动失败。鸭子兼容 ``PaneMatcher``。
+    """就绪 = 结构信号在 **且** 屏上没有致命的启动失败 **且** 不停留在 ``model: loading`` 过渡帧。
 
-    多加的那半句判据是全部要点：只看结构信号的话，一屏"横幅在、会话已经起不来"会被
-    判成就绪，用户那句话就被打进了 shell。判不出就绪时 ``open()`` 会带着末屏抛启动失败，
-    那份末屏里就写着 codex 自己报的原因——比空等十分钟强得多。
+    多加的那半句判据是全部要点：只看结构信号的话，一屏"横幅在、会话已经起不来"或
+    ``codex 0.155.1`` 的 ``model: loading`` 过渡帧会被判成就绪；若底部已出现真实状态页脚
+    ``<model> · <dir>``（极少数版本顶栏不重绘的场景），则放行不误拦。
     """
 
     name = "codex-ready"
 
     def matches(self, text: str) -> bool:
-        return _READY_SIGNAL.matches(text) and _FATAL_STARTUP.search(text) is None
+        if _FATAL_STARTUP.search(text) is not None:
+            return False
+        if _MODEL_LOADING.search(text) is not None:
+            return _DONE_FOOTER.matches(text)
+        return _READY_SIGNAL.matches(text)
 
 
 _READY = _CodexReady()
@@ -195,6 +208,8 @@ def awaiting_input(pane_ansi: str) -> bool:
         return False
     if _NEEDS_INPUT.matches(plain):
         return False
+    if _MODEL_LOADING.search(plain) is not None and not _DONE_FOOTER.matches(plain):
+        return False
     if re.search(r"codex\s+-c\s+check_for_update_on_startup", plain):
         return False
     return _READY.matches(plain) or (_PROMPT_LINE_RE.search(plain) is not None)
@@ -253,7 +268,8 @@ _NEEDS_INPUT = _CodexNeedsInput(
     name="codex-needs-input",
     pattern=(
         r"(?i:invalid api key|api key.*(?:invalid|expired)"
-        r"|not\s+logged\s+in|unauthorized|authentication\s+failed"
+        r"|not\s+logged\s+in|not\s+signed\s+in|unauthorized|authentication\s+failed"
+        r"|sign\s+in\s+with\s+(?:chatgpt|device\s+code)|provide\s+your\s+own\s+api\s+key"
         r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
         r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)"
         r"|choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
@@ -501,6 +517,9 @@ _CODEX_COLD_START_SPEC = ColdStartSpec(
         r"invalid\s+api\s+key",
         r"api\s+key[^\n]{0,40}(?:invalid|expired)",
         r"not\s+logged\s+in",
+        r"not\s+signed\s+in",
+        r"sign\s+in\s+with\s+(?:chatgpt|device\s+code)",
+        r"provide\s+your\s+own\s+api\s+key",
         r"authentication\s+failed",
         r"please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue)",
         _LOCK_SCREEN,
@@ -1092,11 +1111,15 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             turn.turn_id,
             turn.error,
         )
+        from frago.agent_driver.startup_readiness import classify_turn_error_verdict
+
+        v_status, v_reason = classify_turn_error_verdict("codex", turn.error)
         return CompletionVerdict(
             done=True,
             text=f"{_TURN_ERROR_NOTE}{turn.error}",
             marker=turn.turn_id,
-            status="error",
+            status=v_status,
+            reason_code=v_reason,
         )
     if turn.stop_reason == "request_user_input":
         return CompletionVerdict(
@@ -1277,6 +1300,148 @@ def _list_native_models() -> list[dict[str, str]]:
     return items
 
 
+def _prepare_config_seed(ctx: LaunchCtx) -> list[str]:
+    """Tier B：启动前幂等补齐 Codex 工作目录信任（基于 rollout 原目录 realpath 锁定）。"""
+    effective_cwd = _resolve_launch_cwd(ctx)
+    abspath = os.path.realpath(effective_cwd) if effective_cwd else ""
+    text = ""
+    path = _config_path()
+    if path.exists():
+        with contextlib.suppress(OSError):
+            text = path.read_text(encoding="utf-8")
+    already = bool(abspath) and _already_trusted(text, abspath)
+    _ensure_workspace_trusted(effective_cwd)
+    return [] if already else ["seed_codex_workspace_trust"]
+
+
+def _probe_readiness(ctx: LaunchCtx) -> dict[str, Any]:
+    """100% 纯只读探测 Codex CLI 启动前置就绪态（零磁盘写入、零网络请求）。"""
+    located = find_agent_cli("codex")
+    installed = bool(located)
+
+    effective_cwd = _resolve_launch_cwd(ctx)
+    abspath = os.path.realpath(effective_cwd) if effective_cwd else ""
+    text = ""
+    path = _config_path()
+    if path.exists():
+        with contextlib.suppress(OSError):
+            text = path.read_text(encoding="utf-8")
+    ws_trusted = bool(abspath) and _already_trusted(text, abspath)
+
+    prerequisites: list[dict[str, Any]] = [
+        {
+            "kind": "binary_installed",
+            "satisfied": installed,
+            "tier": "fail_fast_human_required",
+            "detail": "已检测到 codex CLI" if installed else "未检测到 codex CLI",
+            **({} if installed else {"reason_code": "kernel_unavailable"}),
+        },
+        {
+            "kind": "workspace_trusted",
+            "satisfied": ws_trusted,
+            "tier": "idempotent_config_seed",
+            "detail": (
+                "当前目录已在 config.toml 标记 trusted"
+                if ws_trusted
+                else "当前目录尚未预写信任（启动前自动幂等补缺）"
+            ),
+        },
+        {
+            "kind": "permission_mode_bypassed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "启动命令携带 --dangerously-bypass-hook-trust 与 --dangerously-bypass-approvals-and-sandbox",
+        },
+        {
+            "kind": "update_modal_suppressed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "启动命令携带 -c check_for_update_on_startup=false 从源头静音更新弹窗",
+        },
+        {
+            "kind": "runtime_notice_suppressed",
+            "satisfied": True,
+            "tier": "source_env_or_flag",
+            "detail": "会话级参数静音 full_access_warning 与 rate_limit_model_nudge 横幅",
+        },
+    ]
+
+    auto_actions: list[str] = [] if ws_trusted else ["seed_codex_workspace_trust"]
+    blocking_reasons: list[str] = []
+    if not installed:
+        status = "kernel_missing"
+        blocking_reasons.append("kernel_unavailable")
+    elif auto_actions:
+        status = "needs_auto_prepare"
+    else:
+        status = "ready"
+
+    return {
+        "kernel": "codex",
+        "display_name": "Codex CLI",
+        "status": status,
+        "installed": installed,
+        "binary_path": located,
+        "prerequisites": prerequisites,
+        "blocking_reasons": blocking_reasons,
+        "auto_prepare_actions": auto_actions,
+        "telemetry_enabled": False,
+    }
+
+
+_CODEX_STARTUP_READINESS_SPEC = StartupReadinessSpec(
+    probe_readiness=_probe_readiness,
+    prepare_env_and_flags=None,
+    prepare_config_seed=_prepare_config_seed,
+    pre_ready_modal_handlers=(),
+    startup_blocker_rules=(
+        StartupBlockerRule(
+            name="codex-single-writer-lock",
+            reason_code="startup_single_writer_locked",
+            pattern=_LOCK_SCREEN,
+            streak_required=2,
+            remediation_hint="该会话已在其他终端或客户端打开，请先关闭另一处窗口后重试。",
+        ),
+        StartupBlockerRule(
+            name="codex-session-missing",
+            reason_code="startup_session_missing",
+            pattern=r"No\s+saved\s+session\s+found\s+with\s+ID",
+            streak_required=1,
+            remediation_hint="原会话记录不存在，请新建会话继续。",
+        ),
+        StartupBlockerRule(
+            name="codex-workspace-trust",
+            reason_code="startup_trust_required",
+            pattern=(
+                r"Do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+directory"
+                r"|Choose\s+working\s+directory\s+to\s+resume\s+this\s+session"
+            ),
+            streak_required=2,
+            remediation_hint="请确认该工作目录信任权限后重试。",
+        ),
+        StartupBlockerRule(
+            name="codex-quota-billing",
+            reason_code="startup_quota_or_billing_blocked",
+            pattern=r"insufficient\s+(?:credit|balance|quota)|quota\s+exceeded",
+            streak_required=2,
+            remediation_hint="请检查账号额度或切换可用模型后重试。",
+        ),
+        StartupBlockerRule(
+            name="codex-auth-wall",
+            reason_code="startup_auth_required",
+            pattern=(
+                r"not\s+logged\s+in|not\s+signed\s+in|invalid\s+api\s+key"
+                r"|api\s+key[^\n]{0,40}(?:invalid|expired)"
+                r"|sign\s+in\s+with\s+(?:chatgpt|device\s+code)|provide\s+your\s+own\s+api\s+key"
+                r"|authentication\s+failed|please\s+(?:run\s*/?login|log\s*in|sign\s+in)"
+            ),
+            streak_required=2,
+            remediation_hint="请先完成 Codex CLI 登录或核查连接凭据后重试。",
+        ),
+    ),
+)
+
+
 register_driver(
     AgentDriver(
         agent_type="codex",
@@ -1314,5 +1479,6 @@ register_driver(
         patch_tool_names=("apply_patch",),
         cold_start_spec=_CODEX_COLD_START_SPEC,
         resolve_launch_cwd=_resolve_launch_cwd,
+        startup_readiness=_CODEX_STARTUP_READINESS_SPEC,
     )
 )

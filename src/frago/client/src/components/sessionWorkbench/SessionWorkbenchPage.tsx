@@ -57,6 +57,7 @@ import NewSessionModal, { type NewSessionDraft } from './NewSessionModal';
 import SessionMenu from './SessionMenu';
 import SessionTimeline from './SessionTimeline';
 import { useSessionPins } from '@/hooks/useSessionPins';
+import { useSessionIndexHealth } from '@/hooks/useSessionIndexHealth';
 import { useSessionToday, type SessionTodayState } from '@/hooks/useSessionToday';
 import {
   expandSessionGroupIds,
@@ -360,6 +361,11 @@ export default function SessionWorkbenchPage() {
     [rawToday.picked, promotedTodayIds]
   );
   const sessions = useWorkbenchSessions(isForYou, rawPickedToday, { selectedId });
+  const indexHealth = useSessionIndexHealth({
+    onSynced: () => {
+      void sessions.reload();
+    },
+  });
   const pickedToday = useMemo(
     () => expandSessionGroupIds(sessions.sessions, rawToday.picked),
     [sessions.sessions, rawToday.picked]
@@ -1572,6 +1578,7 @@ export default function SessionWorkbenchPage() {
           onToggleNew={() => setCreatingNew((v) => !v)}
           inbox={inbox}
           isInboxOpen={isInboxOpen}
+          indexHealth={indexHealth}
           onOpenInbox={(proposalId) => {
             setCreatingNew(false);
             setStackPopover(null);

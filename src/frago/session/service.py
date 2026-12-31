@@ -24,11 +24,14 @@ NEVER imports `frago.server` or `frago.cli`.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -53,6 +56,8 @@ from frago.ontology.runtime import (
     build_enqueue_or_dispatch_next_task_contract,
     build_interrupt_and_restart_send_contract,
     build_launch_agent_session_contract,
+    build_reconcile_placeholder_handle_contract,
+    build_reconcile_stalled_sessions_contract,
     build_record_session_step_contract,
     build_rollover_channel_session_contract,
     build_terminate_agent_session_contract,
@@ -73,6 +78,204 @@ logger = logging.getLogger(__name__)
 
 TERMINAL_STATES: frozenset[str] = frozenset({"completed", "error", "cancelled"})
 ZOMBIE_IDLE_TIMEOUT_SECONDS: int = 6 * 60 * 60  # 6 hours
+
+_NON_PERSISTABLE_OUTBOUND_CHANNELS: frozenset[str] = frozenset({
+    "cli",
+    "internal",
+    "reflection",
+    "scheduled_task",
+    "schedule_notice",
+    "system",
+    "heartbeat",
+    "worker_done",
+    "agent_completed",
+    "agent_failed",
+    "recovered_failed_task",
+    "reply_failed",
+})
+
+_ALLOWED_OUTBOUND_REPLY_CONTEXT_KEYS: frozenset[str] = frozenset({
+    "chat_id",
+    "chat_name",
+    "chat_type",
+    "message_id",
+    "parent_message_id",
+    "root_id",
+    "thread_id",
+    "thread_ts",
+    "sender_id",
+    "sender",
+    "sender_name",
+    "open_id",
+    "user_id",
+    "receive_id",
+    "receive_id_type",
+    "channel_id",
+    "channel",
+    "secret_profile",
+    "team_id",
+    "conversation_id",
+    "service_url",
+    "reply_to",
+    "subject",
+    "from_addr",
+    "to_addr",
+    "message_thread_id",
+    "is_group",
+})
+
+_SENSITIVE_ROUTE_KEY_RE = re.compile(
+    r"(?:token|password|passwd|api[_-]?key|cookie|authorization|auth[_-]?header|"
+    r"credential|private[_-]?key|bearer|access[_-]?key|app[_-]?secret|client[_-]?secret|"
+    r"session[_-]?secret|signing[_-]?secret)",
+    re.IGNORECASE,
+)
+_SECRET_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SECRET_VALUE_PREFIXES: tuple[str, ...] = (
+    "bearer ",
+    "basic ",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "pypi-",
+)
+_KNOWN_EXTERNAL_CHANNEL_FAMILIES: frozenset[str] = frozenset(
+    {"feishu", "lark", "slack", "email", "voice", "teams", "wechat"}
+)
+_EXPLICIT_CHAT_TYPES: frozenset[str] = frozenset(
+    {"p2p", "group", "private", "direct", "topic"}
+)
+
+
+def sanitize_outbound_reply_context(
+    reply_context: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Filter inbound ``reply_context`` through strict routing allowlist & credential denylist.
+
+    ``secret_profile`` only retains a clean profile identifier (never raw secrets/tokens).
+    """
+    if not isinstance(reply_context, Mapping):
+        return {}
+    clean: dict[str, Any] = {}
+    for raw_k, raw_v in reply_context.items():
+        key = str(raw_k or "").strip()
+        if not key or key not in _ALLOWED_OUTBOUND_REPLY_CONTEXT_KEYS:
+            continue
+        if key != "secret_profile" and (
+            "secret" in key.lower() or _SENSITIVE_ROUTE_KEY_RE.search(key)
+        ):
+            continue
+        if raw_v is None:
+            continue
+        if isinstance(raw_v, bool | int | float):
+            if key == "secret_profile":
+                continue
+            clean[key] = raw_v
+        elif isinstance(raw_v, str):
+            val = raw_v.strip()
+            if not val:
+                continue
+            val_low = val.lower()
+            if any(val_low.startswith(pref) for pref in _SECRET_VALUE_PREFIXES):
+                continue
+            if key == "secret_profile" and not _SECRET_PROFILE_NAME_RE.match(val):
+                continue
+            clean[key] = val[:512]
+    return clean
+
+
+def resolve_persisted_outbound_route(
+    row: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Resolve an outbound delivery route from a persisted ``channel_conversations`` row.
+
+    Prefers explicitly persisted ``outbound_channel`` + sanitized ``outbound_reply_context_json``;
+    for legacy pre-v4 rows where those columns are NULL, falls back purely deterministically
+    from ``conv_key`` without guessing ``chat_type`` from ``oc_`` prefixes.
+    """
+    if not isinstance(row, Mapping):
+        return None
+    conv_key = str(row.get("conv_key") or "").strip()
+    if not conv_key or conv_key == "__fallback__":
+        return None
+
+    persisted_channel = str(row.get("outbound_channel") or "").strip()
+    persisted_ctx: dict[str, Any] = {}
+    raw_json = row.get("outbound_reply_context_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError):
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, Mapping):
+                persisted_ctx = sanitize_outbound_reply_context(parsed)
+
+    derived_channel = ""
+    derived_ctx: dict[str, Any] = {}
+    if (not persisted_channel or not persisted_ctx) and ":" in conv_key:
+        parts = conv_key.split(":")
+        prefix = parts[0].strip().lower()
+        if prefix in _KNOWN_EXTERNAL_CHANNEL_FAMILIES:
+            target_id = parts[-1].strip()
+            if target_id:
+                if len(parts) >= 3:
+                    middle = parts[1].strip()
+                    if prefix in {"feishu", "lark"} and middle.lower() not in _EXPLICIT_CHAT_TYPES:
+                        derived_channel = ":".join(parts[:-1]).strip()
+                        derived_ctx = {"chat_id": target_id}
+                        if _SECRET_PROFILE_NAME_RE.match(middle):
+                            derived_ctx["secret_profile"] = middle
+                    elif middle.lower() in _EXPLICIT_CHAT_TYPES:
+                        derived_channel = prefix
+                        if prefix in {"feishu", "lark", "wechat"}:
+                            derived_ctx = {"chat_id": target_id, "chat_type": middle}
+                        elif prefix == "slack":
+                            derived_ctx = {"channel_id": target_id}
+                        elif prefix in {"email", "voice"}:
+                            derived_ctx = {"sender_id": target_id}
+                        elif prefix == "teams":
+                            derived_ctx = {"conversation_id": target_id}
+                    else:
+                        derived_channel = ":".join(parts[:-1]).strip()
+                        if prefix == "slack":
+                            derived_ctx = {"channel_id": target_id}
+                        elif prefix in {"email", "voice"}:
+                            derived_ctx = {"sender_id": target_id}
+                        elif prefix == "teams":
+                            derived_ctx = {"conversation_id": target_id}
+                        else:
+                            derived_ctx = {"chat_id": target_id}
+                else:
+                    derived_channel = prefix
+                    if prefix in {"feishu", "lark", "wechat"}:
+                        derived_ctx = {"chat_id": target_id}
+                    elif prefix == "slack":
+                        derived_ctx = {"channel_id": target_id}
+                    elif prefix in {"email", "voice"}:
+                        derived_ctx = {"sender_id": target_id}
+                    elif prefix == "teams":
+                        derived_ctx = {"conversation_id": target_id}
+
+    eff_channel = persisted_channel or derived_channel
+    eff_ctx = persisted_ctx or derived_ctx
+    if not eff_channel or eff_channel.lower() in _NON_PERSISTABLE_OUTBOUND_CHANNELS:
+        return None
+    if not eff_ctx:
+        return None
+
+    route: dict[str, Any] = {
+        "channel": eff_channel,
+        "conv_key": conv_key,
+        "reply_context": eff_ctx,
+    }
+    sid = str(row.get("active_session_id") or "").strip()
+    emp = str(row.get("outbound_employee_id") or "").strip()
+    if sid:
+        route["session_id"] = sid
+    if emp:
+        route["employee_id"] = emp
+    return route
 
 
 class StaleTurnEventError(ActionContractError):
@@ -107,6 +310,25 @@ _INTERRUPT_AND_RESTART_SEND_CONTRACT = build_interrupt_and_restart_send_contract
 _ROLLOVER_CHANNEL_SESSION_CONTRACT = build_rollover_channel_session_contract(
     _SESSION_ACTION_CONTRACTS
 )
+_RECONCILE_PLACEHOLDER_HANDLE_CONTRACT = build_reconcile_placeholder_handle_contract(
+    _SESSION_ACTION_CONTRACTS
+)
+_RECONCILE_STALLED_SESSIONS_CONTRACT = build_reconcile_stalled_sessions_contract(
+    _SESSION_ACTION_CONTRACTS
+)
+
+_TERMINATION_ARCHIVE_HOOKS: list[Any] = []
+
+
+def register_termination_archive_hook(callback: Any) -> None:
+    """Register an event-driven O(1) single-session archive callback invoked on session termination."""
+    if callable(callback) and callback not in _TERMINATION_ARCHIVE_HOOKS:
+        _TERMINATION_ARCHIVE_HOOKS.append(callback)
+
+
+def clear_termination_archive_hooks() -> None:
+    """Test helper: clear registered termination archive callbacks."""
+    _TERMINATION_ARCHIVE_HOOKS.clear()
 
 
 class SessionOntologyService:
@@ -375,7 +597,280 @@ class SessionOntologyService:
             raise ActionContractError(
                 f"Session '{clean_sid}' disappeared from the store while terminating as '{clean_status}'."
             )
+        for hook_cb in tuple(_TERMINATION_ARCHIVE_HOOKS):
+            with contextlib.suppress(Exception):
+                hook_cb(clean_sid, updated.agent_kernel)
         return updated
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Top-1 Ring 3 Actions: reconcile_placeholder_handle & reconcile_zombies
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @ontological_action(_RECONCILE_PLACEHOLDER_HANDLE_CONTRACT)
+    def reconcile_placeholder_handle(
+        self,
+        *,
+        handle_id: str,
+        canonical_session_id: str,
+        agent_kernel: str | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically migrate placeholder handle attribution to canonical_session_id and close old handle."""
+        clean_handle = str(handle_id or "").strip()
+        clean_canon = str(canonical_session_id or "").strip()
+        if not clean_handle or not clean_canon or clean_handle == clean_canon:
+            raise ActionContractError(
+                "handle_id and canonical_session_id MUST be non-empty and distinct."
+            )
+
+        handle_rec = self._store.get(clean_handle)
+        canon_rec = self._store.get(clean_canon)
+
+        migrated_fields: list[str] = []
+        if handle_rec is not None:
+            if canon_rec is None:
+                new_extra = dict(handle_rec.extra or {})
+                new_extra["claimed_from_handle"] = clean_handle
+                canon_rec = SessionOntologyRecord(
+                    session_id=clean_canon,
+                    agent_kernel=agent_kernel or handle_rec.agent_kernel,
+                    origin=handle_rec.origin,
+                    lifecycle_state=(
+                        "running"
+                        if handle_rec.lifecycle_state in {"running", "queued"}
+                        else handle_rec.lifecycle_state
+                    ),
+                    is_worker=handle_rec.is_worker,
+                    parent_session_id=handle_rec.parent_session_id,
+                    relation_kind=handle_rec.relation_kind,
+                    cwd=cwd or handle_rec.cwd,
+                    employee_id=handle_rec.employee_id,
+                    prompt_head=handle_rec.prompt_head,
+                    clone_depth=handle_rec.clone_depth,
+                    extra=new_extra,
+                )
+                self._store.save(canon_rec)
+                migrated_fields.extend(["origin", "employee_id", "parent_session_id", "cwd"])
+            else:
+                # Invariant: NEVER overwrite terminal lifecycle_state on canonical session!
+                changed = False
+                if not canon_rec.employee_id and handle_rec.employee_id:
+                    canon_rec.employee_id = handle_rec.employee_id
+                    migrated_fields.append("employee_id")
+                    changed = True
+                if not canon_rec.parent_session_id and handle_rec.parent_session_id and handle_rec.parent_session_id != clean_canon:
+                    canon_rec.parent_session_id = handle_rec.parent_session_id
+                    if not canon_rec.relation_kind:
+                        canon_rec.relation_kind = handle_rec.relation_kind or (
+                            "dispatch" if handle_rec.is_worker else "clone"
+                        )
+                    if handle_rec.is_worker and not canon_rec.is_worker:
+                        canon_rec.is_worker = True
+                    if handle_rec.clone_depth and not canon_rec.clone_depth:
+                        canon_rec.clone_depth = handle_rec.clone_depth
+                    migrated_fields.append("parent_session_id")
+                    changed = True
+                if (not canon_rec.origin or canon_rec.origin == "terminal") and handle_rec.origin:
+                    canon_rec.origin = handle_rec.origin
+                    migrated_fields.append("origin")
+                    changed = True
+                if not canon_rec.cwd and (cwd or handle_rec.cwd):
+                    canon_rec.cwd = cwd or handle_rec.cwd
+                    migrated_fields.append("cwd")
+                    changed = True
+                if not canon_rec.relation_kind and handle_rec.relation_kind:
+                    canon_rec.relation_kind = handle_rec.relation_kind
+                    changed = True
+                if changed:
+                    canon_rec.extra = dict(canon_rec.extra or {})
+                    canon_rec.extra.setdefault("claimed_from_handle", clean_handle)
+                    self._store.save(canon_rec)
+
+            if handle_rec.lifecycle_state not in TERMINAL_STATES:
+                handle_rec.lifecycle_state = "cancelled"
+                handle_rec.summary = f"superseded_by_canonical:{clean_canon}"
+                handle_rec.extra = dict(handle_rec.extra or {})
+                handle_rec.extra["close_reason"] = "superseded_by_canonical"
+                handle_rec.extra["superseded_by"] = clean_canon
+                handle_rec.extra["is_placeholder_handle"] = True
+                self._store.save(handle_rec)
+                handle_closed_state = "cancelled"
+            else:
+                handle_rec.extra = dict(handle_rec.extra or {})
+                handle_rec.extra.setdefault("close_reason", "superseded_by_canonical")
+                handle_rec.extra.setdefault("superseded_by", clean_canon)
+                handle_rec.extra["is_placeholder_handle"] = True
+                self._store.save(handle_rec)
+                handle_closed_state = "already_terminal"
+        else:
+            handle_closed_state = "not_found"
+
+        return {
+            "handle_id": clean_handle,
+            "canonical_session_id": clean_canon,
+            "handle_closed_state": handle_closed_state,
+            "migrated_fields": migrated_fields,
+        }
+
+    @ontological_action(_RECONCILE_STALLED_SESSIONS_CONTRACT)
+    def reconcile_zombies(
+        self,
+        *,
+        apply: bool = False,
+        session_ids: Sequence[str] | None = None,
+        live_tmux_ids: set[str] | frozenset[str] | None = None,
+        core_alive: Mapping[str, bool] | None = None,
+        active_dispatch_targets: set[str] | frozenset[str] | None = None,
+        backup_dir: Path | None = None,
+        now_s: float | None = None,
+        min_age_s: float = 86400.0,
+        transcript_status_resolver: Any = None,
+    ) -> dict[str, Any]:
+        """Three-tier precise zombie convergence with automatic DB snapshot backup & triple live-process exemption."""
+        import shutil
+
+        from frago.ontology.projectors import is_placeholder_session_handle
+
+        cur_s = float(now_s if now_s is not None else time.time())
+        target_filter = {str(s).strip() for s in session_ids if str(s or "").strip()} if session_ids else None
+
+        # Triple live-process whitelist (tmux ∪ coreagent ∪ active dispatch targets)
+        live_set: set[str] = set()
+        if live_tmux_ids is not None:
+            live_set.update(str(s) for s in live_tmux_ids if s)
+        if core_alive is not None:
+            live_set.update(str(s) for s, alive in core_alive.items() if alive)
+        if active_dispatch_targets is not None:
+            live_set.update(str(s) for s in active_dispatch_targets if s)
+
+        if live_tmux_ids is None and core_alive is None and active_dispatch_targets is None:
+            with contextlib.suppress(Exception):
+                probes = collect_live_runtime_probes(now_s=cur_s)
+                live_set.update(probes.live_tmux_ids)
+                live_set.update(probes.live_drive_pids)
+                live_set.update(probes.live_core_markers)
+                live_set.update(probes.live_dispatch_targets)
+
+        all_recs = self._store.list_all()
+        by_sid = {r.session_id: r for r in all_recs if r.session_id}
+
+        tiers: dict[str, list[dict[str, Any]]] = {
+            "tier1_bound_placeholder": [],
+            "tier2_empty_unclaimed": [],
+            "tier3_dead_with_steps": [],
+        }
+        skipped_live_ids: list[str] = []
+        skipped_fresh_ids: list[str] = []
+        planned: list[tuple[SessionOntologyRecord, str, str, str]] = []
+
+        def _default_derive_tier3_status(rec: SessionOntologyRecord) -> str:
+            if callable(transcript_status_resolver):
+                resolved = str(transcript_status_resolver(rec) or "").strip().lower()
+                if resolved in {"completed", "error", "cancelled"}:
+                    return resolved
+            try:
+                from frago.session import record_reader
+
+                recs = record_reader.read_records(rec.session_id, tail=True, limit=10)
+                if recs:
+                    last = recs[-1]
+                    if last.kind == "error":
+                        return "error"
+                    if last.kind in {"tool.call", "agent.think", "user.say"}:
+                        return "error"
+                    if last.kind == "agent.say":
+                        return "completed"
+            except Exception:
+                pass
+            return "error"
+
+        for rec in all_recs:
+            sid = rec.session_id
+            if target_filter is not None and sid not in target_filter:
+                continue
+            lc = str(rec.lifecycle_state or "").strip().lower()
+            if lc not in {"running", "queued"}:
+                continue
+            if sid in live_set:
+                skipped_live_ids.append(sid)
+                continue
+
+            extra = rec.extra if isinstance(rec.extra, dict) else {}
+            superseded_by = str(extra.get("superseded_by") or "").strip()
+            canon_target = by_sid.get(superseded_by) if superseded_by else None
+            raw_upd = rec.updated_at if rec.updated_at else rec.created_at
+            if isinstance(raw_upd, (int, float)) and not isinstance(raw_upd, bool) and raw_upd > 0:
+                updated_s = float(raw_upd)
+            else:
+                updated_s = _parse_iso_epoch(raw_upd) or 0.0
+            age_s = max(0.0, cur_s - updated_s) if updated_s > 0 else float(min_age_s)
+
+            # Tier 1: bound placeholder whose canonical session exists/terminal
+            if superseded_by and (
+                canon_target is None
+                or str(canon_target.lifecycle_state or "").strip().lower() in TERMINAL_STATES
+                or superseded_by != sid
+            ):
+                planned.append((rec, "cancelled", "superseded_by_canonical", "tier1_bound_placeholder"))
+                tiers["tier1_bound_placeholder"].append(
+                    {"session_id": sid, "target_state": "cancelled", "reason": "superseded_by_canonical", "superseded_by": superseded_by}
+                )
+                continue
+
+            # Explicit single/batch request bypasses 24h threshold if not live; global sweep enforces min_age_s
+            effective_min_age = 0.0 if target_filter is not None else float(min_age_s)
+            if age_s < effective_min_age:
+                skipped_fresh_ids.append(sid)
+                continue
+
+            # Tier 2: >24h unclaimed empty handle (step_count == 0, no live process)
+            if int(rec.step_count or 0) == 0 or is_placeholder_session_handle(
+                sid, extra=extra, has_transcript=False, step_count=int(rec.step_count or 0)
+            ):
+                planned.append((rec, "cancelled", "stale_unclaimed_placeholder", "tier2_empty_unclaimed"))
+                tiers["tier2_empty_unclaimed"].append(
+                    {"session_id": sid, "target_state": "cancelled", "reason": "stale_unclaimed_placeholder", "age_s": int(age_s)}
+                )
+                continue
+
+            # Tier 3: >24h with real steps & dead process -> inspect native transcript
+            derived_state = _default_derive_tier3_status(rec)
+            reason = "transcript_derived_completed" if derived_state == "completed" else "transcript_derived_error"
+            planned.append((rec, derived_state, reason, "tier3_dead_with_steps"))
+            tiers["tier3_dead_with_steps"].append(
+                {"session_id": sid, "target_state": derived_state, "reason": reason, "age_s": int(age_s)}
+            )
+
+        backup_path_str: str | None = None
+        reconciled_ids: list[str] = []
+        if apply and planned:
+            db_path = Path(self._store.store_path)
+            if db_path.exists():
+                bdir = Path(backup_dir) if backup_dir is not None else db_path.parent
+                bdir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                backup_file = bdir / f"{db_path.stem}.backup-{stamp}{db_path.suffix}"
+                shutil.copy2(db_path, backup_file)
+                backup_path_str = str(backup_file)
+            for rec, target_state, reason, _tier_key in planned:
+                rec.lifecycle_state = target_state
+                rec.summary = reason
+                rec.extra = dict(rec.extra or {})
+                rec.extra["close_reason"] = reason
+                self._store.save(rec)
+                reconciled_ids.append(rec.session_id)
+
+        return {
+            "apply": bool(apply),
+            "dry_run": not apply,
+            "backup_path": backup_path_str,
+            "total_candidates": len(planned),
+            "reconciled_count": len(reconciled_ids),
+            "reconciled_ids": reconciled_ids,
+            "skipped_live_ids": skipped_live_ids,
+            "skipped_fresh_ids": skipped_fresh_ids,
+            "tiers": tiers,
+        }
 
     # ──────────────────────────────────────────────────────────────────────────
     # Ring 3 Action 5: adopt_existing_session
@@ -633,6 +1128,17 @@ class SessionOntologyService:
 
         if use_two_phase_lock:
             inject_stack = contextlib.ExitStack()
+            guard_release_lock = threading.Lock()
+            guard_released = False
+
+            def _release_inject_guard() -> None:
+                nonlocal guard_released
+                with guard_release_lock:
+                    if guard_released:
+                        return
+                    guard_released = True
+                inject_stack.close()
+
             try:
                 # 阶段 1（决策段）：仅在队列锁内判定忙闲与抢占注入锁，判定后立刻释放队列锁。
                 with queue_lock_fn(clean_sid):
@@ -648,7 +1154,7 @@ class SessionOntologyService:
                         )
                         if not inject_acquired:
                             # 并发直发命中第一条消息的注入锁：平滑转入 Next Task 队列，绝不报错打回。
-                            inject_stack.close()
+                            _release_inject_guard()
                             return _run_enqueue(
                                 eff_block="running",
                                 eff_suspended=effective_suspended,
@@ -662,20 +1168,32 @@ class SessionOntologyService:
                             rec=rec,
                         )
 
-                # 阶段 2（派发等待段）：已释放队列锁，仅持注入锁执行投喂与同步等待。
-                disp_res = dispatch_fn(
-                    session_id=clean_sid,
-                    message=message,
-                    attachments=list(attachments or ()),
-                    skills=list(skills or ()),
-                    employees=list(employees or ()),
-                    source=source,
-                    agent_kernel_id=resolved_kernel,
-                    origin=resolved_origin,
-                )
+                # 阶段 2（投喂段）：已释放队列锁，仅在消息投喂并确认落盘前持有注入锁；
+                # 驱动确认落盘触发 on_submitted 后秒级放锁，绝不横跨 180s 整轮等待持锁。
+                dispatch_kwargs: dict[str, Any] = {
+                    "session_id": clean_sid,
+                    "message": message,
+                    "attachments": list(attachments or ()),
+                    "skills": list(skills or ()),
+                    "employees": list(employees or ()),
+                    "source": source,
+                    "agent_kernel_id": resolved_kernel,
+                    "origin": resolved_origin,
+                }
+                supports_on_submitted = False
+                with contextlib.suppress(TypeError, ValueError):
+                    sig = inspect.signature(dispatch_fn)
+                    supports_on_submitted = "on_submitted" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                if supports_on_submitted:
+                    dispatch_kwargs["on_submitted"] = _release_inject_guard
+                disp_res = dispatch_fn(**dispatch_kwargs)
             finally:
-                # 先彻底释放注入锁，再进入阶段 3 队列收尾，杜绝持注入锁反拿队列锁的反向套锁。
-                inject_stack.close()
+                # 兜底确保未触发 on_submitted 的失败/早退路径也彻底释放注入锁，
+                # 杜绝持注入锁反拿队列锁的反向套锁。
+                _release_inject_guard()
 
             res_dict = _finalize_dispatch(
                 disp_res,
@@ -1376,7 +1894,11 @@ class SessionOntologyService:
         parts = clean.split(":")
         channel_id = parts[0].strip() or "channel"
         if len(parts) >= 3:
-            return (channel_id, parts[2].strip(), parts[1].strip())
+            # 严禁将多机器人配置档（如 cli_xxx）或 oc_ 前缀误判为 chat_type。
+            middle = parts[1].strip()
+            known_chat_types = {"p2p", "group", "private", "direct", "topic"}
+            chat_type = middle if middle.lower() in known_chat_types else ""
+            return (channel_id, parts[-1].strip(), chat_type)
         return (channel_id, parts[1].strip(), "")
 
     def get_channel_conversation(self, conv_key: str) -> dict[str, Any] | None:
@@ -1384,6 +1906,12 @@ class SessionOntologyService:
 
     def list_channel_conversations(self) -> list[dict[str, Any]]:
         return self._store.list_channel_conversations()
+
+    def list_channel_conversations_updated_since(self, since_ts: int) -> list[dict[str, Any]]:
+        return self._store.list_channel_conversations_updated_since(since_ts)
+
+    def find_channel_conversation_by_active_session(self, session_id: str) -> dict[str, Any] | None:
+        return self._store.find_channel_conversation_by_active_session(session_id)
 
     def get_channel_conversation_generations(self, conv_key: str) -> list[dict[str, Any]]:
         return self._store.get_channel_conversation_generations(conv_key)
@@ -2155,6 +2683,144 @@ class SessionOntologyService:
                 ((session_id or "").strip() or None, clean_marker, now_ts, clean_conv),
             )
         return True
+
+    def upsert_channel_outbound_route(
+        self,
+        conv_key: str,
+        *,
+        channel: str,
+        reply_context: Mapping[str, Any] | None = None,
+        session_id: str | None = None,
+        employee_id: str | None = None,
+        agent_kernel: str | None = None,
+    ) -> bool:
+        """Atomically persist sanitized external outbound route onto ``channel_conversations`` (~R)."""
+        clean_conv = str(conv_key or "").strip()
+        clean_channel = str(channel or "").strip()
+        if not clean_conv or clean_conv == "__fallback__" or not clean_channel:
+            return False
+        ch_low = clean_channel.lower()
+        if ch_low in _NON_PERSISTABLE_OUTBOUND_CHANNELS:
+            return False
+
+        sanitized_ctx = sanitize_outbound_reply_context(reply_context)
+        ctx_json = (
+            json.dumps(sanitized_ctx, ensure_ascii=False, separators=(",", ":"))
+            if sanitized_ctx
+            else None
+        )
+        clean_sid = (str(session_id or "").strip()) or None
+        clean_emp = (str(employee_id or "").strip()) or None
+        explicit_chat_id = str(
+            sanitized_ctx.get("chat_id")
+            or sanitized_ctx.get("channel_id")
+            or sanitized_ctx.get("sender_id")
+            or sanitized_ctx.get("sender")
+            or ""
+        ).strip()
+        explicit_chat_type = str(sanitized_ctx.get("chat_type") or "").strip()
+        base_ch = clean_channel.split(":", 1)[0].strip() if ":" in clean_channel else clean_channel
+
+        now_ts = int(time.time())
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM channel_conversations WHERE conv_key = ?",
+                (clean_conv,),
+            ).fetchone()
+            if row is None:
+                self._ensure_channel_conv_row_unlocked(
+                    conn,
+                    conv_key=clean_conv,
+                    channel_id=base_ch,
+                    chat_id=explicit_chat_id,
+                    chat_type=explicit_chat_type,
+                    active_session_id=clean_sid,
+                    agent_kernel=str(agent_kernel or "").strip(),
+                    now_ts=now_ts,
+                )
+                row = conn.execute(
+                    "SELECT * FROM channel_conversations WHERE conv_key = ?",
+                    (clean_conv,),
+                ).fetchone()
+            cur = dict(row) if row is not None else {}
+            eff_chat_id = explicit_chat_id or str(cur.get("chat_id") or "").strip()
+            eff_chat_type = explicit_chat_type or str(cur.get("chat_type") or "").strip()
+            eff_ctx_json = ctx_json if ctx_json is not None else cur.get("outbound_reply_context_json")
+            eff_emp = clean_emp if clean_emp is not None else cur.get("outbound_employee_id")
+            eff_sid = clean_sid if clean_sid is not None else cur.get("active_session_id")
+            eff_updated = max(now_ts, int(cur.get("updated_at") or 0))
+            conn.execute(
+                """
+                UPDATE channel_conversations
+                SET outbound_channel = ?,
+                    outbound_reply_context_json = ?,
+                    outbound_employee_id = ?,
+                    chat_id = ?,
+                    chat_type = ?,
+                    active_session_id = COALESCE(active_session_id, ?),
+                    updated_at = ?
+                WHERE conv_key = ?
+                """,
+                (
+                    clean_channel,
+                    eff_ctx_json,
+                    eff_emp,
+                    eff_chat_id,
+                    eff_chat_type,
+                    eff_sid,
+                    eff_updated,
+                    clean_conv,
+                ),
+            )
+        return True
+
+    def touch_channel_callback_wakeup(self, session_id: str) -> str | None:
+        """Strictly-monotonically bump ``updated_at`` for the channel conversation bound to ``session_id``.
+
+        Works across processes (even when ``PrimaryAgentService._instance`` is None in a
+        worker/CLI process) so the running server watcher discovers and monitors the woken
+        external channel session regardless of warm_convs or age windows.
+        """
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid or not self._store._has_any_backing_file():
+            return None
+        now_ts = int(time.time())
+        with self._store._borrow_conn() as conn, self._store._write_tx(conn):
+            row = conn.execute(
+                """
+                SELECT conv_key, updated_at FROM channel_conversations
+                WHERE active_session_id = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (clean_sid,),
+            ).fetchone()
+            if row is None:
+                gen = conn.execute(
+                    """
+                    SELECT conv_key FROM channel_conversation_generations
+                    WHERE session_id = ?
+                    ORDER BY generation DESC
+                    LIMIT 1
+                    """,
+                    (clean_sid,),
+                ).fetchone()
+                if gen is None:
+                    return None
+                row = conn.execute(
+                    "SELECT conv_key, updated_at FROM channel_conversations WHERE conv_key = ?",
+                    (str(gen["conv_key"]),),
+                ).fetchone()
+                if row is None:
+                    return None
+            conv_key = str(row["conv_key"])
+            prev_ts = int(row["updated_at"] or 0)
+            next_ts = max(now_ts, prev_ts + 1)
+            conn.execute(
+                "UPDATE channel_conversations SET updated_at = ? WHERE conv_key = ?",
+                (next_ts, conv_key),
+            )
+            return conv_key
 
     def resolve_effective_callback_target(
         self,

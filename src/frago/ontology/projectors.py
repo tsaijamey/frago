@@ -36,9 +36,10 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from frago.ontology.contracts import BUILTIN_DEFINED_CLASSES
@@ -66,15 +67,25 @@ from frago.ontology.runtime import (
     KERNEL_MODE_PINNED,
     KERNEL_NO_CONNECTION,
     KERNEL_NOT_INSTALLED,
+    KERNEL_STARTUP_POLICY_VERSION,
+    KERNEL_STARTUP_PREREQUISITE_KINDS,
+    KERNEL_STARTUP_READINESS_STATES,
+    KERNEL_STARTUP_REMEDIATION_TIERS,
     KERNEL_UNKNOWN,
     ROLE_MAIN,
     ROLE_WORKER,
+    SESSION_LAUNCH_FAILURE_CODES,
+    SESSION_VALID_DELIVERY_SURFACES,
     SESSION_VALID_KERNELS,
     AgentFivePartDecomposition,
+    classify_launch_failure_reason,
     decompose_agent_session,
+    is_human_action_startup_failure,
+    normalize_kernel_id,
     normalize_reporting_profile,
     normalize_session_lifecycle_state,
     normalize_session_origin,
+    render_startup_failure_notice,
 )
 
 CAPABILITY_NATIVE: str = "native"
@@ -92,6 +103,7 @@ AGENT_ORTHOGONAL_FACETS: tuple[str, ...] = (
     "context_watermark",
     "hook_injection",
     "subscription_probe",
+    "startup_readiness",
 )
 
 AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
@@ -105,6 +117,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_NATIVE,
         "hook_injection": CAPABILITY_NATIVE,
         "subscription_probe": CAPABILITY_NATIVE,
+        "startup_readiness": CAPABILITY_ADAPTED,
     },
     "agy": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -116,6 +129,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
         "subscription_probe": CAPABILITY_NATIVE,
+        "startup_readiness": CAPABILITY_ADAPTED,
     },
     "opencode": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -127,6 +141,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
         "subscription_probe": CAPABILITY_ADAPTED,
+        "startup_readiness": CAPABILITY_ADAPTED,
     },
     "codex": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -138,6 +153,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
         "subscription_probe": CAPABILITY_ADAPTED,
+        "startup_readiness": CAPABILITY_ADAPTED,
     },
     "coreagent": {
         "identity_probe": CAPABILITY_NATIVE,
@@ -149,6 +165,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "context_watermark": CAPABILITY_NATIVE,
         "hook_injection": CAPABILITY_NATIVE,
         "subscription_probe": CAPABILITY_UNSUPPORTED,
+        "startup_readiness": CAPABILITY_NATIVE,
     },
 }
 
@@ -858,6 +875,11 @@ CALLBACK_ORPHAN_RUNNING_GRACE_S: float = 300.0
 CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S: float = 1800.0
 CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S: float = 4 * 3600.0
 CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS: int = 2
+CALLBACK_WATCHER_OWNERSHIP_STATES: tuple[str, ...] = (
+    "watcher_owned",
+    "server_adopted",
+    "orphan_reaped",
+)
 CALLBACK_DELIVERY_TRANSITIONS: Mapping[str, frozenset[str]] = {
     "queued": frozenset({"delivering", "failed"}),
     "delivering": frozenset({"delivered", "queued", "failed"}),
@@ -885,6 +907,7 @@ def is_legal_callback_delivery_transition(from_state: str, to_state: str) -> boo
 # ============================================================================
 
 DISPATCH_RUN_STATES: tuple[str, ...] = (
+    "queued",
     "running",
     "awaiting_child_decision",
     "awaiting_callback_delivery",
@@ -897,6 +920,7 @@ DISPATCH_RUN_STATES: tuple[str, ...] = (
 )
 DISPATCH_RUN_ACTIVE_STATES: frozenset[str] = frozenset(
     {
+        "queued",
         "running",
         "awaiting_child_decision",
         "awaiting_callback_delivery",
@@ -1039,6 +1063,8 @@ def derive_dispatch_run_state(
     if not expects_callback:
         if status in ("completed", "failed", "cancelled", "superseded", "sync_finished") or exec_done:
             return "sync_finished"
+        if status == "queued":
+            return "queued"
         return "stalled" if is_stalled else "running"
 
     if status == "cancelled":
@@ -1049,6 +1075,9 @@ def derive_dispatch_run_state(
         return "callback_delivered"
     if status == "failed" or delivery_state == "failed" or reaped_at:
         return "failed_no_callback"
+
+    if status == "queued" and not exec_done:
+        return "queued"
 
     if status == "delivering" or (exec_done and delivery_state in ("queued", "delivering")):
         if is_stalled:
@@ -1910,10 +1939,47 @@ DECISION_INBOX_TRANSITIONS: Mapping[tuple[str, str], str] = {
     ("snoozed", "superseded"): "supersede",
 }
 
+AUTO_SELECT_COUNTDOWN_STATES: frozenset[str] = frozenset(
+    {"none", "armed", "cancelled", "triggered", "superseded"}
+)
+
+AUTO_SELECT_COUNTDOWN_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"cancelled", "triggered", "superseded"}
+)
+
+AUTO_SELECT_COUNTDOWN_TRANSITIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("none", "armed"),
+        ("armed", "cancelled"),
+        ("armed", "triggered"),
+        ("armed", "superseded"),
+    }
+)
+
 
 def is_legal_decision_inbox_transition(from_state: str, to_state: str) -> bool:
     """Return True iff `(from_state, to_state)` is a legal edge of `DecisionInboxState`."""
     return (from_state, to_state) in DECISION_INBOX_TRANSITIONS
+
+
+def is_legal_auto_select_transition(from_state: str, to_state: str) -> bool:
+    """Return True iff `(from_state, to_state)` is a legal edge of `AutoSelectCountdownState`."""
+    return (from_state, to_state) in AUTO_SELECT_COUNTDOWN_TRANSITIONS
+
+
+def _is_human_decision_resolution(resolution: Mapping[str, Any]) -> bool:
+    """Return True iff resolution represents a human-signed approval/rejection (never system auto-select)."""
+    mode = str(resolution.get("mode") or "").strip().lower()
+    principal_kind = str(resolution.get("principal_kind") or "").strip().lower()
+    actor = str(resolution.get("actor") or "").strip().lower()
+    if mode in {
+        "auto_select_countdown",
+        "ttl_recommended_fallback",
+        "ttl_safe_hold",
+        "superseded",
+    }:
+        return False
+    return principal_kind != "system_auto_select" and actor != "system_auto_select"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1925,6 +1991,7 @@ class DecisionInboxProjection:
     state: QualityState
     receipt: InformationEntity | None
     graph: OntologyGraph
+    auto_select_state: QualityState | None = None
 
 
 def project_decision_inbox_item_dict(
@@ -1933,13 +2000,14 @@ def project_decision_inbox_item_dict(
     registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> DecisionInboxProjection:
-    """Project a decision inbox proposal dictionary into `DecisionInboxItem`, `PendingDecisionProcess`, and `DecisionInboxState`."""
+    """Project a decision inbox proposal dictionary into `DecisionInboxItem`, `PendingDecisionProcess`, `DecisionInboxState`, and optional `AutoSelectCountdownState`."""
     registry = registry if registry is not None else get_default_domain_registry()
     g = graph if graph is not None else OntologyGraph()
     proposal_id = str(raw_item.get("proposal_id", "")).strip()
     dedup_key = str(raw_item.get("dedup_key", "")).strip()
     title = str(raw_item.get("title") or raw_item.get("question") or "").strip()
     status = str(raw_item.get("status", "pending")).strip() or "pending"
+    auto_state_val = str(raw_item.get("auto_select_state") or "none").strip() or "none"
     if not proposal_id or not dedup_key or not title:
         raise ProjectionValidationError(
             "DecisionInboxItem JSON requires non-empty 'proposal_id', 'dedup_key', and 'title'."
@@ -1947,6 +2015,10 @@ def project_decision_inbox_item_dict(
     if status not in DECISION_INBOX_STATES:
         raise ProjectionValidationError(
             f"DecisionInboxState '{status}' is invalid; expected one of {sorted(DECISION_INBOX_STATES)}."
+        )
+    if auto_state_val not in AUTO_SELECT_COUNTDOWN_STATES:
+        raise ProjectionValidationError(
+            f"AutoSelectCountdownState '{auto_state_val}' is invalid; expected one of {sorted(AUTO_SELECT_COUNTDOWN_STATES)}."
         )
 
     item = registry.create("DecisionInboxItem", uid=f"decision_item:{proposal_id}")
@@ -1968,9 +2040,24 @@ def project_decision_inbox_item_dict(
     g.link(proc, "mutates", item)
     g.link(proc, "exhibits_state", state_obj)
 
+    auto_state_obj: QualityState | None = None
+    if auto_state_val != "none":
+        auto_state_obj = registry.create(
+            "AutoSelectCountdownState",
+            bearer_id=proc.ontological_id(),
+            context_id=f"{proc.ontological_id()}:auto_select",
+            value=auto_state_val,
+        )
+        assert isinstance(auto_state_obj, QualityState)
+        g.link(proc, "exhibits_state", auto_state_obj)
+
     receipt: InformationEntity | None = None
     resolution = raw_item.get("resolution")
-    if status in {"resolved", "rejected"} and isinstance(resolution, Mapping):
+    if (
+        status in {"resolved", "rejected"}
+        and isinstance(resolution, Mapping)
+        and _is_human_decision_resolution(resolution)
+    ):
         receipt_id = str(
             resolution.get("receipt_id") or f"decision_receipt:{proposal_id}"
         ).strip()
@@ -1998,7 +2085,106 @@ def project_decision_inbox_item_dict(
         state=state_obj,
         receipt=receipt,
         graph=g,
+        auto_select_state=auto_state_obj,
     )
+
+
+DECISION_QUEUE_ALLOWED_SCOPES: frozenset[str] = frozenset({"all", "navigable_sessions"})
+DECISION_QUEUE_ALLOWED_SORT_MODES: frozenset[str] = frozenset({"updated_desc", "oldest_first"})
+
+
+def _decision_oldest_sort_key(item: Mapping[str, Any]) -> tuple[float, str]:
+    raw_ts = item.get("card_created_at")
+    if raw_ts is None:
+        raw_ts = item.get("created_at")
+    try:
+        ts_val = float(raw_ts) if raw_ts is not None else 0.0
+    except (TypeError, ValueError):
+        ts_val = 0.0
+    return (ts_val, str(item.get("proposal_id") or ""))
+
+
+def _decision_updated_desc_sort_key(item: Mapping[str, Any]) -> tuple[float, str]:
+    raw_ts = item.get("updated_at")
+    if raw_ts is None:
+        raw_ts = item.get("created_at")
+    try:
+        ts_val = float(raw_ts) if raw_ts is not None else 0.0
+    except (TypeError, ValueError):
+        ts_val = 0.0
+    return (ts_val, str(item.get("proposal_id") or ""))
+
+
+def project_decision_inbox_queue(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    scope: str = "all",
+    status: str | None = None,
+    source: str | None = None,
+    sort: str = "updated_desc",
+    exclude_session_id: str | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """依据 `DecisionInboxItem` 唯一真源契约对全站决策收件箱条目执行过滤、排除当前会话、排序与截断。
+
+    不变量：
+    - `scope="navigable_sessions"` 仅收录 `status == "pending"` 且可点击进入对话会话的交互卡
+      （自动排除 `snoozed`、终态与无对话会话可进的 `schedule` 定时异步提案）；
+    - `exclude_session_id` 先于 `limit` 生效，确保「总 3 含 current → 余 2」「总 5 含 current → 排后取最老前 3 且 total=4」；
+    - `sort="oldest_first"` 严格按卡片自身真实发起时间 `card_created_at` 升序（同秒按 `proposal_id` 稳定排布）。
+    """
+    clean_scope = str(scope or "all").strip().lower() or "all"
+    if clean_scope not in DECISION_QUEUE_ALLOWED_SCOPES:
+        raise ProjectionValidationError(
+            f"DecisionInboxItem scope '{clean_scope}' is invalid; expected one of {sorted(DECISION_QUEUE_ALLOWED_SCOPES)}."
+        )
+    clean_sort = str(sort or "updated_desc").strip().lower() or "updated_desc"
+    if clean_sort not in DECISION_QUEUE_ALLOWED_SORT_MODES:
+        raise ProjectionValidationError(
+            f"DecisionInboxItem sort '{clean_sort}' is invalid; expected one of {sorted(DECISION_QUEUE_ALLOWED_SORT_MODES)}."
+        )
+
+    filtered: list[dict[str, Any]] = [dict(i) for i in items]
+    if clean_scope == "navigable_sessions":
+        filtered = [
+            i
+            for i in filtered
+            if i.get("status") == "pending"
+            and bool(i.get("is_navigable_session"))
+            and bool(str(i.get("session_id") or "").strip())
+            and str(i.get("source") or "") != "schedule"
+        ]
+    else:
+        if status and status != "all":
+            filtered = [i for i in filtered if i.get("status") == status]
+        else:
+            filtered = [i for i in filtered if i.get("status") in {"pending", "snoozed"}]
+
+    if source and source != "all":
+        filtered = [i for i in filtered if i.get("source") == source]
+
+    clean_exclude = str(exclude_session_id or "").strip()
+    if clean_exclude:
+        filtered = [
+            i
+            for i in filtered
+            if str(i.get("session_id") or "").strip() != clean_exclude
+        ]
+
+    if clean_sort == "oldest_first":
+        filtered.sort(key=_decision_oldest_sort_key)
+    else:
+        filtered.sort(key=_decision_updated_desc_sort_key, reverse=True)
+
+    total_matching = len(filtered)
+    out_items = filtered[:limit] if limit is not None and limit >= 0 else filtered
+
+    return {
+        "items": out_items,
+        "total": total_matching,
+        "scope": clean_scope,
+        "sort": clean_sort,
+    }
 
 
 # ============================================================================
@@ -2965,6 +3151,189 @@ def project_serverless_channel(
     )
 
 
+# ============================================================================
+# Host Resource Boundary Policy & Pressure State Shadow Projection (v1.8.0)
+# ============================================================================
+
+HOST_RESOURCE_BOUNDARY_PUBLIC_FIELDS: tuple[str, ...] = (
+    "machine_id",
+    "pressure_state",
+    "soft_limit_ratio",
+    "self_memory_ratio",
+    "self_memory_bytes",
+    "total_memory_bytes",
+    "l0_concurrency_limit",
+    "host_free_ratio",
+    "host_swap_used_ratio",
+    "host_pressure_warning",
+    "host_pressure_critical",
+    "queued_dispatch_count",
+    "managed_cft_bytes",
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HostResourceBoundaryProjection:
+    """Zero-intrusion shadow projection of `MachineRuntimeConfig` (+R),
+    `HostResourcePressureState` (~R), and `HostResourceBoundaryPolicy` (+R).
+    """
+
+    machine_id: str
+    pressure_state: str
+    soft_limit_ratio: float
+    self_memory_ratio: float
+    self_memory_bytes: int
+    total_memory_bytes: int
+    l0_concurrency_limit: int
+    host_free_ratio: float
+    host_swap_used_ratio: float
+    host_pressure_warning: bool
+    host_pressure_critical: bool
+    queued_dispatch_count: int
+    managed_cft_bytes: int
+    machine: Resource
+    pressure_node: QualityState
+    policy: RulePolicy
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {field: getattr(self, field) for field in HOST_RESOURCE_BOUNDARY_PUBLIC_FIELDS}
+
+
+def project_host_resource_boundary(
+    raw_snapshot: Mapping[str, Any],
+    *,
+    queued_job_ids: Sequence[str] = (),
+    browser_group_ids: Sequence[str] = (),
+    daemon_ids: Sequence[str] = (),
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> HostResourceBoundaryProjection:
+    """Pure shadow projector for host resource boundary policy and pressure state.
+
+    All measurements and active resource IDs are explicitly injected by the caller
+    (never reads disk or probes OS directly).
+    """
+    from frago.ontology.runtime import (
+        HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS,
+        HOST_RESOURCE_PRESSURE_STATES,
+        compute_l0_concurrency_limit,
+    )
+
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    machine_id = str(raw_snapshot.get("machine_id") or "local").strip() or "local"
+    pressure_state = str(raw_snapshot.get("pressure_state") or "L0_normal").strip()
+    if pressure_state not in HOST_RESOURCE_PRESSURE_STATES:
+        raise ProjectionValidationError(
+            f"Invalid HostResourcePressureState '{pressure_state}'; "
+            f"expected one of {list(HOST_RESOURCE_PRESSURE_STATES)}."
+        )
+
+    total_bytes = max(0, int(raw_snapshot.get("total_memory_bytes") or 0))
+    self_bytes = max(0, int(raw_snapshot.get("self_memory_bytes") or 0))
+    soft_limit_ratio = float(
+        raw_snapshot.get("soft_limit_ratio")
+        or HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS.get("soft_memory_ratio", 0.60)
+    )
+    self_ratio = (
+        float(raw_snapshot["self_memory_ratio"])
+        if raw_snapshot.get("self_memory_ratio") is not None
+        else (self_bytes / total_bytes if total_bytes > 0 else 0.0)
+    )
+    total_gib = total_bytes / (1024**3) if total_bytes > 0 else 0.0
+    l0_limit = (
+        int(raw_snapshot["l0_concurrency_limit"])
+        if raw_snapshot.get("l0_concurrency_limit") is not None
+        else compute_l0_concurrency_limit(total_gib)
+    )
+    host_free_ratio = float(raw_snapshot.get("host_free_ratio") or 1.0)
+    host_swap_used_ratio = float(raw_snapshot.get("host_swap_used_ratio") or 0.0)
+    host_pressure_warning = bool(raw_snapshot.get("host_pressure_warning", False))
+    host_pressure_critical = bool(raw_snapshot.get("host_pressure_critical", False))
+    managed_cft_bytes = max(0, int(raw_snapshot.get("managed_cft_bytes") or 0))
+
+    machine = registry.create("MachineRuntimeConfig", uid=f"machine:{machine_id}")
+    assert isinstance(machine, Resource)
+    pressure_node = registry.create(
+        "HostResourcePressureState",
+        bearer_id=machine.ontological_id(),
+        context_id=f"machine:{machine_id}:host_resource_pressure",
+        value=pressure_state,
+    )
+    assert isinstance(pressure_node, QualityState)
+    g.link(machine, "exhibits_state", pressure_node, replace_functional=True)
+
+    policy = registry.create(
+        "HostResourceBoundaryPolicy",
+        norm_id="policy:host-resource-boundary",
+    )
+    assert isinstance(policy, RulePolicy)
+    g.register_entity(policy)
+
+    clean_queued_ids: list[str] = []
+    for raw_jid in queued_job_ids:
+        jid = str(raw_jid or "").strip()
+        if not jid:
+            continue
+        clean_queued_ids.append(jid)
+        proc = registry.create("DispatchRunProcess", process_uid=f"dispatch:{jid}")
+        assert isinstance(proc, Process)
+        q_state = registry.create(
+            "DispatchRunState",
+            bearer_id=proc.ontological_id(),
+            context_id=f"dispatch:{jid}:state",
+            value="queued",
+        )
+        assert isinstance(q_state, QualityState)
+        g.link(proc, "exhibits_state", q_state, replace_functional=True)
+        g.link(proc, "governed_by", policy)
+
+    for raw_gid in browser_group_ids:
+        gid = str(raw_gid or "").strip()
+        if not gid:
+            continue
+        grp = registry.create("BrowserTabGroup", uid=f"browser_group:{gid}")
+        assert isinstance(grp, Resource)
+        g.register_entity(grp)
+        bproc = registry.create(
+            "SupervisedDaemonProcess",
+            process_uid=f"daemon:managed_browser:{gid}",
+        )
+        assert isinstance(bproc, Process)
+        g.link(bproc, "mutates", grp)
+        g.link(bproc, "governed_by", policy)
+
+    for raw_did in daemon_ids:
+        did = str(raw_did or "").strip()
+        if not did:
+            continue
+        dproc = registry.create("SupervisedDaemonProcess", process_uid=f"daemon:{did}")
+        assert isinstance(dproc, Process)
+        g.link(dproc, "governed_by", policy)
+
+    return HostResourceBoundaryProjection(
+        machine_id=machine_id,
+        pressure_state=pressure_state,
+        soft_limit_ratio=soft_limit_ratio,
+        self_memory_ratio=self_ratio,
+        self_memory_bytes=self_bytes,
+        total_memory_bytes=total_bytes,
+        l0_concurrency_limit=l0_limit,
+        host_free_ratio=host_free_ratio,
+        host_swap_used_ratio=host_swap_used_ratio,
+        host_pressure_warning=host_pressure_warning,
+        host_pressure_critical=host_pressure_critical,
+        queued_dispatch_count=len(clean_queued_ids),
+        managed_cft_bytes=managed_cft_bytes,
+        machine=machine,
+        pressure_node=pressure_node,
+        policy=policy,
+        graph=g,
+    )
+
+
 class FivePillarShadowProjector:
     """Thin shadow-projector facade sharing one `DomainClassRegistry` and `OntologyGraph`."""
 
@@ -2992,4 +3361,922 @@ class FivePillarShadowProjector:
             graph=self._graph,
         )
 
+    def project_host_resource_boundary(
+        self,
+        raw_snapshot: Mapping[str, Any],
+        *,
+        queued_job_ids: Sequence[str] = (),
+        browser_group_ids: Sequence[str] = (),
+        daemon_ids: Sequence[str] = (),
+    ) -> HostResourceBoundaryProjection:
+        """Project host resource boundary policy, pressure state, and queued dispatches onto `self.graph`."""
+        return project_host_resource_boundary(
+            raw_snapshot,
+            queued_job_ids=queued_job_ids,
+            browser_group_ids=browser_group_ids,
+            daemon_ids=daemon_ids,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+    def project_dispatch_run(
+        self,
+        raw_job: Mapping[str, Any],
+        *,
+        employee_title: str | None = None,
+        session_jump_ready: bool | None = None,
+        is_stalled: bool = False,
+        child_awaiting_decision: bool = False,
+    ) -> DispatchRunProjection:
+        """Project a `DispatchRunProcess` (+R) and `DispatchRunState` (~R, including `queued`) onto `self.graph`."""
+        return project_dispatch_run_dict(
+            raw_job,
+            employee_title=employee_title,
+            session_jump_ready=session_jump_ready,
+            is_stalled=is_stalled,
+            child_awaiting_decision=child_awaiting_decision,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+    def project_kernel_startup_readiness(
+        self,
+        raw_readiness: Mapping[str, Any],
+    ) -> KernelStartupReadinessProjection:
+        """Project a `KernelStartupReadinessState` (~R) onto `self.graph`."""
+        return project_kernel_startup_readiness_dict(
+            raw_readiness,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+    def project_startup_diagnosis(
+        self,
+        raw_diagnosis: Mapping[str, Any],
+    ) -> StartupDiagnosisProjection:
+        """Project a harness startup diagnosis onto `self.graph`."""
+        return project_startup_diagnosis_dict(
+            raw_diagnosis,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Top-1 (PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1):
+# Contract 1 (SessionLivenessProjection) & Contract 2 (SessionIndexHealthProjection)
+# ---------------------------------------------------------------------------
+
+SESSION_LIVENESS_TIERS: tuple[str, ...] = (
+    "active_running",
+    "awaiting_decision",
+    "suspect_stalled",
+    "terminal",
+)
+STALLED_REASON_CODES: tuple[str, ...] = (
+    "no_live_process",
+    "heartbeat_stale",
+    "orphan_handle",
+    "handle_unclosed",
+)
+SESSION_INDEX_HEALTH_STATUSES: tuple[str, ...] = (
+    "healthy",
+    "lagging",
+    "stalled",
+    "syncing",
+)
+SESSION_INDEX_HEALTH_REASON_CODES: tuple[str, ...] = (
+    "index.healthy",
+    "index.lagging",
+    "index.syncDisabled",
+    "index.pollError",
+)
+_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
+    "webui-",
+    "emp-",
+    "sched-",
+    "handle-",
+    "tmp-handle-",
+)
+_TERMINAL_LIFECYCLE_SET: frozenset[str] = frozenset({"completed", "error", "cancelled"})
+
+
+def is_placeholder_session_handle(
+    session_id: str,
+    *,
+    extra: Mapping[str, Any] | None = None,
+    has_transcript: bool = True,
+    step_count: int = 0,
+) -> bool:
+    """Pure Gate 2 classifier identifying non-canonical placeholder handles."""
+    sid = str(session_id or "").strip()
+    ex = extra if isinstance(extra, Mapping) else {}
+    if ex.get("superseded_by"):
+        return True
+    if str(ex.get("close_reason") or "").strip() in {
+        "superseded_by_canonical",
+        "stale_unclaimed_placeholder",
+    }:
+        return True
+    if ex.get("is_placeholder_handle") is True:
+        return True
+    if sid.startswith(_PLACEHOLDER_PREFIXES) and (not has_transcript or int(step_count or 0) == 0):
+        return True
+    return False
+
+
+def project_session_liveness(
+    *,
+    session_id: str,
+    status: str | None = None,
+    lifecycle_state: str | None = None,
+    is_alive: bool = False,
+    need_decision: bool = False,
+    has_running_worker: bool = False,
+    last_active_ms: int | float | None = None,
+    now_ms: int | float | None = None,
+    extra: Mapping[str, Any] | None = None,
+    step_count: int = 0,
+    has_transcript: bool = True,
+    stale_threshold_s: int = 3600,
+) -> dict[str, Any]:
+    """Pure Gate 2 projection for Contract 1 (`SessionLivenessProjection`).
+
+    Single authoritative source of `liveness_tier`, `stalled_reason_code`,
+    `stalled_since_ms`, `silent_seconds`, `is_placeholder_handle`, and `can_reconcile_close`.
+    """
+    norm_status = str(status or "").strip().lower()
+    norm_lc = str(lifecycle_state or "").strip().lower()
+    ex = extra if isinstance(extra, Mapping) else {}
+    is_placeholder = is_placeholder_session_handle(
+        session_id,
+        extra=ex,
+        has_transcript=has_transcript,
+        step_count=step_count,
+    )
+
+    last_ms_int: int | None = None
+    if isinstance(last_active_ms, (int, float)) and not isinstance(last_active_ms, bool) and last_active_ms > 0:
+        last_ms_int = int(last_active_ms)
+    now_ms_int: int | None = None
+    if isinstance(now_ms, (int, float)) and not isinstance(now_ms, bool) and now_ms > 0:
+        now_ms_int = int(now_ms)
+
+    silent_seconds: int | None = None
+    if last_ms_int is not None and now_ms_int is not None:
+        silent_seconds = max(0, int((now_ms_int - last_ms_int) // 1000))
+
+    # Superseded / closed placeholder handles that remain marked active
+    is_marked_active = (
+        norm_lc in {"running", "queued"}
+        or norm_status in {"running", "queued"}
+        or bool(has_running_worker)
+    )
+
+    if norm_lc in _TERMINAL_LIFECYCLE_SET and not is_alive and not has_running_worker:
+        return {
+            "liveness_tier": "terminal",
+            "stalled_reason_code": None,
+            "stalled_since_ms": None,
+            "silent_seconds": silent_seconds,
+            "is_placeholder_handle": is_placeholder,
+            "can_reconcile_close": False,
+        }
+
+    if need_decision and not is_placeholder and norm_lc not in _TERMINAL_LIFECYCLE_SET:
+        return {
+            "liveness_tier": "awaiting_decision",
+            "stalled_reason_code": None,
+            "stalled_since_ms": None,
+            "silent_seconds": silent_seconds,
+            "is_placeholder_handle": False,
+            "can_reconcile_close": False,
+        }
+
+    if is_marked_active:
+        if is_placeholder and not is_alive:
+            reason = "handle_unclosed" if ex.get("superseded_by") else "orphan_handle"
+            return {
+                "liveness_tier": "suspect_stalled",
+                "stalled_reason_code": reason,
+                "stalled_since_ms": last_ms_int,
+                "silent_seconds": silent_seconds,
+                "is_placeholder_handle": True,
+                "can_reconcile_close": True,
+            }
+        if not is_alive and not has_running_worker:
+            reason = (
+                "heartbeat_stale"
+                if (silent_seconds is not None and silent_seconds >= int(stale_threshold_s))
+                else "no_live_process"
+            )
+            return {
+                "liveness_tier": "suspect_stalled",
+                "stalled_reason_code": reason,
+                "stalled_since_ms": last_ms_int,
+                "silent_seconds": silent_seconds,
+                "is_placeholder_handle": is_placeholder,
+                "can_reconcile_close": True,
+            }
+        return {
+            "liveness_tier": "active_running",
+            "stalled_reason_code": None,
+            "stalled_since_ms": None,
+            "silent_seconds": silent_seconds,
+            "is_placeholder_handle": is_placeholder,
+            "can_reconcile_close": False,
+        }
+
+    if norm_lc == "awaiting_input" and not is_placeholder:
+        return {
+            "liveness_tier": "awaiting_decision" if need_decision else "terminal",
+            "stalled_reason_code": None,
+            "stalled_since_ms": None,
+            "silent_seconds": silent_seconds,
+            "is_placeholder_handle": False,
+            "can_reconcile_close": False,
+        }
+
+    return {
+        "liveness_tier": "terminal",
+        "stalled_reason_code": None,
+        "stalled_since_ms": None,
+        "silent_seconds": silent_seconds,
+        "is_placeholder_handle": is_placeholder,
+        "can_reconcile_close": False,
+    }
+
+
+def project_session_index_health(
+    *,
+    server_boot_id: str,
+    sync_rev: int,
+    last_indexed_at: str | None = None,
+    lag_seconds: int | float | None = None,
+    missing_session_estimate: int = 0,
+    ledger_cursor_lagging: bool = False,
+    ledger_unclaimed_ratio_pct: float = 0.0,
+    stalled_total_count: int = 0,
+    syncing: bool = False,
+    sync_disabled: bool = False,
+    poll_error: bool = False,
+    lag_threshold_s: int = 600,
+    stall_threshold_s: int = 3600,
+) -> dict[str, Any]:
+    """Pure Gate 2 projection for Contract 2 (`SessionIndexHealthProjection`)."""
+    lag_int: int | None = None
+    if isinstance(lag_seconds, (int, float)) and not isinstance(lag_seconds, bool):
+        lag_int = max(0, int(lag_seconds))
+    missing_int = max(0, int(missing_session_estimate or 0))
+    stalled_int = max(0, int(stalled_total_count or 0))
+    unclaimed_pct = round(max(0.0, min(100.0, float(ledger_unclaimed_ratio_pct or 0.0))), 1)
+
+    if syncing:
+        status = "syncing"
+        reason_code = "index.lagging"
+    elif sync_disabled:
+        status = "stalled"
+        reason_code = "index.syncDisabled"
+    elif poll_error:
+        status = "stalled"
+        reason_code = "index.pollError"
+    elif (lag_int is not None and lag_int >= int(stall_threshold_s)) or (
+        missing_int >= 50 and lag_int is not None and lag_int >= int(lag_threshold_s)
+    ):
+        status = "stalled"
+        reason_code = "index.lagging"
+    elif (
+        (lag_int is not None and lag_int >= int(lag_threshold_s))
+        or missing_int > 0
+        or ledger_cursor_lagging
+    ):
+        status = "lagging"
+        reason_code = "index.lagging"
+    else:
+        status = "healthy"
+        reason_code = "index.healthy"
+
+    return {
+        "server_boot_id": str(server_boot_id),
+        "sync_rev": int(sync_rev),
+        "status": status,
+        "reason_code": reason_code,
+        "lag_seconds": lag_int,
+        "last_indexed_at": last_indexed_at,
+        "missing_session_estimate": missing_int,
+        "ledger_cursor_lagging": bool(ledger_cursor_lagging),
+        "ledger_unclaimed_ratio_pct": unclaimed_pct,
+        "stalled_total_count": stalled_int,
+        "can_trigger_sync": not syncing,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Top-2 (PM-RELEASE-20261229-TOP2-SECURITY-GATE-1):
+# Contract 3 (ProxyPathAdvisoryProjection) & Contract 4 (RecordGuardBlockProjection)
+# ---------------------------------------------------------------------------
+
+PROXY_PATH_CUTOFF_DATE = "2027-01-05"
+PROXY_PATH_URGENT_DAYS = 10
+PROXY_ADVISORY_STATUSES: tuple[str, ...] = (
+    "ok",
+    "expiring_soon",
+    "expired",
+    "check_degraded",
+)
+PROXY_ADVISORY_SEVERITIES: tuple[str, ...] = (
+    "none",
+    "advisory",
+    "urgent",
+    "expired",
+)
+PROXY_ADVISORY_REASON_CODES: tuple[str, ...] = (
+    "proxy.pathChangeUpcoming",
+    "proxy.pathChangeUrgent",
+    "proxy.pathChangeOverdue",
+    "proxy.probeDegraded",
+    "proxy.ok",
+)
+PROXY_MIGRATION_STEP_CODES: tuple[str, ...] = (
+    "verify_guard_active",
+    "switch_proxy_path_and_rotate",
+    "recheck_probe_clear",
+)
+PROXY_CHECK_STATUSES: tuple[str, ...] = (
+    "legacy_path",
+    "migrated_ok",
+    "unreachable",
+)
+
+
+def mask_endpoint_host(url: str | None) -> str:
+    """Pure sanitizer: extract only ``host[:port]`` from an endpoint URL, stripping creds/paths."""
+    if not url or not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if not raw or raw.startswith(("/", "~", "\\")):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return ""
+    if parsed.port is not None:
+        return f"{host}:{parsed.port}"
+    return host
+
+
+def project_proxy_path_advisory(
+    *,
+    server_boot_id: str,
+    advisory_rev: int,
+    checked_at: str,
+    today: date | None = None,
+    cutoff_date: str = PROXY_PATH_CUTOFF_DATE,
+    affected_connections: Sequence[Mapping[str, Any]] | None = None,
+    probe_degraded: bool = False,
+) -> dict[str, Any]:
+    """Pure Gate 2 projection for Contract 3 (`ProxyPathAdvisoryProjection`).
+
+    Dynamically computes ``days_remaining`` from ``cutoff_date`` and derives the closed-set
+    ``status``, ``severity``, and ``reason_code`` enums with zero hardcoded countdown days.
+    """
+    ref_day = today if today is not None else date.today()
+    target_day = date.fromisoformat(cutoff_date)
+    days_remaining = (target_day - ref_day).days
+
+    normalized_conns: list[dict[str, Any]] = []
+    has_legacy = False
+    has_unreachable = False
+    for conn in affected_connections or ():
+        if not isinstance(conn, Mapping):
+            continue
+        check_status = str(conn.get("check_status") or "legacy_path").strip()
+        if check_status not in PROXY_CHECK_STATUSES:
+            check_status = "legacy_path"
+        if check_status == "legacy_path":
+            has_legacy = True
+        elif check_status == "unreachable":
+            has_unreachable = True
+        host_masked = mask_endpoint_host(str(conn.get("host_masked") or ""))
+        normalized_conns.append(
+            {
+                "profile_id": str(conn.get("profile_id") or ""),
+                "profile_name": str(conn.get("profile_name") or ""),
+                "host_masked": host_masked,
+                "bound_roles": [
+                    str(r) for r in (conn.get("bound_roles") or ()) if isinstance(r, str) and r
+                ],
+                "check_status": check_status,
+            }
+        )
+
+    if not normalized_conns and probe_degraded:
+        status = "check_degraded"
+        severity = "advisory"
+        reason_code = "proxy.probeDegraded"
+    elif not has_legacy and has_unreachable and probe_degraded:
+        status = "check_degraded"
+        severity = "advisory"
+        reason_code = "proxy.probeDegraded"
+    elif not has_legacy and not has_unreachable:
+        status = "ok"
+        severity = "none"
+        reason_code = "proxy.ok"
+    elif days_remaining < 0:
+        status = "expired"
+        severity = "expired"
+        reason_code = "proxy.pathChangeOverdue"
+    elif days_remaining <= PROXY_PATH_URGENT_DAYS:
+        status = "expiring_soon"
+        severity = "urgent"
+        reason_code = "proxy.pathChangeUrgent"
+    else:
+        status = "expiring_soon"
+        severity = "advisory"
+        reason_code = "proxy.pathChangeUpcoming"
+
+    return {
+        "server_boot_id": str(server_boot_id),
+        "advisory_rev": int(advisory_rev),
+        "status": status,
+        "severity": severity,
+        "reason_code": reason_code,
+        "cutoff_date": cutoff_date,
+        "days_remaining": days_remaining,
+        "checked_at": str(checked_at),
+        "affected_connections": normalized_conns,
+        "migration_step_codes": list(PROXY_MIGRATION_STEP_CODES),
+    }
+
+
+GUARD_BLOCK_CATEGORIES: tuple[str, ...] = (
+    "secret_leak_guard",
+    "high_risk_fail_closed",
+    "engine_unavailable_fail_closed",
+    "policy_deny",
+)
+GUARD_ACTION_SUMMARY_CODES: tuple[str, ...] = (
+    "read_secret_file",
+    "print_env_secret",
+    "dump_credentials",
+    "destructive_shell",
+    "external_send",
+    "other",
+)
+GUARD_GUIDANCE_CODES: tuple[str, ...] = (
+    "avoid_secret_dump",
+    "retry_after_guard_ready",
+    "confirm_high_risk_action",
+    "use_safe_alternative",
+    "none",
+)
+GUARD_TARGET_KINDS: tuple[str, ...] = (
+    "shell",
+    "file",
+    "network",
+    "env",
+    "other",
+)
+
+_GUARD_RULE_ID_RE = re.compile(r"\b(builtin-[a-z0-9-]+|agy-hook-fail-closed)\b")
+
+
+def _infer_guard_target_kind(tool_name: str, combined_text: str) -> str:
+    low = (tool_name or "").strip().lower()
+    if low in ("read", "read_file", "view_file", "multimodal_view_file", "write", "write_file", "edit", "edit_file"):
+        return "file"
+    if low in ("webfetch", "websearch", "read_url", "search_web"):
+        return "network"
+    if low in ("bash", "run_command", "shell"):
+        if any(k in combined_text for k in ("环境变量", "printenv", "export -p", "env")):
+            return "env"
+        if any(k in combined_text for k in ("profiles.json", ".ssh/", ".netrc", ".env")):
+            return "file"
+        return "shell"
+    return "other"
+
+
+def project_record_guard_block(
+    *,
+    status: str | None = None,
+    reason: str | None = None,
+    body: str | None = None,
+    tool_name: str | None = None,
+    denial_kind: str | None = None,
+) -> dict[str, Any] | None:
+    """Pure Gate 2 projection for Contract 4 (`RecordGuardBlockProjection`).
+
+    Returns None for normal (non-blocked) records. NEVER embeds raw command arguments.
+    """
+    r_text = str(reason or "")
+    b_text = str(body or "")
+    combined = f"{r_text}\n{b_text}"
+    combined_low = combined.lower()
+    t_name = str(tool_name or "")
+
+    is_secret_leak = (
+        "防凭据与敏感环境变量倾倒" in combined
+        or "builtin-bash-secret-env-dump-deny" in combined_low
+        or "secret_leak_guard" in combined_low
+    )
+    is_engine_unavail = (
+        "【安全门暂不可用·已阻断】" in combined
+        or "engine_unavailable_fail_closed" in combined_low
+    )
+    is_high_risk = (
+        "【已拦截·丢弃工作区改动】" in combined
+        or "rm 已被拦下" in combined
+        or "high_risk_fail_closed" in combined_low
+    )
+    is_policy_deny = bool(denial_kind) or status == "denied" or (
+        "tool call denied by pre-tool hook" in combined_low
+        or "【已拦截" in combined
+    )
+
+    if not (is_secret_leak or is_engine_unavail or is_high_risk or is_policy_deny):
+        return None
+
+    target_kind = _infer_guard_target_kind(t_name, combined_low)
+    matched_rule = _GUARD_RULE_ID_RE.search(combined)
+    rule_code = matched_rule.group(1) if matched_rule else None
+
+    if is_secret_leak:
+        if target_kind == "file":
+            action_summary = "read_secret_file"
+        elif target_kind == "env":
+            action_summary = "print_env_secret"
+        else:
+            action_summary = "dump_credentials"
+        return {
+            "category": "secret_leak_guard",
+            "action_summary_code": action_summary,
+            "guidance_code": "avoid_secret_dump",
+            "target_kind": target_kind,
+            "rule_code": rule_code or "builtin-bash-secret-env-dump-deny",
+            "can_expand_raw": False,
+            "hide_call_args": True,
+        }
+
+    if is_engine_unavail:
+        action_summary = "destructive_shell" if target_kind == "shell" else "other"
+        return {
+            "category": "engine_unavailable_fail_closed",
+            "action_summary_code": action_summary,
+            "guidance_code": "retry_after_guard_ready",
+            "target_kind": target_kind,
+            "rule_code": rule_code or "agy-hook-fail-closed",
+            "can_expand_raw": False,
+            "hide_call_args": True,
+        }
+
+    if is_high_risk:
+        return {
+            "category": "high_risk_fail_closed",
+            "action_summary_code": "destructive_shell",
+            "guidance_code": "confirm_high_risk_action",
+            "target_kind": target_kind,
+            "rule_code": rule_code or "builtin-bash-git-discard-worktree-deny",
+            "can_expand_raw": True,
+            "hide_call_args": False,
+        }
+
+    action_summary = (
+        "external_send"
+        if any(k in combined_low for k in ("open ", "xdg-open", "team send", "assist send"))
+        else "other"
+    )
+    return {
+        "category": "policy_deny",
+        "action_summary_code": action_summary,
+        "guidance_code": "use_safe_alternative",
+        "target_kind": target_kind,
+        "rule_code": rule_code,
+        "can_expand_raw": True,
+        "hide_call_args": False,
+    }
+
+
+# ============================================================================
+# Kernel Startup Readiness & Diagnosis Shadow Projectors (v1.9.0 Gate 2)
+# ============================================================================
+
+KERNEL_STARTUP_READINESS_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "oauth_token",
+        "access_token",
+        "refresh_token",
+        "private_key",
+        "secret",
+        "password",
+        "credential",
+        "credentials",
+    }
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class KernelStartupReadinessProjection:
+    """Shadow projection of `AgentKernel` (+R) exhibiting `KernelStartupReadinessState` (~R)."""
+
+    kernel: str
+    display_name: str
+    status: str
+    capability_level: str
+    policy_version: str
+    installed: bool
+    binary_path: str | None
+    cwd_hash: str
+    machine_fingerprint: str
+    prerequisites: tuple[dict[str, Any], ...]
+    blocking_reasons: tuple[str, ...]
+    auto_prepare_actions: tuple[str, ...]
+    telemetry_enabled: bool
+    kernel_entity: Actor
+    readiness_state: QualityState
+    policy: RulePolicy
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize strictly without secrets or raw credentials for doctor / API diagnostics."""
+        return {
+            "kernel": self.kernel,
+            "display_name": self.display_name,
+            "status": self.status,
+            "capability_level": self.capability_level,
+            "policy_version": self.policy_version,
+            "installed": self.installed,
+            "binary_path": self.binary_path,
+            "cwd_hash": self.cwd_hash,
+            "machine_fingerprint": self.machine_fingerprint,
+            "prerequisites": [dict(item) for item in self.prerequisites],
+            "blocking_reasons": list(self.blocking_reasons),
+            "auto_prepare_actions": list(self.auto_prepare_actions),
+            "telemetry_enabled": False,
+        }
+
+
+def _assert_no_forbidden_readiness_keys(obj: Any) -> None:
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if str(k).strip().lower() in KERNEL_STARTUP_READINESS_FORBIDDEN_FIELDS:
+                raise ProjectionValidationError(
+                    f"KernelStartupReadinessState forbids projecting secret field '{k}'."
+                )
+            _assert_no_forbidden_readiness_keys(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _assert_no_forbidden_readiness_keys(item)
+
+
+def project_kernel_startup_readiness_dict(
+    raw_readiness: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> KernelStartupReadinessProjection:
+    """Project a kernel startup readiness snapshot dict into `OntologyGraph` (zero secrets, zero telemetry)."""
+    _assert_no_forbidden_readiness_keys(raw_readiness)
+    if raw_readiness.get("telemetry_enabled") is True:
+        raise ProjectionValidationError(
+            "KernelStartupPolicy forbids setting telemetry_enabled=True."
+        )
+
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    kernel = normalize_kernel_id(str(raw_readiness.get("kernel") or ""))
+    if kernel not in SESSION_VALID_KERNELS:
+        raise ProjectionValidationError(
+            f"Unknown kernel '{raw_readiness.get('kernel')}' for KernelStartupReadinessState; "
+            f"allowed: {list(SESSION_VALID_KERNELS)}."
+        )
+
+    status = str(raw_readiness.get("status") or "").strip().lower()
+    if status not in KERNEL_STARTUP_READINESS_STATES:
+        raise ProjectionValidationError(
+            f"Invalid KernelStartupReadinessState status '{status}'; "
+            f"allowed: {list(KERNEL_STARTUP_READINESS_STATES)}."
+        )
+
+    raw_prereqs = raw_readiness.get("prerequisites") or ()
+    if not isinstance(raw_prereqs, Sequence) or isinstance(raw_prereqs, (str, bytes)):
+        raise ProjectionValidationError(
+            "KernelStartupReadinessState 'prerequisites' must be a sequence of mappings."
+        )
+    normalized_prereqs: list[dict[str, Any]] = []
+    for item in raw_prereqs:
+        if not isinstance(item, Mapping):
+            raise ProjectionValidationError(
+                "Each prerequisite entry in KernelStartupReadinessState must be a mapping."
+            )
+        kind = str(item.get("kind") or "").strip()
+        if kind not in KERNEL_STARTUP_PREREQUISITE_KINDS:
+            raise ProjectionValidationError(
+                f"Invalid prerequisite kind '{kind}'; allowed: {list(KERNEL_STARTUP_PREREQUISITE_KINDS)}."
+            )
+        tier = str(item.get("tier") or "source_env_or_flag").strip()
+        if tier not in KERNEL_STARTUP_REMEDIATION_TIERS:
+            raise ProjectionValidationError(
+                f"Invalid remediation tier '{tier}'; allowed: {list(KERNEL_STARTUP_REMEDIATION_TIERS)}."
+            )
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "satisfied": bool(item.get("satisfied", False)),
+            "tier": tier,
+            "detail": str(item.get("detail") or "").strip(),
+        }
+        if item.get("reason_code"):
+            rc = str(item["reason_code"]).strip()
+            if rc not in SESSION_LAUNCH_FAILURE_CODES:
+                raise ProjectionValidationError(
+                    f"Invalid prerequisite reason_code '{rc}'; allowed: {list(SESSION_LAUNCH_FAILURE_CODES)}."
+                )
+            entry["reason_code"] = rc
+        normalized_prereqs.append(entry)
+
+    blocking_reasons = tuple(
+        str(x).strip()
+        for x in (raw_readiness.get("blocking_reasons") or ())
+        if str(x).strip()
+    )
+    for br in blocking_reasons:
+        if br not in SESSION_LAUNCH_FAILURE_CODES:
+            raise ProjectionValidationError(
+                f"Invalid blocking_reason '{br}'; allowed: {list(SESSION_LAUNCH_FAILURE_CODES)}."
+            )
+
+    auto_prepare_actions = tuple(
+        str(x).strip()
+        for x in (raw_readiness.get("auto_prepare_actions") or ())
+        if str(x).strip()
+    )
+
+    meta = get_agent_kernel_metadata(kernel)
+    display_name = str(raw_readiness.get("display_name") or meta.get("display_name") or kernel).strip()
+    capability_level = get_agent_capability_level(kernel, "startup_readiness")
+    policy_version = str(raw_readiness.get("policy_version") or KERNEL_STARTUP_POLICY_VERSION).strip()
+    machine_fp = str(raw_readiness.get("machine_fingerprint") or "local").strip() or "local"
+    cwd_hash = str(raw_readiness.get("cwd_hash") or "default").strip() or "default"
+    installed = bool(raw_readiness.get("installed", status != "kernel_missing"))
+    binary_path = _opt_clean_str(raw_readiness.get("binary_path"))
+
+    kernel_entity = registry.create("AgentKernel", uid=f"kernel:{kernel}")
+    assert isinstance(kernel_entity, Actor)
+    readiness_state = registry.create(
+        "KernelStartupReadinessState",
+        bearer_id=kernel_entity.ontological_id(),
+        context_id=f"{machine_fp}:{cwd_hash}:startup_readiness",
+        value=status,
+    )
+    assert isinstance(readiness_state, QualityState)
+    g.link(kernel_entity, "exhibits_state", readiness_state, replace_functional=True)
+
+    policy = registry.create(
+        "KernelStartupPolicy",
+        norm_id="norm:kernel_startup:default_v1",
+        semantic_version=policy_version,
+    )
+    assert isinstance(policy, RulePolicy)
+    g.register_entity(policy)
+
+    return KernelStartupReadinessProjection(
+        kernel=kernel,
+        display_name=display_name,
+        status=status,
+        capability_level=capability_level,
+        policy_version=policy_version,
+        installed=installed,
+        binary_path=binary_path,
+        cwd_hash=cwd_hash,
+        machine_fingerprint=machine_fp,
+        prerequisites=tuple(normalized_prereqs),
+        blocking_reasons=blocking_reasons,
+        auto_prepare_actions=auto_prepare_actions,
+        telemetry_enabled=False,
+        kernel_entity=kernel_entity,
+        readiness_state=readiness_state,
+        policy=policy,
+        graph=g,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class StartupDiagnosisProjection:
+    """Shadow projection of a harness startup block into `SessionLaunchStage` (~R)."""
+
+    kernel: str
+    display_name: str
+    surface: str
+    reason_code: str
+    notice: str
+    needs_human_action: bool
+    cli_exit_code: int
+    blocker_name: str | None
+    remediation_hint: str | None
+    launch_stage: QualityState
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "kernel": self.kernel,
+            "display_name": self.display_name,
+            "surface": self.surface,
+            "reason_code": self.reason_code,
+            "notice": self.notice,
+            "needs_human_action": self.needs_human_action,
+            "cli_exit_code": self.cli_exit_code,
+            "blocker_name": self.blocker_name,
+            "remediation_hint": self.remediation_hint,
+        }
+
+
+def project_startup_diagnosis_dict(
+    raw_diagnosis: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> StartupDiagnosisProjection:
+    """Project a harness startup failure diagnosis into `SessionLaunchStage` and surface notice."""
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    kernel = normalize_kernel_id(str(raw_diagnosis.get("kernel") or raw_diagnosis.get("agent_kernel_id") or ""))
+    if kernel not in SESSION_VALID_KERNELS:
+        raise ProjectionValidationError(
+            f"Unknown kernel '{raw_diagnosis.get('kernel')}' for StartupDiagnosisProjection."
+        )
+
+    surface = str(raw_diagnosis.get("surface") or raw_diagnosis.get("delivery_surface") or "external_channel").strip().lower()
+    if surface not in SESSION_VALID_DELIVERY_SURFACES:
+        raise ProjectionValidationError(
+            f"Invalid delivery surface '{surface}'; allowed: {list(SESSION_VALID_DELIVERY_SURFACES)}."
+        )
+
+    explicit_rc = _opt_clean_str(raw_diagnosis.get("reason_code") or raw_diagnosis.get("explicit_reason_code"))
+    if explicit_rc is not None and explicit_rc not in SESSION_LAUNCH_FAILURE_CODES:
+        raise ProjectionValidationError(
+            f"Invalid failure reason_code '{explicit_rc}'; allowed: {list(SESSION_LAUNCH_FAILURE_CODES)}."
+        )
+
+    pane_tail = str(raw_diagnosis.get("pane_tail") or "")
+    exit_code_raw = raw_diagnosis.get("exit_code")
+    exit_code = int(exit_code_raw) if isinstance(exit_code_raw, int) else None
+    reason_code = explicit_rc or classify_launch_failure_reason(
+        pane_tail=pane_tail,
+        exit_code=exit_code,
+        message=_opt_clean_str(raw_diagnosis.get("message")),
+    )
+    if reason_code == "launch_failed" and explicit_rc is None:
+        reason_code = "startup_not_ready"
+    if reason_code not in SESSION_LAUNCH_FAILURE_CODES:
+        reason_code = "startup_not_ready"
+
+    meta = get_agent_kernel_metadata(kernel)
+    display_name = str(raw_diagnosis.get("display_name") or meta.get("display_name") or kernel).strip()
+    notice_kernel_label = raw_diagnosis.get("notice_kernel_label")
+    rendered_label = (
+        str(notice_kernel_label).strip()
+        if notice_kernel_label is not None
+        else display_name
+    )
+    notice = render_startup_failure_notice(
+        reason_code,
+        surface=surface,
+        kernel_display_name=rendered_label or None,
+    )
+    needs_human = is_human_action_startup_failure(reason_code)
+    cli_exit_code = 2 if needs_human else 3
+    blocker_name = _opt_clean_str(raw_diagnosis.get("blocker_name"))
+    remediation_hint = _opt_clean_str(raw_diagnosis.get("remediation_hint"))
+
+    harness_id = str(raw_diagnosis.get("harness_id") or f"harness:startup:{kernel}").strip()
+    harness = registry.create("AgentHarness", uid=harness_id)
+    assert isinstance(harness, Resource)
+    stage_node = registry.create(
+        "SessionLaunchStage",
+        bearer_id=harness.ontological_id(),
+        context_id=f"startup:{kernel}:{reason_code}",
+        value="failed",
+    )
+    assert isinstance(stage_node, QualityState)
+    g.link(harness, "exhibits_state", stage_node, replace_functional=True)
+
+    return StartupDiagnosisProjection(
+        kernel=kernel,
+        display_name=display_name,
+        surface=surface,
+        reason_code=reason_code,
+        notice=notice,
+        needs_human_action=needs_human,
+        cli_exit_code=cli_exit_code,
+        blocker_name=blocker_name,
+        remediation_hint=remediation_hint,
+        launch_stage=stage_node,
+        graph=g,
+    )
 

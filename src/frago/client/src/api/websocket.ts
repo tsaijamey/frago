@@ -86,6 +86,9 @@ export const MessageType = {
   // 每日模型能力排名与本机 Harness 官方订阅实探更新广播
   DATA_MODEL_RANKING_UPDATED: 'data_model_ranking_updated',
   DATA_HARNESS_SUBSCRIPTIONS_UPDATED: 'data_harness_subscriptions_updated',
+  // Top-1 会话索引同步健康快照与 Top-2 本地代理路径临期预警广播
+  DATA_SESSION_INDEX_HEALTH_UPDATED: 'data_session_index_health_updated',
+  DATA_PROXY_ADVISORY_UPDATED: 'data_proxy_advisory_updated',
 } as const;
 
 export type MessageTypeValue = (typeof MessageType)[keyof typeof MessageType];

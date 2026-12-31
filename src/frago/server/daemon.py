@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -241,12 +241,17 @@ FRAGO_DIR = Path.home() / ".frago"
 PID_FILE = FRAGO_DIR / "server.pid"
 LOG_FILE = FRAGO_DIR / "server.log"
 SERVER_DISCOVERY_FILENAME = "server.json"
+_INITIAL_FRAGO_DIR = FRAGO_DIR
+_INITIAL_PID_FILE = PID_FILE
 
 
 def get_pid_file() -> Path:
-    """Get the PID file path, ensuring parent directory exists."""
-    FRAGO_DIR.mkdir(parents=True, exist_ok=True)
-    return PID_FILE
+    """Return the PID file path without creating parent directories (read-only)."""
+    if PID_FILE != _INITIAL_PID_FILE:
+        return PID_FILE
+    if FRAGO_DIR != _INITIAL_FRAGO_DIR:
+        return FRAGO_DIR / "server.pid"
+    return Path.home() / ".frago" / "server.pid"
 
 
 def get_log_file() -> Path:
@@ -283,7 +288,7 @@ def write_server_discovery(
         "host": bind_host,
         "version": version or __version__,
         "url": f"{get_scheme()}://{local_host}:{int(port)}",
-        "started_at": started_at or datetime.now(timezone.utc).isoformat(),
+        "started_at": started_at or datetime.now(UTC).isoformat(),
     }
 
     fd, tmp_name = tempfile.mkstemp(
@@ -354,6 +359,7 @@ def write_pid(pid: int) -> None:
         pid: Process ID to write
     """
     pid_file = get_pid_file()
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
     pid_file.write_text(str(pid))
 
 

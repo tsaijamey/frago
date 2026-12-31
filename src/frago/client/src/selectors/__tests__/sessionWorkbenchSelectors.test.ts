@@ -180,6 +180,12 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
       'session_record_missing',
       'startup_auth_or_trust_blocked',
       'startup_process_exited',
+      'startup_onboarding_required',
+      'startup_modal_blocked',
+      'startup_single_writer_locked',
+      'startup_quota_or_billing_blocked',
+      'startup_not_ready',
+      'kernel_unavailable',
       'server_unavailable',
       'network_error',
       'reconcile_unconfirmed',
@@ -190,7 +196,7 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
       'unknown_error',
     ] as const;
     const forbiddenRe =
-      /HTTP\s*\d+|\b(?:409|500|503)\b|queue_rev|inbox_rev|boot_id|ontology|watermark|session_busy|terminal_view_drifted|submit_unconfirmed|session_record_missing|startup_auth_or_trust_blocked|startup_process_exited|submit_view_drifted|error_kind|block_reason/i;
+      /HTTP\s*\d+|\b(?:409|500|503)\b|queue_rev|inbox_rev|boot_id|ontology|watermark|session_busy|terminal_view_drifted|submit_unconfirmed|session_record_missing|startup_auth_or_trust_blocked|startup_process_exited|startup_onboarding_required|startup_modal_blocked|startup_single_writer_locked|startup_quota_or_billing_blocked|startup_not_ready|kernel_unavailable|submit_view_drifted|error_kind|block_reason|reason_code/i;
 
     for (const lang of ['zh', 'en'] as const) {
       await i18n.changeLanguage(lang);

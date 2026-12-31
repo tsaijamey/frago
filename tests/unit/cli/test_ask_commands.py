@@ -528,3 +528,205 @@ class TestUnattendedAskGuard:
         )
         assert res.exit_code == 0, res.output
         assert json.loads(res.output)["frago_ui_component"] == "decision-card"
+
+
+class TestAskAllowedOperators:
+    def test_single_raw_id_and_multi_with_labels_and_alias(self) -> None:
+        runner = CliRunner()
+
+        # 1. 单人原始 ID：只输出 allowed_operators，不输出 allowed_operator_labels
+        res_single = runner.invoke(
+            ask_group,
+            [
+                "single-choice",
+                "-q",
+                "是否批准群内发布？",
+                "-o",
+                "A|批准|立即执行",
+                "--assignee",
+                "ou_1001",
+            ],
+        )
+        assert res_single.exit_code == 0, res_single.output
+        data_single = json.loads(res_single.output)["data"]
+        assert data_single["allowed_operators"] == ["ou_1001"]
+        assert "allowed_operator_labels" not in data_single
+
+        # 2. 多人混用 --allowed-operator 与 --assignee，带 ID|姓名
+        res_multi = runner.invoke(
+            ask_group,
+            [
+                "multi-choice",
+                "-q",
+                "请选择要通知的模块？",
+                "-o",
+                "A|支付|通知支付组",
+                "-o",
+                "B|风控|通知风控组",
+                "--allowed-operator",
+                "ou_1001|汪婷",
+                "--assignee",
+                "ou_1002|张三",
+            ],
+        )
+        assert res_multi.exit_code == 0, res_multi.output
+        data_multi = json.loads(res_multi.output)["data"]
+        assert data_multi["allowed_operators"] == ["ou_1001", "ou_1002"]
+        assert data_multi["allowed_operator_labels"] == ["汪婷", "张三"]
+
+        # 3. 混传带显示名与纯 ID，labels 按位置补齐不漏人
+        res_mixed = runner.invoke(
+            ask_group,
+            [
+                "choice-and-text",
+                "-q",
+                "请补充上线窗口",
+                "-o",
+                "A|今晚|22:00 执行",
+                "--assignee",
+                "ou_1001|汪婷",
+                "--assignee",
+                "ou_1002",
+            ],
+        )
+        assert res_mixed.exit_code == 0, res_mixed.output
+        data_mixed = json.loads(res_mixed.output)["data"]
+        assert data_mixed["allowed_operators"] == ["ou_1001", "ou_1002"]
+        assert data_mixed["allowed_operator_labels"] == ["汪婷", "ou_1002"]
+
+        # 4. @sender 别名（大小写规范化）与 @sender|显示名，覆盖 text-answer
+        res_sender = runner.invoke(
+            ask_group,
+            [
+                "text-answer",
+                "-q",
+                "请填写审批备注",
+                "--assignee",
+                "@SENDER|发起人",
+            ],
+        )
+        assert res_sender.exit_code == 0, res_sender.output
+        data_sender = json.loads(res_sender.output)["data"]
+        assert data_sender["allowed_operators"] == ["@sender"]
+        assert data_sender["allowed_operator_labels"] == ["发起人"]
+
+        res_sender_bare = runner.invoke(
+            ask_group,
+            [
+                "text-answer",
+                "-q",
+                "请填写审批备注",
+                "--allowed-operator",
+                "@sender",
+            ],
+        )
+        assert res_sender_bare.exit_code == 0, res_sender_bare.output
+        data_sender_bare = json.loads(res_sender_bare.output)["data"]
+        assert data_sender_bare["allowed_operators"] == ["@sender"]
+        assert "allowed_operator_labels" not in data_sender_bare
+
+    @pytest.mark.parametrize(
+        ("extra_args", "expected_fragment"),
+        [
+            (["--assignee", ""], "不能为空"),
+            (["--assignee", "   "], "不能为空"),
+            (["--assignee", "|汪婷"], "缺少用户 ID"),
+            (["--allowed-operator", "ou 123|汪婷"], "不能包含空白字符"),
+            (["--assignee", "ou_1|汪婷|多余"], "最多包含 1 个竖线分隔符"),
+            (["--assignee", "ou_1", "--allowed-operator", "ou_1"], "重复出现"),
+            (["--assignee", "ou_1|汪婷", "--assignee", "ou_1"], "重复出现"),
+            (["--assignee", "@sender", "--assignee", "@SENDER|发起人"], "重复出现"),
+        ],
+    )
+    def test_invalid_allowed_operator_rejected_with_component_example(
+        self,
+        extra_args: list[str],
+        expected_fragment: str,
+    ) -> None:
+        runner = CliRunner()
+        res = runner.invoke(
+            ask_group,
+            [
+                "single-choice",
+                "-q",
+                "是否执行发布？",
+                "-o",
+                "A|执行|立即发布",
+                *extra_args,
+            ],
+        )
+        assert res.exit_code != 0
+        assert expected_fragment in res.output
+        assert "frago app ask single-choice" in res.output
+        assert "frago app ask text-answer" not in res.output
+
+
+class TestAskRequireAll:
+    @pytest.mark.parametrize(
+        ("subcmd", "base_args", "flag"),
+        [
+            ("single-choice", ["-q", "是否发布？", "-o", "A|发布|执行发布"], "--require-all"),
+            ("multi-choice", ["-q", "选哪些模块？", "-o", "A|支付|通知支付", "-o", "B|风控|通知风控"], "--countersign"),
+            ("text-answer", ["-q", "请填写审批意见"], "--require-all"),
+            ("choice-and-text", ["-q", "请确认窗口并补充意见", "-o", "A|今晚|22:00 执行", "--multi"], "--countersign"),
+        ],
+    )
+    def test_require_all_and_countersign_alias_across_all_subcommands(
+        self, subcmd: str, base_args: list[str], flag: str
+    ) -> None:
+        runner = CliRunner()
+        res = runner.invoke(
+            ask_group,
+            [
+                subcmd,
+                *base_args,
+                "--assignee",
+                "ou_wt|汪婷",
+                "--allowed-operator",
+                "ou_jhw|纪宏伟",
+                flag,
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        assert "\n" not in res.output.strip()
+        data = json.loads(res.output)["data"]
+        assert data["require_all"] is True
+        assert data["allowed_operators"] == ["ou_wt", "ou_jhw"]
+        assert data["allowed_operator_labels"] == ["汪婷", "纪宏伟"]
+
+    @pytest.mark.parametrize(
+        ("subcmd", "base_args", "flag"),
+        [
+            ("single-choice", ["-q", "是否发布？", "-o", "A|发布|执行发布"], "--require-all"),
+            ("multi-choice", ["-q", "选哪些？", "-o", "A|甲|执行甲"], "--countersign"),
+            ("text-answer", ["-q", "请批注"], "--require-all"),
+            ("choice-and-text", ["-q", "请确认", "-o", "A|同意|通过"], "--countersign"),
+        ],
+    )
+    def test_require_all_without_assignee_rejected_with_component_example(
+        self, subcmd: str, base_args: list[str], flag: str
+    ) -> None:
+        runner = CliRunner()
+        res = runner.invoke(ask_group, [subcmd, *base_args, flag])
+        assert res.exit_code != 0
+        assert "--assignee" in res.output
+        assert f"frago app ask {subcmd}" in res.output
+
+    def test_without_require_all_omits_field_for_backward_compat(self) -> None:
+        runner = CliRunner()
+        res = runner.invoke(
+            ask_group,
+            [
+                "single-choice",
+                "-q",
+                "普通指定人卡片？",
+                "-o",
+                "A|同意|执行",
+                "--assignee",
+                "ou_wt|汪婷",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.output)["data"]
+        assert "require_all" not in data
+        assert data["allowed_operators"] == ["ou_wt"]

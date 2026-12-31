@@ -1504,6 +1504,7 @@ class ConnectionsResponse(BaseModel):
     vendor_cores: list[VendorCoreResponse]
     harnesses: list[HarnessBindingResponse] = []
     disabled_harnesses: list[str] = []
+    proxy_advisory: dict[str, Any] | None = None
 
 
 class BindRoleRequest(BaseModel):
@@ -1663,6 +1664,7 @@ def get_connections() -> ConnectionsResponse:
         )
 
     from frago.ontology.runtime import DISABLED_AGENT_KERNELS
+    from frago.server.services.proxy_advisory_service import get_proxy_advisory
 
     return ConnectionsResponse(
         connections=connections,
@@ -1670,6 +1672,7 @@ def get_connections() -> ConnectionsResponse:
         vendor_cores=_vendor_cores(),
         harnesses=harnesses,
         disabled_harnesses=sorted(DISABLED_AGENT_KERNELS),
+        proxy_advisory=get_proxy_advisory(),
     )
 
 
@@ -2689,11 +2692,13 @@ def _build_model_rankings_response_payload(
         load_latest_snapshot,
     )
     from frago.ranking.store import next_revisions
+    from frago.server.services.proxy_advisory_service import get_proxy_advisory
     from frago.server.websocket import get_server_boot_id
 
     snap = load_latest_snapshot()
     overview = build_routing_overview(snap)
     cur_probe_rev, cur_ranking_rev = next_revisions(snap, bump_probe=False, bump_ranking=False)
+    proxy_advisory = get_proxy_advisory()
     items = filter_ranking_items(
         snap,
         scene=scene,
@@ -2723,6 +2728,7 @@ def _build_model_rankings_response_payload(
             "routing_reason": overview["routing_reason"],
             "harness_quotas": overview["harness_quotas"],
             "quota_signals": overview["quota_signals"],
+            "proxy_advisory": proxy_advisory,
             "summary": {
                 "total_candidates": 0,
                 "verified_count": 0,
@@ -2775,6 +2781,7 @@ def _build_model_rankings_response_payload(
         "routing_reason": overview["routing_reason"],
         "harness_quotas": overview["harness_quotas"],
         "quota_signals": overview["quota_signals"],
+        "proxy_advisory": proxy_advisory,
         "summary": raw_summary,
         "recommendations": overview["recommendations"],
         "items": items,
@@ -2906,6 +2913,19 @@ def get_model_rankings_endpoint(
         harness=harness,
         vision_only=vision_only,
     )
+
+
+@router.post("/settings/proxy-advisory/recheck")
+async def recheck_proxy_advisory_endpoint() -> dict[str, Any]:
+    """Single-flight recheck for ProxyPathAdvisoryProjection, broadcasting DATA_PROXY_ADVISORY_UPDATED."""
+    import asyncio
+
+    from frago.server.services.proxy_advisory_service import recheck_proxy_advisory
+    from frago.server.websocket import broadcast_proxy_advisory_updated
+
+    advisory = await asyncio.to_thread(recheck_proxy_advisory)
+    await broadcast_proxy_advisory_updated(advisory)
+    return advisory
 
 
 @router.post("/settings/model-rankings/refresh", status_code=202)

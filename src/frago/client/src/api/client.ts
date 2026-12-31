@@ -1814,6 +1814,14 @@ export async function clearModelRankingQuotaSignals(
   });
 }
 
+/** 单飞复检本地代理路径临期预警（Top-2 · PM-RELEASE-20261229-TOP2-SECURITY-GATE-1）。 */
+export async function recheckProxyAdvisory(): Promise<RecheckProxyAdvisoryResponse> {
+  return fetchApi<RecheckProxyAdvisoryResponse>('/settings/proxy-advisory/recheck', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
 // ============================================================
 // Guide API
 // ============================================================
@@ -2379,6 +2387,7 @@ export type {
   DecisionInboxListResponse,
   DecisionInboxMutationResponse,
   DecisionInboxOption,
+  DecisionInboxQueryParams,
   DecisionInboxRisk,
   DecisionInboxSource,
   DecisionInboxStatus,
@@ -2392,11 +2401,17 @@ import type {
   CallbackInboxSummary,
   DecisionInboxListResponse,
   DecisionInboxMutationResponse,
+  DecisionInboxQueryParams,
   DrainCallbackInboxResponse,
+  ProxyPathAdvisorySnapshot,
+  RecheckProxyAdvisoryResponse,
+  ReconcileSessionsResponse,
   RejectDecisionRequest,
   ResolveDecisionRequest,
   SessionDispatchesResponse,
   SessionDispatchesSummary,
+  SessionIndexHealthSnapshot,
+  TriggerSessionIndexSyncResponse,
 } from '@/types/api';
 
 export type {
@@ -2405,18 +2420,31 @@ export type {
   CallbackInboxResponse,
   CallbackInboxSummary,
   DrainCallbackInboxResponse,
+  ProxyPathAdvisorySnapshot,
+  RecheckProxyAdvisoryResponse,
+  ReconcileSessionsResponse,
   SessionDispatchesResponse,
   SessionDispatchesSummary,
+  SessionIndexHealthSnapshot,
+  TriggerSessionIndexSyncResponse,
 };
 
 /** 拉取统一待拍板收件箱列表与同源聚合计数。 */
-export async function getDecisionInbox(params?: {
-  status?: 'all' | 'pending' | 'snoozed';
-  source?: 'all' | 'schedule' | 'session';
-}): Promise<DecisionInboxListResponse> {
+export async function getDecisionInbox(
+  params?: DecisionInboxQueryParams
+): Promise<DecisionInboxListResponse> {
   const sp = new URLSearchParams();
   if (params?.status) sp.set('status', params.status);
   if (params?.source) sp.set('source', params.source);
+  if (params?.scope) sp.set('scope', params.scope);
+  if (params?.sort) sp.set('sort', params.sort);
+  if (params?.exclude_session_id) sp.set('exclude_session_id', params.exclude_session_id);
+  if (typeof params?.limit === 'number' && Number.isFinite(params.limit)) {
+    sp.set('limit', String(params.limit));
+  }
+  if (typeof params?.window_days === 'number' && Number.isFinite(params.window_days)) {
+    sp.set('window_days', String(params.window_days));
+  }
   const qs = sp.toString();
   return fetchApi<DecisionInboxListResponse>(`/workbench/decisions${qs ? `?${qs}` : ''}`);
 }
@@ -2508,6 +2536,36 @@ export async function fetchWorkbenchSessionMeta<T = Record<string, unknown>>(
   } catch {
     return null;
   }
+}
+
+/** 只读读取会话索引同步健康状态快照（Top-1 · PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）。 */
+export async function getSessionIndexHealth(): Promise<SessionIndexHealthSnapshot | null> {
+  try {
+    return await fetchApi<SessionIndexHealthSnapshot>('/workbench/index-health');
+  } catch {
+    return null;
+  }
+}
+
+/** 单飞触发会话索引增量/全量同步（Top-1 · PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）。 */
+export async function triggerSessionIndexSync(
+  mode: 'incremental' | 'full' = 'incremental'
+): Promise<TriggerSessionIndexSyncResponse> {
+  return fetchApi<TriggerSessionIndexSyncResponse>('/workbench/index/sync', {
+    method: 'POST',
+    body: JSON.stringify({ mode }),
+  });
+}
+
+/** 单条或批量核实归档疑似停滞会话（走服务端二次活体核验 + 单飞锁，绝不前端乐观假归档）。 */
+export async function reconcileStalledSessions(
+  sessionIds: string[]
+): Promise<ReconcileSessionsResponse> {
+  const uniqueIds = Array.from(new Set(sessionIds.map((s) => s.trim()).filter(Boolean)));
+  return fetchApi<ReconcileSessionsResponse>('/workbench/sessions/reconcile', {
+    method: 'POST',
+    body: JSON.stringify({ session_ids: uniqueIds }),
+  });
 }
 
 export type DesktopResolution = '1920×1080' | '1440×900' | '1280×720';

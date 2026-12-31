@@ -154,6 +154,8 @@ class CoreAgentSessionStats:
     last_event_kind: str | None = None
     last_reply_at: datetime | None = None
     has_transcript_error: bool = False
+    assistant_steps: int = 0
+    empty_shell_reason: str | None = None
 
 
 def _parse_iso_to_local_dt(value: Any) -> datetime | None:
@@ -220,9 +222,11 @@ def inspect_session_file(
     ai_title: str | None = None
     first_user_title: str | None = None
     step_count = 0
+    assistant_steps = 0
     tool_call_count = 0
     last_event_kind: str | None = None
     last_turn_error: bool = False
+    explicit_cancelled: bool = False
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -298,6 +302,7 @@ def inspect_session_file(
             tool_call_count += n_tools
             if n_tools > 0 or has_text or has_thinking:
                 step_count += 1
+                assistant_steps += 1
                 last_turn_error = False
             if n_tools > 0:
                 last_event_kind = "assistant_tool"
@@ -316,6 +321,14 @@ def inspect_session_file(
                 and "这一场由" in content
                 and "停下：" in content
             )
+            is_explicit_cancel = is_lifecycle_stop or subtype in (
+                "cancelled",
+                "canceled",
+                "user_cancelled",
+                "stopped_by_user",
+            )
+            if is_explicit_cancel:
+                explicit_cancelled = True
             has_err = bool(
                 record.get("error")
                 or subtype
@@ -358,20 +371,29 @@ def inspect_session_file(
     except (OverflowError, OSError):
         idle = 0.0
 
-    # 判定状态与 ended_at：
+    # 判定状态与 ended_at（Top-5.2 空壳纠偏）：
     # 1. 末轮以异常/空答/API错误收尾 → error（绝不折叠为 completed）；
     # 2. 末尾明确落了 turn_duration / stop_hook_summary 收尾记账，或纯文本 assistant 回复 → completed；
-    # 3. 末尾停在中间态（assistant_tool / assistant_think / user）：
-    #    - 已知进程仍物理存活（is_alive=True）→ running（长耗时工具绝不因 >90s 误判 error）；
-    #    - 已知进程已离线（is_alive=False）或无存活信号且超过 90s 活跃窗口 → error
-    #      （工具调用/轮次中途退场绝不能被 90s 超时折叠为 completed）；
-    #    - 其余（is_alive=None 且在 90s 活跃窗口内）→ running；
-    # 4. 其余非中间态记录（如纯系统元信息/空壳）超过 90s 活跃窗口 → completed；
-    # 5. 90s 活跃窗口内 → running。
+    # 3. 显式人工停下/取消标记且无错误 → cancelled；
+    # 4. 末尾停在中间态（assistant_tool / assistant_think / user）：
+    #    - 已知进程仍物理存活（is_alive=True）→ running；
+    #    - 已知进程已离线（is_alive=False）或超过 90s 活跃窗口 → error；
+    #    - 其余 90s 内 → running；
+    # 5. 无实质进展空壳（assistant_steps == 0 and tool_call_count == 0 and last_event_kind != "turn_end"）：
+    #    - 已知进程存活（is_alive=True）或 90s 启动窗口内（is_alive is None）→ running；
+    #    - 已离线或超过 90s 仍无任何助手输出/工具调用 → 强制标 SessionStatus.ERROR
+    #      （empty_shell_terminated_without_reply），严禁折叠为 COMPLETED！
     in_progress_events = ("assistant_tool", "assistant_think", "user")
     has_transcript_error = bool(last_event_kind == "error" or last_turn_error)
+    has_meaningful_progress = bool(
+        assistant_steps > 0 or tool_call_count > 0 or last_event_kind == "turn_end"
+    )
+    empty_shell_reason: str | None = None
     if has_transcript_error:
         status = SessionStatus.ERROR
+        ended_at = last_dt or mtime_dt
+    elif explicit_cancelled and last_event_kind not in ("turn_end", "assistant_text"):
+        status = SessionStatus.CANCELLED
         ended_at = last_dt or mtime_dt
     elif last_event_kind in ("turn_end", "assistant_text"):
         status = SessionStatus.COMPLETED
@@ -383,6 +405,19 @@ def inspect_session_file(
         elif is_alive is False or idle > COREAGENT_RUNNING_WINDOW_SECONDS:
             status = SessionStatus.ERROR
             ended_at = last_dt or mtime_dt
+            if not has_meaningful_progress:
+                empty_shell_reason = "empty_shell_terminated_without_reply"
+        else:
+            status = SessionStatus.RUNNING
+            ended_at = None
+    elif not has_meaningful_progress:
+        if is_alive is True:
+            status = SessionStatus.RUNNING
+            ended_at = None
+        elif is_alive is False or idle > COREAGENT_RUNNING_WINDOW_SECONDS:
+            status = SessionStatus.ERROR
+            ended_at = last_dt or mtime_dt
+            empty_shell_reason = "empty_shell_terminated_without_reply"
         else:
             status = SessionStatus.RUNNING
             ended_at = None
@@ -406,6 +441,8 @@ def inspect_session_file(
         last_event_kind=last_event_kind,
         last_reply_at=last_reply_dt,
         has_transcript_error=has_transcript_error,
+        assistant_steps=assistant_steps,
+        empty_shell_reason=empty_shell_reason,
     )
 
 

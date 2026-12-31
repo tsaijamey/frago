@@ -7,6 +7,10 @@ import {
   type WorkbenchSession,
 } from '@/hooks/useWorkbenchSessions';
 import {
+  isSessionPlaceholderHandle,
+  isSessionSuspectStalled,
+} from '@/ontology/runtime';
+import {
   agentReasonText,
   createSession,
   pickDefaultAgent,
@@ -40,7 +44,11 @@ export default function WhisperSessionBindSelector({
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
 
   const sortedSessions = useMemo<WorkbenchSession[]>(
-    () => [...sessions].sort((a, b) => activityTs(b) - activityTs(a)).slice(0, 40),
+    () =>
+      sessions
+        .filter((s) => !isSessionSuspectStalled(s) && !isSessionPlaceholderHandle(s))
+        .sort((a, b) => activityTs(b) - activityTs(a))
+        .slice(0, 40),
     [sessions]
   );
 

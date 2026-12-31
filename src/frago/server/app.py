@@ -233,6 +233,23 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     tab_cleanup = TabCleanupService.get_instance()
     await tab_cleanup.start()
 
+    # Start host resource boundary 5s pressure monitor (phys_footprint + L0-L3 hysteresis + CfT sleep)
+    from frago.resource_boundary.pressure_monitor import HostResourceMonitorService
+    from frago.server.services.dispatch_runtime_service import AsyncDispatchRuntimeService
+
+    resource_monitor = HostResourceMonitorService.get_instance()
+    await resource_monitor.start()
+
+    # Phase 2: host all async_dispatch lifecycles in the single server event loop (0 watcher subprocesses)
+    dispatch_runtime = AsyncDispatchRuntimeService.get_instance()
+    await dispatch_runtime.start()
+    resource_monitor.register_tick_hook(
+        lambda _res: dispatch_runtime.drain_queued_dispatches()
+    )
+    resource_monitor.register_tick_hook(
+        lambda _res: scheduler.drain_queued_schedules()
+    )
+
     # Start WebUI session idle-reclaim service (periodic eviction of idle tmux
     # claude sessions driven from the claude-sessions page).
     from frago.server.services.ui_session_lifecycle import UiSessionLifecycleService
@@ -293,7 +310,18 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     )
 
     workbench_queue.mark_server_process(True)
-    # 启动时先做一次可恢复回调对账与全量回调/孤儿对账，自愈索引并清理死孤儿
+    # Top-3: 登记宿主机冷重启台账（冷重启自动激活 90s 预热门控，常规 8093 重启仅 5s 缓冲）
+    try:
+        from frago.server.websocket import get_server_boot_id
+        from frago.session.boot_ledger import record_server_boot_and_detect_cold_reboot
+
+        await asyncio.to_thread(
+            record_server_boot_and_detect_cold_reboot,
+            server_boot_id=get_server_boot_id(),
+        )
+    except Exception:
+        logger.debug("Failed to record server boot ledger", exc_info=True)
+    # 启动时先做一次可恢复回调对账与全量回调/孤儿对账，自愈索引并接管跨重启派单
     try:
         from frago.session.async_dispatch import (
             reconcile_callback_ledger_and_orphans,
@@ -497,9 +525,15 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
     workbench_routes.start_session_rows_warmer()
 
+    # 启动决策卡可见倒计时自动选后台守护循环（2s 轻巡检，仅扫描 pending + armed 条目）
+    from frago.server.services import channel_card_coordinator
+
+    channel_card_coordinator.start_auto_select_loop()
+
     yield
 
     # Shutdown
+    await channel_card_coordinator.stop_auto_select_loop()
     if model_ranking_warmup_task is not None and not model_ranking_warmup_task.done():
         model_ranking_warmup_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -513,6 +547,8 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         set_ingestion_scheduler(None)
     await tab_cleanup.stop()
     await ui_session_lifecycle.stop()
+    await dispatch_runtime.stop()
+    await resource_monitor.stop()
     await virtual_os.stop()
     await orphan_cleanup.stop()
     await skill_sync.stop()

@@ -300,7 +300,7 @@ class TestGate1AndGate3ArchitecturalGuardrails:
         assert insp.validate_schema_integrity() == []
 
         contracts = insp.schema["kinetic_action_contracts"]
-        assert len(contracts) == 38
+        assert len(contracts) == 49
         active_ids: set[str] = set()
         planned_ids: set[str] = set()
         for c in contracts:
@@ -317,7 +317,7 @@ class TestGate1AndGate3ArchitecturalGuardrails:
             "execute_state_mutating_operation",
             "control_desktop_stage",
         }
-        assert len(active_ids) == 34
+        assert len(active_ids) == 45
 
         # Every active contract MUST have a builder function in frago.ontology.runtime
         missing_builders = []

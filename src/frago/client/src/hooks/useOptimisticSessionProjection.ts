@@ -12,16 +12,24 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   OPTIMISTIC_LIST_SETTLE_GUARD_MS,
   getNextOptimisticProjectionExpiryMs,
-  projectSessionsWithOptimistic,
+  projectSessionsWithRealtimeOverlay,
   type OptimisticIntent,
+  type SessionLedgerOverlaySlice,
   type SessionListSnapshotLike,
 } from '@/ontology/runtime';
-import { createStableOptimisticIntentsMapSelector } from '@/selectors/sessionWorkbenchSelectors';
+import {
+  createStableOptimisticIntentsMapSelector,
+  createStableRealtimeOverlaysMapSelector,
+} from '@/selectors/sessionWorkbenchSelectors';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 
 export interface OptimisticSessionProjectionClock {
   intentsBySession: Readonly<Record<string, readonly OptimisticIntent[]>>;
   nowMs: number;
+}
+
+export interface SessionRealtimeOverlaysClock extends OptimisticSessionProjectionClock {
+  overlaysBySession: Readonly<Record<string, SessionLedgerOverlaySlice>>;
 }
 
 export function useOptimisticSessionIntents(
@@ -53,13 +61,48 @@ export function useOptimisticSessionIntents(
   return { intentsBySession, nowMs };
 }
 
+/**
+ * 全站统一实时状态叠加订阅 Hook（带 Stability Gate）：
+ * 同时订阅乐观意图、`POST /reconcile` & `session_updated` 实时切片、以及 L3 `full_tail` 流内已答硬护栏。
+ */
+export function useSessionRealtimeOverlays(
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+): SessionRealtimeOverlaysClock {
+  const intentsSelector = useMemo(() => createStableOptimisticIntentsMapSelector(), []);
+  const overlaysSelector = useMemo(() => createStableRealtimeOverlaysMapSelector(), []);
+  const intentsBySession = useSessionLedgerStore((state) => intentsSelector(state.sessionsById));
+  const overlaysBySession = useSessionLedgerStore((state) => overlaysSelector(state.sessionsById));
+  const [expiryTick, setExpiryTick] = useState(0);
+
+  const nowMs = useMemo(() => {
+    void expiryTick;
+    return Date.now();
+  }, [intentsBySession, overlaysBySession, expiryTick]);
+
+  useEffect(() => {
+    const nextExpiryMs = getNextOptimisticProjectionExpiryMs(
+      intentsBySession,
+      Date.now(),
+      settleGuardMs
+    );
+    if (nextExpiryMs === null) return;
+    const delay = Math.max(20, nextExpiryMs + 25);
+    const timer = window.setTimeout(() => {
+      setExpiryTick((n) => n + 1);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [intentsBySession, expiryTick, settleGuardMs]);
+
+  return { overlaysBySession, intentsBySession, nowMs };
+}
+
 export function useProjectedSessionList<T extends SessionListSnapshotLike>(
   sessions: readonly T[],
   settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
 ): T[] {
-  const { intentsBySession, nowMs } = useOptimisticSessionIntents(settleGuardMs);
+  const { overlaysBySession, nowMs } = useSessionRealtimeOverlays(settleGuardMs);
   return useMemo(
-    () => projectSessionsWithOptimistic(sessions, intentsBySession, nowMs, settleGuardMs),
-    [sessions, intentsBySession, nowMs, settleGuardMs]
+    () => projectSessionsWithRealtimeOverlay(sessions, overlaysBySession, nowMs, settleGuardMs),
+    [sessions, overlaysBySession, nowMs, settleGuardMs]
   );
 }

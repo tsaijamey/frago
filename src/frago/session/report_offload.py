@@ -407,7 +407,7 @@ def _is_substantive_assistant_text(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return False
-    return not stripped.startswith("[dispatched]")
+    return not stripped.startswith(("[dispatched]", "[queued]"))
 
 
 def _collect_interval_blocks(

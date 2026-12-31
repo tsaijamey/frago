@@ -123,6 +123,14 @@ class SessionLaunchStage(StrEnum):
     FAILED = "failed"
 
 
+class KernelStartupReadinessStatus(StrEnum):
+    READY = "ready"
+    NEEDS_AUTO_PREPARE = "needs_auto_prepare"
+    BLOCKED_HUMAN_ACTION = "blocked_human_action"
+    KERNEL_MISSING = "kernel_missing"
+    PROBE_ERROR = "probe_error"
+
+
 class DeliverySurfaceState(StrEnum):
     WEBUI_WORKBENCH = "webui_workbench"
     NATIVE_TERMINAL = "native_terminal"
@@ -523,8 +531,61 @@ SESSION_LAUNCH_FAILURE_CODES: tuple[str, ...] = tuple(
         "upstream_stream_error",
         "kernel_unavailable",
         "launch_failed",
+        "startup_onboarding_required",
+        "startup_modal_blocked",
+        "startup_single_writer_locked",
+        "startup_process_exited",
+        "startup_session_missing",
+        "startup_quota_or_billing_blocked",
     )
 )
+SESSION_LAUNCH_HUMAN_ACTION_CODES: frozenset[str] = frozenset(
+    _get_domain_spec("SessionLaunchStage").get("human_action_required_codes")
+    or (
+        "startup_onboarding_required",
+        "startup_auth_required",
+        "startup_trust_required",
+        "startup_quota_or_billing_blocked",
+        "startup_single_writer_locked",
+        "startup_modal_blocked",
+    )
+)
+KERNEL_STARTUP_READINESS_STATES: tuple[str, ...] = tuple(
+    _get_domain_spec("KernelStartupReadinessState").get("allowed_values")
+    or tuple(s.value for s in KernelStartupReadinessStatus)
+)
+KERNEL_STARTUP_PREREQUISITE_KINDS: tuple[str, ...] = tuple(
+    _get_domain_spec("KernelStartupReadinessState").get("prerequisite_kinds")
+    or (
+        "binary_installed",
+        "onboarding_completed",
+        "workspace_trusted",
+        "permission_mode_bypassed",
+        "update_modal_suppressed",
+        "api_key_approved",
+        "runtime_notice_suppressed",
+        "auth_or_profile_ready",
+    )
+)
+KERNEL_STARTUP_REMEDIATION_TIERS: tuple[str, ...] = tuple(
+    _get_domain_spec("KernelStartupPolicy").get("remediation_tiers")
+    or (
+        "source_env_or_flag",
+        "idempotent_config_seed",
+        "pre_ready_modal_dismiss",
+        "fail_fast_human_required",
+    )
+)
+KERNEL_STARTUP_POLICY_VERSION: str = str(
+    _get_domain_spec("KernelStartupPolicy").get("policy_version") or "1.0.0"
+)
+STARTUP_FAILURE_NOTICES: Mapping[str, Mapping[str, str]] = {
+    str(code): {str(surf): str(text) for surf, text in surf_map.items()}
+    for code, surf_map in (
+        _get_domain_spec("SessionLaunchStage").get("startup_failure_notices") or {}
+    ).items()
+    if isinstance(surf_map, Mapping)
+}
 EMPLOYEE_WORK_SOURCE_FILTER_BUCKETS: Mapping[str, tuple[str, ...]] = {
     str(k): tuple(str(x) for x in v)
     for k, v in (
@@ -766,21 +827,234 @@ def resolve_employee_activity_state(
     return EmployeeActivityState.IDLE.value
 
 
+_STARTUP_MISSING_SESSION_RE = re.compile(
+    r"no\s+conversation\s+found\s+with\s+session\s+id"
+    r"|no\s+saved\s+session\s+found\s+with\s+id"
+    r"|session\s+not\s+found"
+    r"|conversation\s+\S+\s+not\s+found"
+    r"|session_record_missing"
+    r"|startup_session_missing"
+    r"|原会话记录已不存在",
+    re.IGNORECASE,
+)
+_STARTUP_SINGLE_WRITER_RE = re.compile(
+    r"already\s+has\s+an\s+active\s+writer"
+    r"|this\s+conversation\s+is\s+open\s+in\s+another\s+app"
+    r"|resume\s+failed\s+during\s+tui\s+bootstrap"
+    r"|failed\s+to\s+resume\s+session"
+    r"|startup_single_writer_locked"
+    r"|single_writer_locked",
+    re.IGNORECASE,
+)
+_STARTUP_ONBOARDING_RE = re.compile(
+    r"choose\s+your\s+color\s+scheme"
+    r"|terms\s+of\s+service\s*&\s*data\s+use"
+    r"|choose\s+the\s+text\s+style"
+    r"|welcome\s+to\s+claude\s+code"
+    r"|model\s+unavailable"
+    r"|startup_onboarding_required"
+    r"|初始化引导",
+    re.IGNORECASE,
+)
+_STARTUP_QUOTA_BILLING_RE = re.compile(
+    r"quota\s+exceeded"
+    r"|insufficient\s+(?:quota|credit|balance)"
+    r"|credit\s+balance(?:\s+is\s+too\s+low)?"
+    r"|subscription[^\n]{0,24}(?:expired|invalid|not\s+valid)"
+    r"|invalidsubscription"
+    r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
+    r"|startup_quota_or_billing_blocked"
+    r"|额度不足|余额不足|订阅已失效",
+    re.IGNORECASE,
+)
+_STARTUP_TRUST_RE = re.compile(
+    r"do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+(?:project|directory)"
+    r"|do\s+you\s+trust\s+the\s+files\s+in\s+this\s+folder"
+    r"|quick\s+safety\s+check"
+    r"|yes,\s*i\s+trust\s+this\s+folder"
+    r"|choose\s+working\s+directory\s+to\s+resume"
+    r"|startup_trust_required"
+    r"|目录信任",
+    re.IGNORECASE,
+)
+_STARTUP_MODAL_RE = re.compile(
+    r"bypass\s+permissions\s+mode"
+    r"|do\s+you\s+want\s+to\s+use\s+this\s+api\s+key"
+    r"|permission\s+required"
+    r"|\bupdate\b[^\n]{0,40}\bavailable\b"
+    r"|startup_modal_blocked"
+    r"|交互确认弹窗",
+    re.IGNORECASE,
+)
+_STARTUP_AUTH_RE = re.compile(
+    r"invalid\s+api\s+key"
+    r"|api\s+key[^\n]{0,40}(?:invalid|expired|revoked)"
+    r"|not\s+logged\s+in"
+    r"|not\s+signed\s+in"
+    r"|select\s+login\s+method\s*:"
+    r"|sign\s+in\s+with\s+(?:chatgpt|device\s+code)"
+    r"|provide\s+your\s+own\s+api\s+key"
+    r"|authentication\s+failed"
+    r"|unauthorized"
+    r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in(?:\s+to\s+continue)?)"
+    r"|sign\s+in\s+to\s+continue"
+    r"|authwallerror"
+    r"|startup_auth_required",
+    re.IGNORECASE,
+)
+_STARTUP_EXITED_RE = re.compile(
+    r"会话在就绪前已消失"
+    r"|已消失"
+    r"|立即退出"
+    r"|pane\s+is\s+dead"
+    r"|vanished"
+    r"|command\s+not\s+found"
+    r"|startup_process_exited",
+    re.IGNORECASE,
+)
+_DIAGNOSIS_FORBIDDEN_NOTICE_RE = re.compile(
+    r"(?:服务启动异常|Traceback\s*\(|TmuxStartupError|TmuxSendError|/Users/|/home/|C:\\)",
+    re.IGNORECASE,
+)
+
+
+def _classify_startup_text(
+    text: str,
+    *,
+    exit_code: int | None = None,
+    is_tmux_startup: bool = False,
+) -> str | None:
+    """Pure ontology classifier for startup pane/error text into `SessionLaunchStage.failure_reason_codes`."""
+    cleaned = str(text or "").strip()
+    if cleaned:
+        if _STARTUP_MISSING_SESSION_RE.search(cleaned):
+            return "startup_session_missing"
+        if _STARTUP_SINGLE_WRITER_RE.search(cleaned):
+            return "startup_single_writer_locked"
+        if _STARTUP_ONBOARDING_RE.search(cleaned):
+            return "startup_onboarding_required"
+        if _STARTUP_QUOTA_BILLING_RE.search(cleaned):
+            return "startup_quota_or_billing_blocked"
+        if _STARTUP_TRUST_RE.search(cleaned):
+            return "startup_trust_required"
+        if _STARTUP_MODAL_RE.search(cleaned):
+            return "startup_modal_blocked"
+        if _STARTUP_AUTH_RE.search(cleaned):
+            return "startup_auth_required"
+        if _STARTUP_EXITED_RE.search(cleaned):
+            return "startup_process_exited"
+        low = cleaned.lower()
+        if is_tmux_startup:
+            if any(k in low for k in ("login", "sign in", "api key", "auth")):
+                return "startup_auth_required"
+            if "trust" in low:
+                return "startup_trust_required"
+    if exit_code is not None and exit_code != 0:
+        return "startup_process_exited"
+    return "startup_not_ready" if is_tmux_startup else None
+
+
+def is_human_action_startup_failure(reason_code: str | None) -> bool:
+    """Return True iff `reason_code` belongs to Tier D human-action startup blocks (CLI exit 2)."""
+    code = str(reason_code or "").strip()
+    return bool(code) and code in SESSION_LAUNCH_HUMAN_ACTION_CODES
+
+
+def classify_turn_error_reason(error_text: str | None) -> str | None:
+    """Classify an explicit turn-level error payload into human-action reason codes, or None.
+
+    Strictly restricted to explicit turn-error exits (`isApiErrorMessage` / `turn.error`).
+    Never invoke on normal assistant prose, tool output, or user messages.
+    """
+    cleaned = str(error_text or "").strip()
+    if not cleaned:
+        return None
+    if _STARTUP_SINGLE_WRITER_RE.search(cleaned):
+        return "startup_single_writer_locked"
+    if _STARTUP_QUOTA_BILLING_RE.search(cleaned):
+        return "startup_quota_or_billing_blocked"
+    if _STARTUP_AUTH_RE.search(cleaned):
+        return "startup_auth_required"
+    return None
+
+
+def _normalize_notice_surface(surface: str | None) -> str:
+    raw = str(surface or "").strip().lower()
+    if raw in {"external_channel", "channel", "feishu", "lark", "slack", "email"}:
+        return DeliverySurfaceState.EXTERNAL_CHANNEL.value
+    if raw in {"webui_workbench", "webui", "web", "workbench"}:
+        return DeliverySurfaceState.WEBUI_WORKBENCH.value
+    if raw in {"headless_worker", "worker", "headless"}:
+        return DeliverySurfaceState.HEADLESS_WORKER.value
+    if raw in {"native_terminal", "terminal", "native", "cli"}:
+        return DeliverySurfaceState.NATIVE_TERMINAL.value
+    if raw in {"desktop_stage", "desktop", "stage", "agent_os"}:
+        return DeliverySurfaceState.WEBUI_WORKBENCH.value
+    return DeliverySurfaceState.EXTERNAL_CHANNEL.value
+
+
+def render_startup_failure_notice(
+    reason_code: str | None,
+    *,
+    surface: str = "external_channel",
+    kernel_display_name: str | None = None,
+) -> str:
+    """Render a jargon-free, path-free Chinese startup failure notice strictly from `frago.json`."""
+    code = str(reason_code or "").strip()
+    if code not in SESSION_LAUNCH_FAILURE_CODES:
+        code = "startup_not_ready"
+    norm_surface = _normalize_notice_surface(surface)
+    notices = _get_domain_spec("SessionLaunchStage").get("startup_failure_notices") or STARTUP_FAILURE_NOTICES
+    code_map = notices.get(code) if isinstance(notices, Mapping) else None
+    if not isinstance(code_map, Mapping):
+        code_map = notices.get("startup_not_ready") if isinstance(notices, Mapping) else None
+    template = ""
+    if isinstance(code_map, Mapping):
+        template = str(
+            code_map.get(norm_surface)
+            or code_map.get("webui_workbench")
+            or code_map.get("external_channel")
+            or ""
+        ).strip()
+    if not template:
+        template = (
+            "助手启动响应超时，未能完成处理（未对你的内容做任何改动）。请稍后重发一次。"
+            if norm_surface == DeliverySurfaceState.EXTERNAL_CHANNEL.value
+            else "{kernel} 冷启动未能在预期内进入就绪状态，请稍候重试并留意本机负载。"
+        )
+    kernel_label = str(kernel_display_name or "").strip() or "代理"
+    return template.replace("{kernel}", kernel_label)
+
+
 def classify_launch_failure_reason(
     exc: BaseException | None = None,
     *,
     message: str | None = None,
+    pane_tail: str | None = None,
+    exit_code: int | None = None,
+    explicit_reason_code: str | None = None,
     claim_timed_out: bool = False,
 ) -> str:
     """依据唯一本体 `SessionLaunchStage.failure_reason_codes` 归类启动/首轮失败的结构化原因码。
 
-    保持本体层零业务包侵入：仅检查异常类名、结构化属性（`error_kind`/`tail`）与错误原文。
+    保持本体层零业务包侵入：优先消费显式结构化 `reason_code`，再检查异常类名、
+    结构化属性（`error_kind`/`tail`）与统一启动特征规则表。
     """
     if claim_timed_out:
         return "claim_timeout"
 
+    explicit = str(explicit_reason_code or "").strip()
+    if explicit in SESSION_LAUNCH_FAILURE_CODES:
+        return explicit
+
     if exc is not None:
+        exc_reason = str(getattr(exc, "reason_code", "") or "").strip()
+        if exc_reason in SESSION_LAUNCH_FAILURE_CODES:
+            return exc_reason
+
         cls_name = type(exc).__name__
+        if cls_name == "TmuxUnavailableError":
+            return "kernel_unavailable"
         if cls_name == "TmuxSendError":
             kind = str(getattr(exc, "error_kind", "") or "").strip().lower()
             if kind == "view_drifted":
@@ -789,26 +1063,55 @@ def classify_launch_failure_reason(
                 return "submit_unconfirmed"
             if kind == "busy":
                 return "terminal_busy"
+            if kind == "session_record_missing":
+                return "startup_session_missing"
+            if kind == "startup_process_exited":
+                return "startup_process_exited"
+            if kind == "startup_auth_or_trust_blocked":
+                combined = "\n".join(
+                    p
+                    for p in (
+                        str(getattr(exc, "tail", "") or ""),
+                        str(getattr(exc, "reason", "") or ""),
+                        str(pane_tail or ""),
+                    )
+                    if p
+                )
+                classified = _classify_startup_text(combined, exit_code=exit_code)
+                return classified or "startup_auth_required"
         elif cls_name == "TmuxStartupError":
-            tail_low = str(getattr(exc, "tail", "") or "").lower()
-            if any(
-                k in tail_low
-                for k in ("login", "sign in", "unauthorized", "api key", "auth")
-            ):
-                return "startup_auth_required"
-            if "trust" in tail_low:
-                return "startup_trust_required"
-            return "startup_not_ready"
-        elif cls_name in {"AgentUnavailable", "ProfileLaunchError"}:
+            tail_text = "\n".join(
+                p
+                for p in (
+                    str(getattr(exc, "tail", "") or ""),
+                    str(pane_tail or ""),
+                    str(message or ""),
+                )
+                if p
+            )
+            classified = _classify_startup_text(
+                tail_text,
+                exit_code=exit_code,
+                is_tmux_startup=True,
+            )
+            return classified or "startup_not_ready"
+        elif cls_name in {"AgentUnavailable", "ProfileLaunchError", "CoreAgentUnavailable"}:
             return "kernel_unavailable"
+        elif cls_name == "SessionGone":
+            return "startup_session_missing"
+        elif cls_name == "AuthWallError":
+            return "startup_auth_required"
 
-    raw = (
-        str(message).strip()
-        if message is not None and str(message).strip()
-        else (str(exc).strip() if exc is not None else "")
-    )
+    raw_parts = [
+        str(pane_tail).strip() if pane_tail is not None and str(pane_tail).strip() else "",
+        str(message).strip() if message is not None and str(message).strip() else "",
+        str(exc).strip() if exc is not None and str(exc).strip() else "",
+    ]
+    raw = "\n".join(p for p in raw_parts if p)
     low = raw.lower()
     if not low:
+        if exit_code is not None and exit_code != 0:
+            return "startup_process_exited"
         return "launch_failed"
     if any(
         k in low
@@ -850,6 +1153,11 @@ def classify_launch_failure_reason(
         return "submit_unconfirmed"
     if any(k in low for k in ("终端当前正忙", "暂不可输入", "terminal_busy")):
         return "terminal_busy"
+
+    startup_classified = _classify_startup_text(raw, exit_code=exit_code)
+    if startup_classified is not None:
+        return startup_classified
+
     if any(
         k in low
         for k in (
@@ -2687,6 +2995,54 @@ DECISION_INBOX_ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
 )
 DECISION_INBOX_ALLOWED_RISKS: frozenset[str] = frozenset({"low", "medium", "high"})
 
+_DECISION_INBOX_ITEM_SPEC = _get_domain_spec("DecisionInboxItem")
+DECISION_SESSION_WINDOW_DAYS: int = int(
+    _DECISION_INBOX_ITEM_SPEC.get("default_session_window_days") or 7
+)
+DECISION_SESSION_WINDOW_HOURS: float = float(DECISION_SESSION_WINDOW_DAYS) * 24.0
+DECISION_SESSION_WINDOW_MS: int = DECISION_SESSION_WINDOW_DAYS * 24 * 60 * 60 * 1000
+DECISION_TAIL_SCAN_LIMIT: int = int(
+    _DECISION_INBOX_ITEM_SPEC.get("tail_scan_limit") or 200
+)
+DECISION_INBOX_SCOPES: tuple[str, ...] = tuple(
+    _DECISION_INBOX_ITEM_SPEC.get("allowed_scopes") or ("all", "navigable_sessions")
+)
+DECISION_INBOX_SORT_MODES: tuple[str, ...] = tuple(
+    _DECISION_INBOX_ITEM_SPEC.get("allowed_sort_modes") or ("updated_desc", "oldest_first")
+)
+DECISION_SESSION_PROJECTION_FIELDS: tuple[str, ...] = tuple(
+    _DECISION_INBOX_ITEM_SPEC.get("session_decision_projection_fields")
+    or (
+        "card_created_at",
+        "card_record_id",
+        "pending_card_count",
+        "is_navigable_session",
+        "employee_avatar",
+    )
+)
+
+_SESSION_LIFECYCLE_STATE_SPEC = _get_domain_spec("SessionLifecycleState")
+SESSION_UPDATED_RUNTIME_FIELDS: tuple[str, ...] = tuple(
+    _SESSION_LIFECYCLE_STATE_SPEC.get("session_updated_runtime_fields")
+    or (
+        "session_id",
+        "need_decision",
+        "running",
+        "status",
+        "reason",
+        "updated_at",
+    )
+)
+SESSION_UPDATED_REASONS: tuple[str, ...] = tuple(
+    _SESSION_LIFECYCLE_STATE_SPEC.get("session_updated_reasons")
+    or (
+        "session_reply",
+        "session_reply_recorded",
+        "session_card_created",
+        "session_interrupt_reply",
+    )
+)
+
 
 def _persisted_inbox_state(args: Mapping[str, Any]) -> str | None:
     raw = args.get("prior_inbox_state")
@@ -3231,7 +3587,9 @@ def build_reclaim_harness_contract(
     def _not_protected(args: Mapping[str, Any]) -> bool:
         if args.get("is_protected") is True:
             return False
-        return str(args.get("lifecycle_state") or "").strip() != "protected"
+        if args.get("is_busy") is True:
+            return False
+        return str(args.get("lifecycle_state") or "").strip() not in {"protected", "active"}
 
     def _borrowed_and_no_kill_server(args: Mapping[str, Any]) -> bool:
         if args.get("kill_server") is True:
@@ -3942,5 +4300,839 @@ def build_close_serverless_channel_contract(
             ),
         ),
         input_types={"channel_id": str, "prior_state": str},
+        return_type=dict,
+    )
+
+
+def channel_auto_supersedes_decision_cards(
+    channel: str | None,
+    *,
+    conv_key: str | None = None,
+    source: str | None = None,
+    introspector: OntologyIntrospector | None = None,
+) -> bool:
+    """依据本体唯一真源 ``ChannelRenderingCapability`` 判断该渠道是否随新消息自动作废旧决策卡。
+
+    - 外部异步消息渠道（如 ``feishu`` / ``feishu:<profile>`` 与 ``default``）：返回 ``False``，
+      确保群聊与私聊中的待决交互卡（含指定人卡、全员会签卡、定时推卡）不会因新发言或同会话其他卡片回执被误洗失效；
+    - 单人线性工作台会话（``webui`` / 无外部渠道的 ``source == 'session'`` 影子）：返回 ``True``。
+    """
+    insp = introspector if introspector is not None else get_default_introspector()
+    cap_cls = insp.get_domain_class("ChannelRenderingCapability") or {}
+    profiles = cap_cls.get("channel_profiles") or {}
+
+    raw_ch = (channel or "").strip().lower()
+    raw_ck = (conv_key or "").strip().lower()
+    raw_src = (source or "").strip().lower()
+
+    def _infer_from_conv_key(ck: str) -> str | None:
+        if not ck:
+            return None
+        base = ck.split(":", 1)[0].strip()
+        if base in {"feishu", "lark"} or base.startswith("feishu"):
+            return "feishu"
+        if base in {"webui", "web", "workbench"}:
+            return "webui"
+        if base in profiles:
+            return base
+        return None
+
+    if raw_ch:
+        base = raw_ch.split(":", 1)[0].strip()
+        if base in {"feishu", "lark"} or base.startswith("feishu"):
+            family = "feishu"
+        elif base in {"webui", "web", "workbench"}:
+            family = "webui"
+        elif base == "cli":
+            inferred = _infer_from_conv_key(raw_ck)
+            if inferred is not None:
+                family = inferred
+            elif raw_src == "channel_card":
+                family = "default"
+            else:
+                family = "webui"
+        else:
+            family = base if base in profiles else "default"
+    else:
+        inferred = _infer_from_conv_key(raw_ck)
+        if inferred is not None:
+            family = inferred
+        elif raw_src == "channel_card":
+            family = "default"
+        else:
+            family = "webui"
+
+    profile = profiles.get(family) or profiles.get("default") or {}
+    return bool(profile.get("decision_card_auto_supersede_on_new_message", family == "webui"))
+
+
+def build_reconcile_placeholder_handle_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build `reconcile_placeholder_handle` kinetic contract (Top-1 Gate 3)."""
+
+    def _not_same(args: Mapping[str, Any]) -> bool:
+        h = str(args.get("handle_id") or "").strip()
+        c = str(args.get("canonical_session_id") or "").strip()
+        return bool(h and c and h != c)
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "reconcile_placeholder_handle",
+        preconditions=(
+            ConditionCheck(
+                description="handle_id and canonical_session_id MUST be non-empty and distinct.",
+                predicate=_not_same,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Old placeholder handle transitions to terminal cancelled state and never overwrites a terminal canonical session.",
+                predicate=lambda ctx: "result" not in ctx
+                or (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("handle_closed_state") in {"cancelled", "not_found", "already_terminal"}
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns structured closure receipt.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and bool(ctx["result"].get("canonical_session_id")),
+            ),
+        ),
+        input_types={"handle_id": str, "canonical_session_id": str},
+        return_type=dict,
+    )
+
+
+def build_sync_session_index_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build `sync_session_index` kinetic contract (Top-1 Gate 3)."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "sync_session_index",
+        preconditions=(
+            ConditionCheck(
+                description="mode MUST be 'incremental' or 'full'.",
+                predicate=lambda args: str(args.get("mode") or "").strip() in {"incremental", "full"},
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Projected health status MUST stay in closed set.",
+                predicate=lambda ctx: "result" not in ctx
+                or (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("status") in {"healthy", "lagging", "stalled", "syncing"}
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns SessionIndexHealthProjection dict with monotonic sync_rev.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and isinstance(ctx["result"].get("sync_rev"), int),
+            ),
+        ),
+        input_types={"mode": str},
+        return_type=dict,
+    )
+
+
+def build_reconcile_stalled_sessions_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build `reconcile_stalled_sessions` kinetic contract (Top-1 Gate 3)."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "reconcile_stalled_sessions",
+        preconditions=(
+            ConditionCheck(
+                description="apply flag MUST be a boolean.",
+                predicate=lambda args: isinstance(args.get("apply"), bool),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Physically live sessions are 100% exempt from zombie closure.",
+                predicate=lambda ctx: "result" not in ctx
+                or (
+                    isinstance(ctx.get("result"), Mapping)
+                    and not (
+                        set(ctx["result"].get("reconciled_ids") or ())
+                        & set(ctx["result"].get("skipped_live_ids") or ())
+                    )
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns structured 3-tier reconciliation summary.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and isinstance(ctx["result"].get("tiers"), Mapping),
+            ),
+        ),
+        input_types={"apply": bool},
+        return_type=dict,
+    )
+
+
+def build_recheck_proxy_path_advisory_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `recheck_proxy_path_advisory` kinetic action contract (Top-2 Gate 3)."""
+
+    def _result_valid(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        if res.get("status") not in {"ok", "expiring_soon", "expired", "check_degraded"}:
+            return False
+        if res.get("severity") not in {"none", "advisory", "urgent", "expired"}:
+            return False
+        for conn in res.get("affected_connections") or ():
+            if isinstance(conn, Mapping):
+                host = str(conn.get("host_masked") or "")
+                if host.startswith(("/", "~", "\\")) or "@" in host:
+                    return False
+        return True
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "recheck_proxy_path_advisory",
+        preconditions=(
+            ConditionCheck(
+                description="force_refresh MUST be a bool.",
+                predicate=lambda args: isinstance(args.get("force_refresh"), bool),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Projected proxy advisory MUST NOT expose local paths or credentials.",
+                predicate=lambda ctx: "result" not in ctx or _result_valid(ctx),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns valid ProxyPathAdvisoryProjection closed-set status and severity.",
+                predicate=_result_valid,
+            ),
+        ),
+        input_types={"force_refresh": bool},
+        return_type=dict,
+    )
+
+
+def build_adopt_orphan_dispatch_watcher_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `adopt_orphan_dispatch_watcher` contract (Top-3 cross-restart server ownership)."""
+    from frago.ontology.projectors import CALLBACK_DELIVERY_STATES
+
+    terminal_job_statuses = frozenset({"completed", "failed", "superseded", "cancelled"})
+
+    def _norm(val: Any) -> str:
+        return str(val or "").strip().lower()
+
+    def _prior_adoptable(args: Mapping[str, Any]) -> bool:
+        p_ds = _norm(args.get("prior_delivery_state"))
+        p_st = _norm(args.get("prior_job_status"))
+        if p_ds not in CALLBACK_DELIVERY_STATES or p_ds == "delivered":
+            return False
+        return bool(p_st and p_st not in terminal_job_statuses)
+
+    def _post_adopted(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        return (
+            res.get("watcher_ownership") == "server_adopted"
+            and bool(str(res.get("owner_boot_id") or "").strip())
+            and bool(str(res.get("adopted_at") or "").strip())
+        )
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "adopt_orphan_dispatch_watcher",
+        preconditions=(
+            ConditionCheck(
+                description="job_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("job_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="new_owner_boot_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("new_owner_boot_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="prior_delivery_state MUST NOT be 'delivered' and prior_job_status MUST NOT be terminal.",
+                predicate=_prior_adoptable,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Server adoption NEVER downgrades a delivered job.",
+                predicate=lambda args: _norm(args.get("prior_delivery_state")) != "delivered",
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Job transitions watcher_ownership to 'server_adopted' with owner_boot_id and adopted_at.",
+                predicate=_post_adopted,
+            ),
+        ),
+    )
+
+
+def build_validate_worker_resume_target_boundary_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `validate_worker_resume_target_boundary` contract (Top-3 pre-submit hard block)."""
+
+    def _boundary_ok(args: Mapping[str, Any]) -> bool:
+        if bool(args.get("allow_override")):
+            return True
+        target_emp = str(args.get("target_employee_id") or "").strip()
+        return not target_emp
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "validate_worker_resume_target_boundary",
+        preconditions=(
+            ConditionCheck(
+                description="target_session_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("target_session_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="worker/resume MUST NOT target an employee-owned session unless explicitly overridden.",
+                predicate=_boundary_ok,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Employee-owned sessions are NEVER silently hijacked by generic worker/resume channels.",
+                predicate=_boundary_ok,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns boundary validation dict with allowed flag.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and "allowed" in ctx["result"],
+            ),
+        ),
+    )
+
+
+# ============================================================================
+# Host Resource Boundary Management Policy, Pressure State & Contracts (v1.8.0)
+# ============================================================================
+
+
+class HostResourcePressureLevel(StrEnum):
+    L0_NORMAL = "L0_normal"
+    L1_WARNING = "L1_warning"
+    L2_THROTTLE = "L2_throttle"
+    L3_CRITICAL = "L3_critical"
+
+
+HOST_RESOURCE_PRESSURE_STATES: tuple[str, ...] = tuple(
+    _get_domain_spec("HostResourcePressureState").get("allowed_values")
+    or tuple(s.value for s in HostResourcePressureLevel)
+)
+DISPATCH_ADMISSION_PRIORITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3", "P4")
+DISPATCH_EXEMPT_PRIORITIES: frozenset[str] = frozenset({"P0", "P1"})
+DISPATCH_CONTROLLED_PRIORITIES: tuple[str, ...] = ("P2", "P3", "P4")
+
+_DEFAULT_HOST_RESOURCE_BOUNDARY_FALLBACK: dict[str, Any] = {
+    "soft_memory_ratio": 0.60,
+    "l1_enter_ratio": 0.50,
+    "l1_exit_ratio": 0.45,
+    "l2_enter_ratio": 0.60,
+    "l2_exit_ratio": 0.52,
+    "l3_enter_ratio": 0.75,
+    "l3_exit_ratio": 0.60,
+    "sample_interval_s": 5.0,
+    "escalation_consecutive_samples": 2,
+    "deescalation_consecutive_samples": 6,
+    "l3_deescalation_consecutive_samples": 9,
+    "host_swap_warning_ratio": 0.80,
+    "host_free_warning_ratio": 0.20,
+    "host_swap_critical_ratio": 0.90,
+    "host_free_critical_ratio": 0.10,
+    "l0_concurrency_formula": "max(3, floor(total_memory_gib / 4))",
+    "l1_p2_concurrency_ratio": 0.5,
+    "cft_l2_idle_sleep_secs": 180.0,
+    "cft_l3_idle_sleep_secs": 0.0,
+    "include_managed_cft_in_self_memory": True,
+    "exclude_attached_daily_browser": True,
+    "idle_reclaim_cooling_secs": {
+        "L0_normal": {"normal": 1800.0, "worker": 300.0, "grace": 120.0},
+        "L1_warning": {"normal": 300.0, "worker": 60.0, "grace": 60.0},
+        "L2_throttle": {"normal": 30.0, "worker": 30.0, "grace": 30.0},
+        "L3_critical": {"normal": 15.0, "worker": 15.0, "grace": 15.0},
+    },
+    "priority_levels": list(DISPATCH_ADMISSION_PRIORITIES),
+    "exempt_priorities": ["P0", "P1"],
+    "controlled_priorities": ["P2", "P3", "P4"],
+    "macos_memory_metric": "phys_footprint",
+    "linux_memory_metric": "pss_plus_private_swap",
+    "windows_memory_metric": "private_working_set",
+}
+HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS: Mapping[str, Any] = {
+    **_DEFAULT_HOST_RESOURCE_BOUNDARY_FALLBACK,
+    **dict(_get_domain_spec("HostResourceBoundaryPolicy").get("defaults") or {}),
+}
+
+
+def compute_l0_concurrency_limit(total_memory_gib: float) -> int:
+    """Compute adaptive L0 steady-state concurrency cap: `max(3, floor(total_memory_gib / 4))`."""
+    import math
+
+    if not isinstance(total_memory_gib, (int, float)) or isinstance(total_memory_gib, bool):
+        return 3
+    if total_memory_gib <= 0:
+        return 3
+    return max(3, math.floor(float(total_memory_gib) / 4.0))
+
+
+def compute_l1_p2_concurrency_limit(total_memory_gib: float) -> int:
+    """Compute L1 warning-tier P2 concurrency quota (half of L0 limit, minimum 1)."""
+    ratio = float(HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS.get("l1_p2_concurrency_ratio", 0.5))
+    l0 = compute_l0_concurrency_limit(total_memory_gib)
+    return max(1, int(l0 * ratio))
+
+
+def resolve_idle_reclaim_cooling_secs(
+    pressure_state: str,
+    *,
+    is_worker: bool = False,
+    default_normal_secs: float | None = None,
+    default_worker_secs: float | None = None,
+    default_grace_secs: float | None = None,
+) -> tuple[float, float]:
+    """Return `(idle_timeout_secs, observed_cooling_grace_secs)` for the given pressure tier.
+
+    Pure policy projection: never weakens safety guards, only tightens cooling thresholds.
+    """
+    state = str(pressure_state or HostResourcePressureLevel.L0_NORMAL.value).strip()
+    tiers = HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS.get("idle_reclaim_cooling_secs") or {}
+    tier_cfg = tiers.get(state) if isinstance(tiers, Mapping) else None
+    if not isinstance(tier_cfg, Mapping):
+        tier_cfg = _DEFAULT_HOST_RESOURCE_BOUNDARY_FALLBACK["idle_reclaim_cooling_secs"]["L0_normal"]
+
+    if state == HostResourcePressureLevel.L0_NORMAL.value:
+        base_normal = float(default_normal_secs) if default_normal_secs is not None else float(tier_cfg.get("normal", 1800.0))
+        base_worker = float(default_worker_secs) if default_worker_secs is not None else float(tier_cfg.get("worker", 300.0))
+        base_grace = float(default_grace_secs) if default_grace_secs is not None else float(tier_cfg.get("grace", 120.0))
+        return (base_worker if is_worker else base_normal), base_grace
+
+    tier_normal = float(tier_cfg.get("normal", 300.0))
+    tier_worker = float(tier_cfg.get("worker", 60.0))
+    tier_grace = float(tier_cfg.get("grace", 30.0))
+    timeout = tier_worker if is_worker else tier_normal
+    if default_normal_secs is not None and not is_worker:
+        timeout = min(timeout, float(default_normal_secs))
+    if default_worker_secs is not None and is_worker:
+        timeout = min(timeout, float(default_worker_secs))
+    grace = min(tier_grace, float(default_grace_secs)) if default_grace_secs is not None else tier_grace
+    return timeout, grace
+
+
+def build_admit_or_queue_dispatch_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `admit_or_queue_dispatch` pure kinetic action contract (Gate 3)."""
+
+    def _valid_priority(args: Mapping[str, Any]) -> bool:
+        return str(args.get("priority") or "").strip() in DISPATCH_ADMISSION_PRIORITIES
+
+    def _valid_pressure(args: Mapping[str, Any]) -> bool:
+        return str(args.get("pressure_state") or "").strip() in HOST_RESOURCE_PRESSURE_STATES
+
+    def _valid_counts(args: Mapping[str, Any]) -> bool:
+        active = args.get("active_background_count")
+        limit = args.get("concurrency_limit")
+        return (
+            isinstance(active, int)
+            and not isinstance(active, bool)
+            and active >= 0
+            and isinstance(limit, int)
+            and not isinstance(limit, bool)
+            and limit >= 1
+        )
+
+    def _p0_p1_never_queued(ctx: Mapping[str, Any]) -> bool:
+        priority = str(ctx.get("priority") or "").strip()
+        if ctx.get("force_queue") is True and priority in DISPATCH_EXEMPT_PRIORITIES:
+            return False
+        if "result" not in ctx:
+            return True
+        res = ctx["result"]
+        if not isinstance(res, Mapping):
+            return False
+        decision = str(res.get("decision") or "").strip()
+        if decision not in {"admit", "queue"}:
+            return False
+        if priority in DISPATCH_EXEMPT_PRIORITIES:
+            return decision == "admit"
+        return True
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "admit_or_queue_dispatch",
+        preconditions=(
+            ConditionCheck(
+                description="priority MUST be in {'P0', 'P1', 'P2', 'P3', 'P4'}.",
+                predicate=_valid_priority,
+            ),
+            ConditionCheck(
+                description="pressure_state MUST be in {'L0_normal', 'L1_warning', 'L2_throttle', 'L3_critical'}.",
+                predicate=_valid_pressure,
+            ),
+            ConditionCheck(
+                description="active_background_count >= 0 and concurrency_limit >= 1.",
+                predicate=_valid_counts,
+            ),
+            ConditionCheck(
+                description="P0 (human/channel) and P1 (completed callback) MUST NEVER be forced into queue.",
+                predicate=lambda args: not (
+                    args.get("force_queue") is True
+                    and str(args.get("priority") or "").strip() in DISPATCH_EXEMPT_PRIORITIES
+                ),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="P0 and P1 ALWAYS resolve to decision == 'admit' across all pressure states.",
+                predicate=_p0_p1_never_queued,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns mapping with decision in {'admit', 'queue'} and non-empty reason.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and str(ctx["result"].get("decision") or "").strip() in {"admit", "queue"}
+                    and bool(str(ctx["result"].get("reason") or "").strip())
+                ),
+            ),
+        ),
+        input_types={
+            "priority": str,
+            "pressure_state": str,
+            "active_background_count": int,
+            "concurrency_limit": int,
+            "reuses_idle_resident": bool,
+        },
+        return_type=dict,
+    )
+
+
+def build_dequeue_dispatch_run_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `dequeue_dispatch_run` pure kinetic action contract (Gate 3)."""
+
+    def _l2_serial_floor(args: Mapping[str, Any]) -> bool:
+        state = str(args.get("pressure_state") or "").strip()
+        if state == HostResourcePressureLevel.L3_CRITICAL.value:
+            return False
+        if state == HostResourcePressureLevel.L2_THROTTLE.value:
+            return int(args.get("active_background_count", 1)) == 0
+        return state in HOST_RESOURCE_PRESSURE_STATES
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "dequeue_dispatch_run",
+        preconditions=(
+            ConditionCheck(
+                description="job_id MUST be non-empty and prior_state MUST equal 'queued'.",
+                predicate=lambda args: (
+                    bool(str(args.get("job_id") or "").strip())
+                    and str(args.get("prior_state") or "").strip() == "queued"
+                ),
+            ),
+            ConditionCheck(
+                description="priority MUST be in {'P2', 'P3', 'P4'}.",
+                predicate=lambda args: str(args.get("priority") or "").strip() in DISPATCH_CONTROLLED_PRIORITIES,
+            ),
+            ConditionCheck(
+                description="Dequeue is forbidden at L3_critical and requires active_background_count == 0 at L2_throttle.",
+                predicate=_l2_serial_floor,
+            ),
+        ),
+        invariants=(),
+        postconditions=(
+            ConditionCheck(
+                description="Returns mapping transitioning state to 'running'.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and str(ctx["result"].get("state") or "").strip() == "running"
+                ),
+            ),
+        ),
+        input_types={
+            "job_id": str,
+            "priority": str,
+            "prior_state": str,
+            "pressure_state": str,
+            "active_background_count": int,
+        },
+        return_type=dict,
+    )
+
+
+def build_sleep_idle_managed_browser_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `sleep_idle_managed_browser` pure kinetic action contract (Gate 3)."""
+    l2_min_idle = float(HOST_RESOURCE_BOUNDARY_POLICY_DEFAULTS.get("cft_l2_idle_sleep_secs", 180.0))
+
+    def _eligible_pressure_and_idle(args: Mapping[str, Any]) -> bool:
+        state = str(args.get("pressure_state") or "").strip()
+        idle_secs = args.get("idle_secs")
+        if not isinstance(idle_secs, (int, float)) or isinstance(idle_secs, bool) or idle_secs < 0:
+            return False
+        if state == HostResourcePressureLevel.L3_CRITICAL.value:
+            return True
+        if state == HostResourcePressureLevel.L2_THROTTLE.value:
+            return float(idle_secs) >= l2_min_idle
+        return False
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "sleep_idle_managed_browser",
+        preconditions=(
+            ConditionCheck(
+                description="profile_dir MUST be non-empty.",
+                predicate=lambda args: bool(str(args.get("profile_dir") or "").strip()),
+            ),
+            ConditionCheck(
+                description="is_managed_cft MUST be True; sleeping user daily browser is strictly forbidden.",
+                predicate=lambda args: args.get("is_managed_cft") is True,
+            ),
+            ConditionCheck(
+                description="active_call_count MUST equal 0 (cannot sleep browser with active calls).",
+                predicate=lambda args: (
+                    isinstance(args.get("active_call_count"), int)
+                    and not isinstance(args.get("active_call_count"), bool)
+                    and int(args["active_call_count"]) == 0
+                ),
+            ),
+            ConditionCheck(
+                description=f"pressure_state MUST be L2_throttle (idle >= {l2_min_idle:.0f}s) or L3_critical.",
+                predicate=_eligible_pressure_and_idle,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="User daily browser is NEVER slept.",
+                predicate=lambda ctx: ctx.get("is_managed_cft") is True,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns mapping with boolean 'slept' field.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and isinstance(ctx["result"].get("slept"), bool)
+                ),
+            ),
+        ),
+        input_types={
+            "profile_dir": str,
+            "is_managed_cft": bool,
+            "pressure_state": str,
+            "idle_secs": (int, float),
+            "active_call_count": int,
+        },
+        return_type=dict,
+    )
+
+
+_READINESS_FORBIDDEN_KEYS: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "oauth_token",
+        "access_token",
+        "refresh_token",
+        "private_key",
+        "secret",
+        "password",
+        "credential",
+        "credentials",
+    }
+)
+
+
+def _mapping_contains_forbidden_keys(obj: Any, forbidden: frozenset[str]) -> bool:
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if str(k).strip().lower() in forbidden:
+                return True
+            if _mapping_contains_forbidden_keys(v, forbidden):
+                return True
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            if _mapping_contains_forbidden_keys(item, forbidden):
+                return True
+    return False
+
+
+def build_prepare_kernel_startup_readiness_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `prepare_kernel_startup_readiness` pure kinetic contract (v1.9.0 Gate 3)."""
+
+    def _valid_active_kernel(args: Mapping[str, Any]) -> bool:
+        kernel = normalize_kernel_id(str(args.get("agent_kernel_id") or ""))
+        return bool(kernel) and kernel in active_agent_kernels()
+
+    def _valid_surface(args: Mapping[str, Any]) -> bool:
+        surf = str(args.get("delivery_surface") or "").strip().lower()
+        return surf in SESSION_VALID_DELIVERY_SURFACES
+
+    def _valid_policy_version(args: Mapping[str, Any]) -> bool:
+        ver = str(args.get("policy_version") or "").strip()
+        return ver == KERNEL_STARTUP_POLICY_VERSION
+
+    def _post_readiness_snapshot(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        if res.get("status") not in KERNEL_STARTUP_READINESS_STATES:
+            return False
+        if res.get("telemetry_enabled") is True:
+            return False
+        if _mapping_contains_forbidden_keys(res, _READINESS_FORBIDDEN_KEYS):
+            return False
+        expected_kernel = normalize_kernel_id(str(ctx.get("agent_kernel_id") or ""))
+        actual_kernel = normalize_kernel_id(str(res.get("kernel") or ""))
+        return actual_kernel == expected_kernel
+
+    def _inv_policy_compliance(ctx: Mapping[str, Any]) -> bool:
+        if "result" not in ctx:
+            return True
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        if res.get("telemetry_enabled") is True:
+            return False
+        return not _mapping_contains_forbidden_keys(res, _READINESS_FORBIDDEN_KEYS)
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "prepare_kernel_startup_readiness",
+        preconditions=(
+            ConditionCheck(
+                description="agent_kernel_id MUST belong to active AgentKernel closed set.",
+                predicate=_valid_active_kernel,
+            ),
+            ConditionCheck(
+                description="delivery_surface MUST belong to DeliverySurfaceState.allowed_values.",
+                predicate=_valid_surface,
+            ),
+            ConditionCheck(
+                description=f"policy_version MUST equal KernelStartupPolicy.policy_version ({KERNEL_STARTUP_POLICY_VERSION!r}).",
+                predicate=_valid_policy_version,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="KernelStartupPolicy invariant: zero telemetry opt-in and zero secret leakage.",
+                predicate=_inv_policy_compliance,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Result MUST be a valid KernelStartupReadinessState snapshot dict for the requested kernel.",
+                predicate=_post_readiness_snapshot,
+            ),
+        ),
+        input_types={
+            "agent_kernel_id": str,
+            "cwd": str,
+            "delivery_surface": str,
+            "allow_config_seed": bool,
+            "policy_version": str,
+        },
+        return_type=dict,
+    )
+
+
+def build_diagnose_harness_startup_block_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `diagnose_harness_startup_block` pure kinetic contract (v1.9.0 Gate 3)."""
+
+    def _valid_kernel(args: Mapping[str, Any]) -> bool:
+        kernel = normalize_kernel_id(str(args.get("agent_kernel_id") or ""))
+        return bool(kernel) and kernel in SESSION_VALID_KERNELS
+
+    def _valid_surface(args: Mapping[str, Any]) -> bool:
+        surf = str(args.get("delivery_surface") or "").strip().lower()
+        return surf in SESSION_VALID_DELIVERY_SURFACES
+
+    def _valid_explicit_reason(args: Mapping[str, Any]) -> bool:
+        explicit = args.get("explicit_reason_code")
+        if explicit is None:
+            return True
+        cleaned = str(explicit).strip()
+        if not cleaned:
+            return True
+        return cleaned in SESSION_LAUNCH_FAILURE_CODES
+
+    def _post_diagnosis(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        code = str(res.get("reason_code") or "").strip()
+        if code not in SESSION_LAUNCH_FAILURE_CODES:
+            return False
+        notice = str(res.get("notice") or "").strip()
+        if not notice:
+            return False
+        return not _DIAGNOSIS_FORBIDDEN_NOTICE_RE.search(notice)
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "diagnose_harness_startup_block",
+        preconditions=(
+            ConditionCheck(
+                description="agent_kernel_id MUST belong to AgentKernel.allowed_values.",
+                predicate=_valid_kernel,
+            ),
+            ConditionCheck(
+                description="delivery_surface MUST belong to DeliverySurfaceState.allowed_values.",
+                predicate=_valid_surface,
+            ),
+            ConditionCheck(
+                description="explicit_reason_code, when provided, MUST belong to SessionLaunchStage.failure_reason_codes.",
+                predicate=_valid_explicit_reason,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Diagnosis MUST NOT leak raw paths, stack traces, or '服务启动异常'.",
+                predicate=lambda ctx: "result" not in ctx or _post_diagnosis(ctx),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Output reason_code MUST belong to SessionLaunchStage.failure_reason_codes with clean surface-adapted notice.",
+                predicate=_post_diagnosis,
+            ),
+        ),
+        input_types={
+            "agent_kernel_id": str,
+            "delivery_surface": str,
+            "pane_tail": str,
+            "exit_code": (int, type(None)),
+            "explicit_reason_code": (str, type(None)),
+        },
         return_type=dict,
     )

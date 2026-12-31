@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from frago.decision_inbox.card_parser import extract_decision_card_detail
+from frago.ontology.runtime import DECISION_TAIL_SCAN_LIMIT
 from frago.server.services import workbench_queue
 from frago.session import record_reader
 from frago.session.unified_record import UnifiedRecord
@@ -292,7 +293,9 @@ def validate_and_claim_decision_answer(
     # 2. 读取目标会话权威尾部记录并定位未决拍板卡
     if records is None:
         try:
-            loaded = record_reader.read_records(sid, tail=True, limit=120)
+            loaded = record_reader.read_records(
+                sid, tail=True, limit=DECISION_TAIL_SCAN_LIMIT
+            )
         except Exception:  # noqa: BLE001
             loaded = []
     else:

@@ -152,7 +152,10 @@ def build_card_action_event(event, *, secret_profile: str = "") -> dict:
         if s not in selected_keys:
             selected_keys.append(s)
 
-    if raw_value.get("suggestion_text") is not None:
+    if _safe_str(raw_value.get("action")) == "cancel_auto_select":
+        action_kind = "cancel_auto_select"
+        text = ""
+    elif raw_value.get("suggestion_text") is not None:
         action_kind = "suggestion"
         text = _safe_str(raw_value.get("suggestion_text"))
     elif raw_form:
@@ -170,6 +173,7 @@ def build_card_action_event(event, *, secret_profile: str = "") -> dict:
         "operator": {
             "open_id": _safe_str(getattr(operator, "open_id", "")),
             "user_id": _safe_str(getattr(operator, "user_id", "")),
+            "union_id": _safe_str(getattr(operator, "union_id", "")),
         },
         "context": {
             "open_message_id": _safe_str(getattr(context, "open_message_id", "")),
@@ -187,44 +191,155 @@ def build_card_action_event(event, *, secret_profile: str = "") -> dict:
     }
 
 
+_RAW_OPERATOR_ID_RE = re.compile(
+    r"^(?:ou_|on_|oc_|om_|cli_|u_[0-9a-zA-Z]{6,}|[0-9a-f]{16,})",
+    re.IGNORECASE,
+)
+_INTERNAL_OPERATOR_SENTINELS = frozenset(
+    {"channel_user", "human", "system", "system_ttl", "unknown"}
+)
+
+
+def _is_raw_operator_id(val: str) -> bool:
+    s = _safe_str(val)
+    if not s:
+        return True
+    if s.lower() in _INTERNAL_OPERATOR_SENTINELS:
+        return True
+    return bool(_RAW_OPERATOR_ID_RE.match(s))
+
+
+def _clean_operator_name(raw_actor: str) -> str:
+    s = _safe_str(raw_actor)
+    if not s:
+        return ""
+    if "、" in s:
+        parts = [p.strip() for p in s.split("、") if p.strip() and not _is_raw_operator_id(p)]
+        return "、".join(parts)
+    return "" if _is_raw_operator_id(s) else s
+
+
+def _format_frozen_timestamp(raw_ts: str) -> str:
+    s = _safe_str(raw_ts)
+    if not s:
+        return ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})", s)
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
+    return s
+
+
+def _sanitize_frozen_text(text: str) -> str:
+    s = _safe_str(text)
+    if not s:
+        return ""
+    s = re.sub(r"^\s*【answer】\s*", "", s)
+    s = re.sub(r"\bou_[0-9a-zA-Z]{8,}\b", "", s)
+    s = re.sub(r"(?i)\bWebUI\b", "工作台", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
+
+
 def build_frozen_card(resolved_summary: dict | None, status: str = "answered") -> dict:
-    """构建冻结态只读 Card 2.0（移除全部可点击交互组件）。"""
+    """构建冻结态只读 Card 2.0 兜底（满宽、剥离协议前缀、绝不露出 open_id）。"""
     summary = resolved_summary if isinstance(resolved_summary, dict) else {}
-    answer_text = _safe_str(summary.get("answer_text"))
-    answered_by = _safe_str(summary.get("answered_by"))
-    answered_at = _safe_str(summary.get("answered_at"))
+    raw_answer = _sanitize_frozen_text(summary.get("answer_text"))
+    question = _safe_str(summary.get("question"))
+    raw_actor = _safe_str(summary.get("display_actor") or summary.get("answered_by"))
+    clean_actor = _clean_operator_name(raw_actor)
+    clean_time = _format_frozen_timestamp(_safe_str(summary.get("answered_at")))
 
-    if status == "answered":
-        title = "已提交决策"
-        template = "green"
-    elif status == "superseded":
-        title = "已在对话/WebUI 中处理"
-        template = "grey"
+    st = _safe_str(status or "answered").lower()
+    if st == "resolved":
+        st = "answered"
+
+    if st == "answered":
+        title, template = "已提交决策", "green"
+    elif st == "auto_selected":
+        title, template = "已按倒计时自动选择", "turquoise"
+    elif st == "rejected":
+        title, template = "已驳回决策", "grey"
+    elif st == "expired":
+        title, template = "决策卡已过期", "grey"
     else:
-        title = "决策卡已失效"
-        template = "grey"
+        title, template = "本卡已失效", "grey"
 
-    lines = []
-    if answer_text:
-        lines.append(answer_text)
-    meta = [x for x in (f"操作人：{answered_by}" if answered_by else "",
-                        f"时间：{answered_at}" if answered_at else "") if x]
-    if meta:
-        lines.append(" · ".join(meta))
-    if not lines:
-        lines.append(f"当前状态：{status}")
+    elements: list[dict] = []
+    if question and question != title:
+        elements.append({"tag": "markdown", "content": f"**原问题**：{question[:240]}"})
+
+    if st == "answered" and raw_answer:
+        if raw_answer.startswith("全员会签完成"):
+            raw_lines = [ln.strip() for ln in raw_answer.splitlines() if ln.strip()]
+            md_lines = [f"**{raw_lines[0].rstrip('：:')}**"]
+            for ln in raw_lines[1:]:
+                m = re.match(r"^-\s*([^：:]+)[：:](.*)$", ln)
+                if m:
+                    who = _clean_operator_name(m.group(1)) or m.group(1).strip()
+                    md_lines.append(f"- **{who}**：{m.group(2).strip()}")
+                else:
+                    md_lines.append(ln)
+            body_md = "\n".join(md_lines)
+        else:
+            blocks = [b.strip() for b in re.split(r"\n{2,}", raw_answer) if b.strip()]
+            head = blocks[0] if blocks else ""
+            extra_note = "\n".join(blocks[1:]) if len(blocks) > 1 else ""
+            if " —— " in head:
+                lbl, eff = (p.strip() for p in head.split(" —— ", 1))
+                parts = [f"**已选方案**：{lbl}", f"<font color='grey'>{eff}</font>"]
+                if extra_note:
+                    parts.append(f"**补充说明**：{extra_note}")
+                body_md = "\n".join(parts)
+            elif " · " in head:
+                parts = [f"**已选方案**：{head}"]
+                if extra_note:
+                    parts.append(f"**补充说明**：{extra_note}")
+                body_md = "\n".join(parts)
+            else:
+                body_md = f"**已提交内容**\n{raw_answer}"
+    elif raw_answer:
+        body_md = raw_answer
+    elif st == "auto_selected":
+        body_md = "已按倒计时自动采纳可逆推荐项。"
+    else:
+        body_md = "已确认本次决策。" if st == "answered" else f"当前状态：{st}"
+
+    elements.append({"tag": "markdown", "content": body_md})
+
+    meta_text = ""
+    if clean_actor and clean_time:
+        if len(clean_actor) <= 10:
+            meta_text = f"确认人：{clean_actor} ｜ {clean_time}"
+        else:
+            meta_text = f"确认人：{clean_actor}\n提交时间：{clean_time}"
+    elif clean_actor:
+        meta_text = f"确认人：{clean_actor}"
+    elif clean_time:
+        meta_text = f"提交时间：{clean_time}"
+
+    if meta_text:
+        elements.append({"tag": "hr"})
+        elements.append(
+            {
+                "tag": "markdown",
+                "text_size": "notation",
+                "content": f"<font color='grey'>{meta_text}</font>",
+            }
+        )
 
     return {
         "schema": "2.0",
-        "config": {"update_multi": True},
+        "config": {
+            "update_multi": True,
+            "wide_screen_mode": True,
+            "width_mode": "fill",
+        },
         "header": {
             "title": {"tag": "plain_text", "content": title},
             "template": template,
         },
         "body": {
-            "elements": [
-                {"tag": "markdown", "content": "\n\n".join(lines)},
-            ]
+            "elements": elements,
         },
     }
 
@@ -254,6 +369,58 @@ def _build_card_trigger_response(toast_type: str, toast_content: str, card_dict:
         if card_dict is not None:
             out["card"] = {"type": "raw", "data": card_dict}
         return out
+
+
+class _SilentUnsubscribedEventDispatcher:
+    """静默忽略未订阅的飞书事件（如已读回执/表情回应），返回 None（HTTP 200 ACK）且零错误日志。"""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._total_ignored = 0
+        self._ignored_by_type: dict[str, int] = {}
+
+    def _event_identity(self, payload: bytes) -> tuple[str, str]:
+        try:
+            raw = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            return "", ""
+        if not isinstance(raw, dict):
+            return "", ""
+        if raw.get("schema"):
+            hdr = raw.get("header")
+            ev_type = str(hdr.get("event_type") or "").strip() if isinstance(hdr, dict) else ""
+            return (f"p2.{ev_type}" if ev_type else ""), ev_type
+        if raw.get("uuid"):
+            ev = raw.get("event")
+            ev_type = str(ev.get("type") or "").strip() if isinstance(ev, dict) else ""
+            return (f"p1.{ev_type}" if ev_type else ""), ev_type
+        return "", ""
+
+    def _do_without_validation(self, payload: bytes):
+        event_key, event_type = self._event_identity(payload)
+        cb_map = getattr(self._inner, "_callback_processor_map", None) or {}
+        ev_map = getattr(self._inner, "_processorMap", None) or {}
+        if not event_key or (event_key not in cb_map and event_key not in ev_map):
+            self._total_ignored += 1
+            bucket = event_type or event_key or "unknown"
+            if bucket in self._ignored_by_type or len(self._ignored_by_type) < 256:
+                self._ignored_by_type[bucket] = self._ignored_by_type.get(bucket, 0) + 1
+            else:
+                self._ignored_by_type["_other"] = self._ignored_by_type.get("_other", 0) + 1
+            return None
+        return self._inner._do_without_validation(payload)
+
+    def do_without_validation(self, payload: bytes):
+        return self._do_without_validation(payload)
+
+    def stats(self) -> dict:
+        return {
+            "total_ignored": self._total_ignored,
+            "by_event_type": dict(self._ignored_by_type),
+        }
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
 
 
 class FeishuStreamMessages(Recipe):
@@ -291,6 +458,9 @@ class FeishuStreamMessages(Recipe):
         self._api = None
         self._chat_name_cache: dict[str, tuple[float, str]] = {}
         self._chat_name_cache_ttl = 300.0
+        self._user_name_cache: dict[str, tuple[float, str]] = {}
+        self._user_name_cache_ttl = 600.0
+        self._user_name_miss_ttl = 300.0
 
     # ── stream ─────────────────────────────────────────────────────────────
 
@@ -337,7 +507,7 @@ class FeishuStreamMessages(Recipe):
             builder = builder.register_p2_card_action_trigger(self._on_card_action)
         else:
             self.warn("当前 lark-oapi 版本不支持 register_p2_card_action_trigger，卡片回调已降级跳过")
-        dispatcher = builder.build()
+        dispatcher = _SilentUnsubscribedEventDispatcher(builder.build())
 
         ws_client = lark.ws.Client(
             app_id, app_secret,
@@ -1363,6 +1533,95 @@ class FeishuStreamMessages(Recipe):
             self.warn(f"取不到群名 {chat_id}：{err}")
         return chat_id
 
+    def _cache_user_name(self, open_id: str, name: str, *, now: float | None = None) -> None:
+        oid = _safe_str(open_id)
+        clean = _safe_str(name)
+        if not oid or not clean or _is_raw_operator_id(clean):
+            return
+        cache = getattr(self, "_user_name_cache", None)
+        if cache is None:
+            cache = {}
+            self._user_name_cache = cache
+        ts = time.monotonic() if now is None else now
+        if len(cache) >= 2048:
+            cache.clear()
+        cache[oid] = (ts, clean)
+
+    def _resolve_user_name(self, open_id: str, *, chat_id: str = "") -> str:
+        """按 内存缓存 -> 群/会话成员列表 -> 通讯录用户接口 顺序解析飞书成员真实姓名（非致命，负缓存防抖）。"""
+        oid = _safe_str(open_id)
+        if not oid:
+            return ""
+        cache = getattr(self, "_user_name_cache", None)
+        if cache is None:
+            cache = {}
+            self._user_name_cache = cache
+        now = time.monotonic()
+        hit = cache.get(oid)
+        if hit is not None:
+            ts, cached_name = hit
+            ttl = float(
+                getattr(
+                    self,
+                    "_user_name_cache_ttl" if cached_name else "_user_name_miss_ttl",
+                    600.0 if cached_name else 300.0,
+                )
+            )
+            if (now - ts) < ttl:
+                return cached_name
+
+        api = getattr(self, "_api", None)
+        if api is None:
+            return ""
+
+        # 1) 优先拉取当前会话成员（机器人进群/私聊天然具备 im:chat 权限，一次缓存整群姓名）
+        clean_chat = _safe_str(chat_id)
+        if clean_chat:
+            try:
+                from lark_oapi.api.im.v1 import GetChatMembersRequest
+
+                req = (
+                    GetChatMembersRequest.builder()
+                    .chat_id(clean_chat)
+                    .member_id_type("open_id")
+                    .page_size(100)
+                    .build()
+                )
+                resp = api.im.v1.chat_members.get(req)
+                if resp.success() and resp.data and getattr(resp.data, "items", None):
+                    for member in resp.data.items:
+                        mid = _safe_str(getattr(member, "member_id", ""))
+                        mname = _safe_str(getattr(member, "name", ""))
+                        if mid and mname:
+                            self._cache_user_name(mid, mname, now=now)
+                    found = cache.get(oid)
+                    if found is not None and found[1]:
+                        return found[1]
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 2) 回落通讯录单用户查询（具备 contact:user.base:readonly 权限时生效）
+        try:
+            from lark_oapi.api.contact.v3 import GetUserRequest
+
+            req = (
+                GetUserRequest.builder()
+                .user_id(oid)
+                .user_id_type("open_id")
+                .build()
+            )
+            resp = api.contact.v3.user.get(req)
+            user_obj = getattr(resp.data, "user", None) if resp.success() and resp.data else None
+            uname = _safe_str(getattr(user_obj, "name", "") if user_obj else "")
+            if uname and not _is_raw_operator_id(uname):
+                self._cache_user_name(oid, uname, now=now)
+                return uname
+        except Exception:  # noqa: BLE001
+            pass
+
+        cache[oid] = (now, "")
+        return ""
+
     @staticmethod
     def _mentions_of(msg) -> list:
         out = []
@@ -1453,6 +1712,15 @@ class FeishuStreamMessages(Recipe):
             event,
             secret_profile=str(self.params.get("secret_profile") or "").strip(),
         )
+        op_dict = payload.get("operator") if isinstance(payload.get("operator"), dict) else {}
+        ctx_dict = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+        op_oid = _safe_str(op_dict.get("open_id"))
+        if op_oid and not _safe_str(op_dict.get("display_name")):
+            resolved_name = self._resolve_user_name(
+                op_oid, chat_id=_safe_str(ctx_dict.get("open_chat_id"))
+            )
+            if resolved_name:
+                op_dict["display_name"] = resolved_name
         try:
             body = self.bus._call("/api/bus/card-action", payload, timeout=2.3)
         except BusUnavailable as err:
@@ -1499,9 +1767,26 @@ class FeishuStreamMessages(Recipe):
         toast_content = (toast.get("content") if isinstance(toast, dict) else None) or (
             "已提交决策" if body.get("ok") else "该决策卡暂不可用"
         )
-        status = str(body.get("status") or "answered")
-        if body.get("ok") or status in ("answered", "superseded", "expired"):
-            frozen = build_frozen_card(body.get("resolved_summary"), status=status)
+        status = str(body.get("status") or "").strip().lower()
+        card_override = body.get("card_override") if isinstance(body, dict) else None
+        updated_card = body.get("updated_card") if isinstance(body, dict) else None
+        if status == "pending":
+            if isinstance(card_override, dict) and card_override:
+                return _build_card_trigger_response(toast_type, toast_content, card_override)
+            if isinstance(updated_card, dict) and updated_card:
+                return _build_card_trigger_response(toast_type, toast_content, updated_card)
+            return _build_card_trigger_response(toast_type, toast_content)
+
+        backend_frozen = body.get("frozen_card") if isinstance(body, dict) else None
+        if status == "auto_selected" and isinstance(card_override, dict) and card_override:
+            return _build_card_trigger_response(toast_type, toast_content, card_override)
+        if isinstance(backend_frozen, dict) and backend_frozen:
+            return _build_card_trigger_response(toast_type, toast_content, backend_frozen)
+        if isinstance(card_override, dict) and card_override:
+            return _build_card_trigger_response(toast_type, toast_content, card_override)
+
+        if status in ("answered", "auto_selected", "superseded", "rejected", "expired") or body.get("ok"):
+            frozen = build_frozen_card(body.get("resolved_summary"), status=status or "answered")
             return _build_card_trigger_response(toast_type, toast_content, frozen)
         return _build_card_trigger_response(toast_type, toast_content)
 
@@ -1581,6 +1866,13 @@ class FeishuStreamMessages(Recipe):
         )
 
         mentions = self._mentions_of(msg)
+        for m in mentions:
+            if isinstance(m, dict):
+                mid = m.get("id")
+                m_oid = _safe_str(mid.get("open_id")) if isinstance(mid, dict) else ""
+                m_name = _safe_str(m.get("name"))
+                if m_oid and m_name:
+                    self._cache_user_name(m_oid, m_name)
         needs_keyword = self._needs_keyword(chat_type, chat_id, sender_id)
         bot_mentioned = self._bot_mentioned(mentions)
 
@@ -1662,6 +1954,10 @@ class FeishuStreamMessages(Recipe):
             reply_context["bare_mention"] = True
         if chat_type == "p2p" and sender_id:
             reply_context["open_id"] = sender_id
+        if sender_id:
+            sender_name = self._resolve_user_name(sender_id, chat_id=chat_id)
+            if sender_name:
+                reply_context["sender_name"] = sender_name
         if attachments:
             reply_context["attachments"] = attachments
 

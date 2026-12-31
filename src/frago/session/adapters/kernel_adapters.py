@@ -17,8 +17,10 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import re
 import sqlite3
+import time
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -83,6 +85,7 @@ class TurnCompletionVerdict:
     canceled: bool = False
     turn_outcome: str = "running"
     stale_bg_converged: bool = False
+    tool_decision_cards: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -695,6 +698,7 @@ class ClaudeCodeSessionAdapter:
             stop_reason=verdict.stop_reason,
             final_text=verdict.final_text or "",
             unknown=False,
+            tool_decision_cards=tuple(getattr(verdict, "tool_decision_cards", ()) or ()),
         )
 
     def probe_context_watermark(
@@ -851,6 +855,7 @@ class CoreAgentSessionAdapter:
             stop_reason=verdict.stop_reason,
             final_text=verdict.final_text or "",
             unknown=False,
+            tool_decision_cards=tuple(getattr(verdict, "tool_decision_cards", ()) or ()),
         )
 
     def probe_context_watermark(
@@ -946,6 +951,76 @@ class AgySessionAdapter:
             agy_driver._READY.matches(plain) and not agy_driver.is_terminal_busy(plain)
         )
 
+    @staticmethod
+    def _has_live_or_recently_completed_child_lineage(
+        session_id: str,
+        *,
+        now_s: float | None = None,
+        grace_s: float = 15.0,
+    ) -> bool:
+        """Top-5 Defense 2: check ontology children & dispatch ledger for live or just-finished (<15s) children.
+
+        Blocks premature ``stale_bg_abandoned_complete`` while child agents/employees are still
+        running OR within 15s after a child finishes (covering the 0.7s 7ff2a277 race window).
+        """
+        if os.environ.get("FRAGO_AGY_COLLAB_WAIT_GUARD", "1").strip().lower() in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }:
+            return False
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid:
+            return False
+        now = float(now_s) if now_s is not None else time.time()
+        eff_grace = max(0.0, float(grace_s))
+
+        # 1. Check SessionOntologyService child lineage (running/queued OR updated within grace_s)
+        with contextlib.suppress(Exception):
+            from frago.session.service import get_default_session_service
+
+            svc = get_default_session_service()
+            children = svc.store.list_children(clean_sid)
+            for rel in children:
+                child_id = str(rel.get("child_session_id") or rel.get("child") or "").strip()
+                if not child_id:
+                    continue
+                child_rec = svc.store.get(child_id)
+                if child_rec is None:
+                    continue
+                lc = str(getattr(child_rec, "lifecycle_state", "") or "").strip().lower()
+                if lc in {"running", "queued"}:
+                    return True
+                upd = getattr(child_rec, "updated_at", None)
+                if isinstance(upd, int | float) and upd > 0 and (now - float(upd)) < eff_grace:
+                    return True
+
+        # 2. Check AsyncDispatchJob ledger for this caller (active OR finished within grace_s)
+        with contextlib.suppress(Exception):
+            from frago.session import async_dispatch
+
+            jobs = async_dispatch.list_dispatch_jobs(
+                caller_session_id=clean_sid,
+                active_only=False,
+                _reconcile=False,
+            )
+            for job in jobs:
+                st = str(getattr(job, "status", "") or "").strip().lower()
+                if st in {"pending", "running", "delivering"}:
+                    return True
+                fin_raw = (
+                    getattr(job, "worker_finished_at", None)
+                    or getattr(job, "execution_completed_at", None)
+                    or getattr(job, "completed_at", None)
+                    or getattr(job, "updated_at", None)
+                )
+                fin_ts = async_dispatch._parse_utc_ts(fin_raw) if fin_raw else None
+                if fin_ts is not None and 0.0 <= (now - fin_ts) < eff_grace:
+                    return True
+
+        return False
+
     def probe_turn_completion(
         self,
         session_id: str,
@@ -953,12 +1028,12 @@ class AgySessionAdapter:
         *,
         pane_text: str | None = None,
     ) -> TurnCompletionVerdict:
-        """统一 agy 轮次完工真源（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1）。
+        """统一 agy 轮次完工真源（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1 + Top-5 三道防线）。
 
         - 高频只读调用不传 ``pane_text``：仅按「主转录 + 未销账任务日志」双静默判定，严禁偷偷拉起 tmux 子进程；
         - 拥有实时窗格的调用方传入 ``pane_text``：在双静默基础上额外校验窗格实测空闲就绪；
-        - 形态 A（普通命令 + 后续已推进工具 + 实质终答 + 非子代理/工作流 + 无未到期 Timer）：双静默 >= 60s 收敛；
-        - 形态 B（纯过渡播报等待 / 子代理与工作流等待 / 无回复）：保守双静默 >= 600s 收敛。
+        - 形态 A（普通命令 + 后续已推进非只读内务工具 + 实质终答 + 非协作等待/无子血缘活体与 15s 缓冲 + 无活跃底栏任务 + 无未到期 Timer）：双静默 >= 60s 收敛；
+        - 形态 B（纯过渡播报等待 / 子代理与协作等待 / 无回复）：保守双静默 >= 600s 收敛。
         """
         from frago.session import agy_store
 
@@ -976,6 +1051,7 @@ class AgySessionAdapter:
         turn_outcome = str(getattr(turn, "turn_outcome", None) or ("completed" if turn.done else "running"))
         final_text = getattr(turn, "text", "") or getattr(turn, "summary", "") or ""
         pending_bg = bool(getattr(turn, "pending_bg_tasks", False))
+        turn_cards = tuple(getattr(turn, "tool_decision_cards", ()) or ())
 
         if turn.done:
             stop_reason = "canceled" if turn_canceled else "end_turn"
@@ -990,6 +1066,7 @@ class AgySessionAdapter:
                 canceled=turn_canceled,
                 turn_outcome=turn_outcome,
                 stale_bg_converged=False,
+                tool_decision_cards=turn_cards,
             )
 
         if pending_bg and not turn_error:
@@ -1005,10 +1082,24 @@ class AgySessionAdapter:
                     transcript_file=path,
                 )
                 if quiet_s is not None:
-                    # 形态 A：仅普通 run_command + 后续至少 1 次工具推进 + 实质终答 + 双静默 >= 60s
+                    # Top-5 Defense 3: standalone active bg footer probe (NOT in is_terminal_busy)
+                    footer_bg_active = False
+                    if pane_text:
+                        from frago.agent_driver.drivers import agy as agy_driver
+
+                        footer_bg_active = bool(agy_driver.has_active_bg_footer(pane_text))
+                    # Top-5 Defense 2: ontology + dispatch child lineage guard (incl. 15s post-finish buffer)
+                    has_live_child = (
+                        self._has_live_or_recently_completed_child_lineage(session_id)
+                        if (not has_collab and not footer_bg_active and post_bg_tools)
+                        else False
+                    )
+                    # 形态 A：仅普通 run_command + 后续实质非只读工具推进 + 实质终答 + 无协作/子血缘/底栏活跃 + 双静默 >= 60s
                     if (
                         not has_collab
                         and not has_timers
+                        and not footer_bg_active
+                        and not has_live_child
                         and post_bg_tools
                         and bool(final_text.strip())
                         and quiet_s >= agy_store.abandoned_bg_idle_timeout_s()
@@ -1024,6 +1115,7 @@ class AgySessionAdapter:
                             canceled=False,
                             turn_outcome="completed",
                             stale_bg_converged=True,
+                            tool_decision_cards=turn_cards,
                         )
                     # 形态 B：纯过渡播报 / 子代理与工作流等待 / 无回复 -> 保守双静默 >= 600s
                     if quiet_s >= agy_store.pending_bg_idle_timeout_s():
@@ -1039,6 +1131,7 @@ class AgySessionAdapter:
                                 canceled=False,
                                 turn_outcome="completed",
                                 stale_bg_converged=True,
+                                tool_decision_cards=turn_cards,
                             )
                         return TurnCompletionVerdict(
                             done=True,
@@ -1167,6 +1260,7 @@ class CodexSessionAdapter:
                 stop_reason=stop_reason,
                 final_text=getattr(turn, "text", "") or "",
                 unknown=False,
+                tool_decision_cards=tuple(getattr(turn, "tool_decision_cards", ()) or ()),
             )
 
         target = path or self.locate_transcript(session_id)
@@ -1268,6 +1362,7 @@ class OpencodeSessionAdapter:
                 stop_reason="end_turn" if done else None,
                 final_text=getattr(turn, "text", "") or "",
                 unknown=False,
+                tool_decision_cards=tuple(getattr(turn, "tool_decision_cards", ()) or ()),
             )
         return TurnCompletionVerdict(done=False, stop_reason=None, unknown=True)
 

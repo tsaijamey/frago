@@ -1088,6 +1088,7 @@ def _annotate_dispatch_job_ids(
             caller_session_id=session_id,
             active_only=False,
             _reconcile=False,
+            readonly=True,
         ):
             ctid = getattr(job, "caller_tool_call_id", None)
             if isinstance(ctid, str) and ctid.strip() and job.job_id:

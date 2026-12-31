@@ -3,8 +3,11 @@
 agy 把自己的东西全部落在 ``~/.gemini/antigravity-cli/``（官方文档称 app data
 directory）下，与 frago 相关的有三处：
 
-``brain/<conversation_id>/.system_generated/logs/transcript.jsonl``
-    会话原文，每行一条 JSON。**这是权威记录**，完成判定与答案抽取都读它。
+``brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl``
+    完整未截断的会话原文，每行一条 JSON（同目录下另有一份精简版 ``transcript.jsonl``，
+    会把较长的正文、思考、工具调用与系统注入截断为 ``<truncated N bytes>``）。
+    **完成判定、答案抽取、实时流、展示与归档统一优先读取完整版**，仅在完整版缺失或
+    尚未落盘字节时退回精简版（见 :func:`display_transcript_path`）。
     记录类型见 ``RECORD_*`` 那几条常量。
 ``conversation_summaries.db``
     一张 ``conversation_summaries`` 表，每个会话一行，含标题、工作目录、最后
@@ -233,57 +236,86 @@ def _transcripts_dir(conversation_id: str) -> Path:
 
 
 def transcript_path(conversation_id: str) -> Path:
-    """``transcript.jsonl`` —— **agy 的主账**（不判断存在与否）。
+    """``transcript.jsonl`` —— **agy 的精简版主账**（不判断存在与否）。
 
     换过位置的只是外层目录；文件名与中间那两节由 agy 自己固定。
-
-    **完成探针与存在性判断用这一份**，不用下面那份未截的：探针只回读文件末尾一段固定
-    字节数，而未截那份体积大出四成（本机实测一场 32KB → 47KB），同样一段窗口盖住的记录
-    就少了一截，长会话里会读不到最后那条用户输入。两份记录的**条数与次序一致**（本机
-    9 场逐个核过），所以按条数判事的那条路用哪份都对。
+    注意：agy 会把较长的 ``PLANNER_RESPONSE.content`` / ``thinking`` / ``tool_calls`` /
+    ``USER_INPUT.content`` / ``SYSTEM_MESSAGE.content`` 在该文件中截断为
+    ``<truncated N bytes>`` 并标记 ``truncated_fields``。读取正文、判定轮次终答、
+    流式同步与冷备归档一律走 :func:`display_transcript_path` 优先读完整版。
     """
     return _transcripts_dir(conversation_id) / "transcript.jsonl"
 
 
 def full_transcript_path(conversation_id: str) -> Path:
-    """``transcript_full.jsonl`` —— 同一场会话那份**没被截过**的（不判断存在与否）。
+    """``transcript_full.jsonl`` —— 同一场会话那份**没被截过**的完整版（不判断存在与否）。
 
-    agy 把长正文在主账里剪短（``truncated_fields`` 里列着 ``content`` 的那种），完整原文
-    另存这一份。本机实测：同一条 SessionStart 注入，主账 1882 字，这份 2826 字——被剪掉的
-    是宪法尾部一整段。
+    agy 在每一步都会紧接 ``transcript.jsonl``（约 0.8ms 内）同步追加一份完整未截断的
+    JSONL 行，行数与 ``step_index`` 和主账严格一一对应，不含 ``truncated_fields``。
     """
     return _transcripts_dir(conversation_id) / "transcript_full.jsonl"
 
 
 def display_transcript_path(conversation_id: str) -> Path:
-    """**读给人看的那一份**：未截的在就用它，不在退回主账。
+    """**AGY 会话唯一权威读取路径**：优先未截断的 ``transcript_full.jsonl``，缺失或尚未写入字节时退回 ``transcript.jsonl``。
 
-    工作台展示记录、取原文、以及递给复核的那段提要都走这里——正文被无声剪掉一截，在界面
-    上就是"当时注进来的只有这么点"。缺那份时退回主账：宁可显示得短一点，也不能因为多
-    一份文件不在，就让整场会话读不出来。
+    完成探针、终答抽取、实时流、渠道出站、工作台展示、冷备归档与认领核验统一走这里，
+    防止长回复或工具参数被主账截断成 ``<truncated N bytes>``。
     """
     full = full_transcript_path(conversation_id)
-    return full if full.exists() else transcript_path(conversation_id)
+    full_st = None
+    try:
+        full_st = full.stat()
+        if full_st.st_size > 0:
+            return full
+    except OSError:
+        full_st = None
+    main = transcript_path(conversation_id)
+    try:
+        if main.stat().st_size > 0:
+            return main
+    except OSError:
+        pass
+    if full_st is not None:
+        return full
+    return main
+
+
+def prefer_full_transcript_path(path: Path) -> Path:
+    """若路径指向精简版 ``transcript.jsonl`` 且同目录存在非空 ``transcript_full.jsonl``，升级返回完整版路径。"""
+    if path.name == "transcript.jsonl":
+        sibling = path.with_name("transcript_full.jsonl")
+        try:
+            if sibling.is_file() and sibling.stat().st_size > 0:
+                return sibling
+        except OSError:
+            pass
+    return path
 
 
 def find_session_file(conversation_id: str) -> Path | None:
     """定位 agy 会话的原始转录文件。找不到返回 None，NEVER 抛。
 
-    单一事实源出口：优先返回主账 transcript.jsonl（实时写入与完成判定均使用该文件）；
-    若主账不存在但 transcript_full.jsonl 存在，则退回到未截断转录；
-    若文件尚未落盘但会话目录已就绪（刚启动），仍返回主账路径（便于实时桥接预先挂载监听）；
+    单一事实源出口：优先返回未截断的 ``transcript_full.jsonl``（实时写入与完成判定、
+    出站 mtime 门控、工作台流监听统一对齐该文件，消除截断与跨文件微秒竞态）；
+    若完整版不存在或尚未写入字节但 ``transcript.jsonl`` 已存在，则退回精简版；
+    若两份文件均尚未落盘但会话目录/记录已就绪（刚启动），预先返回完整版路径供监听挂载；
     定位不到会话目录或 Antigravity CLI 未安装时返回 None。
     """
     if not is_agy_present():
         return None
+    full = full_transcript_path(conversation_id)
     primary = transcript_path(conversation_id)
+    if full.is_file():
+        try:
+            if full.stat().st_size > 0 or not primary.is_file():
+                return full
+        except OSError:
+            return full
     if primary.is_file():
         return primary
-    full = full_transcript_path(conversation_id)
-    if full.is_file():
-        return full
     if primary.parent.is_dir() or has_conversation(conversation_id):
-        return primary
+        return full
     return None
 
 
@@ -323,7 +355,8 @@ def has_conversation(conversation_id: str) -> bool:
     if not app_dir.is_dir():
         return False
     if (
-        transcript_path(conversation_id).exists()
+        full_transcript_path(conversation_id).exists()
+        or transcript_path(conversation_id).exists()
         or brain_dir(conversation_id).is_dir()
         or conversation_db_path(conversation_id).exists()
     ):
@@ -365,7 +398,10 @@ def conversation_exists(conversation_id: str) -> bool:
     """
     if not brain_root().is_dir():
         return True
-    return transcript_path(conversation_id).exists()
+    return (
+        full_transcript_path(conversation_id).exists()
+        or transcript_path(conversation_id).exists()
+    )
 
 
 def session_directory(conversation_id: str) -> str | None:
@@ -505,6 +541,35 @@ class AgyTurn:
     post_bg_tool_calls: bool = False
     """最近一次未销账普通后台任务启动后，模型是否已继续完成至少 1 次其他工具调用。"""
 
+    tool_decision_cards: tuple[dict[str, Any], ...] = ()
+    """本轮工具调用通过 ``frago (app )?ask`` 产出的结构化决策卡列表（按出现次序）。"""
+
+
+def _read_full_step_content(conversation_id: str, step_index: Any) -> str | None:
+    """定向回读 ``transcript_full.jsonl`` 中指定 ``step_index`` 的未截断 content；缺失或损坏时安全返回 None。"""
+    if step_index is None:
+        return None
+    full_path = full_transcript_path(conversation_id)
+    if not full_path.is_file():
+        return None
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"step_index"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("step_index") == step_index:
+                    val = rec.get("content")
+                    return val if isinstance(val, str) else None
+    except OSError:
+        return None
+    return None
+
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 _BG_TASK_CRON_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Cron:", re.IGNORECASE)
@@ -515,7 +580,35 @@ _BG_TASK_DAEMON_DESC_RE = re.compile(
 _BG_TASK_COLLAB_DESC_RE = re.compile(
     r"(?im)(?:^\s*Task Description:\s*(?:Subagent|Workflow):|\b(?:invoke_subagent|run_workflow|subagent-\S+)\b)"
 )
-_BG_POLL_ONLY_TOOLS = frozenset({"schedule", "manage_task", "command_status"})
+_BG_TASK_COLLAB_CMD_RE = re.compile(
+    r"(?i)\bfrago\s+(?:agent\b[^\n]*--wait\b|employee\s+(?:ask|invoke|clone)\b[^\n]*--wait\b|recipe\s+run\b)"
+)
+_BG_POLL_ONLY_TOOLS = frozenset(
+    {
+        "schedule",
+        "manage_task",
+        "command_status",
+        "update_steps",
+        "read_file",
+        "view_file",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+    }
+)
+_BG_POLL_ONLY_RECORD_TYPES = frozenset(
+    {
+        "SCHEDULE",
+        "MANAGE_TASK",
+        "COMMAND_STATUS",
+        "UPDATE_STEPS",
+        "READ_FILE",
+        "VIEW_FILE",
+        "GREP_SEARCH",
+        "FIND_BY_NAME",
+        "LIST_DIR",
+    }
+)
 
 DEFAULT_ABANDONED_BG_IDLE_TIMEOUT_S = 60.0
 DEFAULT_PENDING_BG_IDLE_TIMEOUT_S = 600.0
@@ -570,7 +663,11 @@ def pending_bg_dual_quiet_seconds(
     确保绝不掐断仍在活跃输出日志的正常后台构建、全量测试或长耗时任务。
     主转录不可读时返回 None。
     """
-    tpath = transcript_file if transcript_file is not None else transcript_path(conversation_id)
+    tpath = (
+        transcript_file
+        if transcript_file is not None
+        else display_transcript_path(conversation_id)
+    )
     try:
         latest_mtime = float(tpath.stat().st_mtime)
     except OSError:
@@ -683,21 +780,39 @@ def _is_daemon_tool_call(tool_call: Any) -> bool:
 
 
 def _is_collab_tool_call(tool_call: Any) -> bool:
-    """判断 ``PLANNER_RESPONSE.tool_calls`` 中的单条调用是否属于子代理或工作流协作任务。"""
+    """判断 ``PLANNER_RESPONSE.tool_calls`` 中的单条调用是否属于子代理、工作流或跨岗协作等待命令。"""
     if not isinstance(tool_call, dict):
         return False
     name = str(tool_call.get("name") or "").strip().lower()
-    return ("subagent" in name) or ("workflow" in name)
+    if ("subagent" in name) or ("workflow" in name):
+        return True
+    args = _extract_tool_call_args(tool_call)
+    for key in ("CommandLine", "command_line", "command", "cmd"):
+        val = args.get(key)
+        if isinstance(val, str) and _BG_TASK_COLLAB_CMD_RE.search(val):
+            return True
+    return False
 
 
 def _is_collab_bg_task_start(record: dict[str, Any], content: str, task_id: str = "") -> bool:
-    """判断后台任务启动记录是否属于子代理（invoke_subagent）或工作流（run_workflow）。"""
+    """判断后台任务启动记录是否属于子代理（invoke_subagent）、工作流或 ``frago ... --wait`` 协作任务。"""
     rtype = str(record.get("type") or "").strip().upper()
     if "SUBAGENT" in rtype or "WORKFLOW" in rtype:
         return True
     if "/subagent-" in task_id or "workflow" in task_id.lower():
         return True
-    return bool(_BG_TASK_COLLAB_DESC_RE.search(content or ""))
+    if _BG_TASK_COLLAB_DESC_RE.search(content or "") or _BG_TASK_COLLAB_CMD_RE.search(content or ""):
+        return True
+    for container_key in ("args", "arguments", "metadata", "tool_call", "command"):
+        container = record.get(container_key)
+        if isinstance(container, str) and _BG_TASK_COLLAB_CMD_RE.search(container):
+            return True
+        if isinstance(container, dict):
+            for key in ("CommandLine", "command_line", "command", "cmd"):
+                val = container.get(key)
+                if isinstance(val, str) and _BG_TASK_COLLAB_CMD_RE.search(val):
+                    return True
+    return False
 
 
 def _is_daemon_bg_task_start(record: dict[str, Any], content: str) -> bool:
@@ -1083,8 +1198,11 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     回读窗口先走 ``_TAIL_BYTES``（256KB）快速路径；若单轮长输出将最后一条 ``USER_INPUT``
     挤出初始窗口，则按倍增窗口（512KB → 1MB → … → 整文件）向上扩读重试，直至找到最近一条
     用户输入，或确认全文件确无用户输入记录后再返回 None（下游在未确定态下退回读屏信号）。
+    读取源统一走 :func:`display_transcript_path`（优先未截断的 ``transcript_full.jsonl``，
+    缺失时退回 ``transcript.jsonl``），防止长回复、工具参数或系统通知被截断为
+    ``<truncated N bytes>``。
     """
-    path = transcript_path(conversation_id)
+    path = display_transcript_path(conversation_id)
     cache_key = str(path)
     try:
         st = path.stat()
@@ -1107,6 +1225,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     records: list[dict[str, Any]] = []
     last_user_pos: int | None = None
     last_user_step: Any = None
+    degraded_from_full = False
     while True:
         exhausted = window >= file_size
         records = _iter_records(path, tail_bytes=None if exhausted else window)
@@ -1119,13 +1238,29 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         if last_user_pos is not None:
             break
         if exhausted:
-            _latest_turn_cache_put(cache_key, stat_sig, None, None)
+            # 完整版转录损坏或尚未落出有效记录时，优雅退回同目录精简版 transcript.jsonl
+            if not degraded_from_full and path.name == "transcript_full.jsonl":
+                fallback = transcript_path(conversation_id)
+                if fallback != path:
+                    try:
+                        fb_st = fallback.stat()
+                    except OSError:
+                        fb_st = None
+                    if fb_st is not None and int(fb_st.st_size) > 0:
+                        path = fallback
+                        file_size = int(fb_st.st_size)
+                        window = _TAIL_BYTES
+                        degraded_from_full = True
+                        continue
+            if not degraded_from_full:
+                _latest_turn_cache_put(cache_key, stat_sig, None, None)
             return None
         window *= 2
         try:
             st = path.stat()
             file_size = int(st.st_size)
-            stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
+            if not degraded_from_full:
+                stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
         except OSError:
             return None
 
@@ -1147,6 +1282,14 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     planner_timer_durations: list[float] = []
     post_bg_tool_calls = False
     timer_grace_s = _timer_expiry_grace_s()
+    from frago.decision_inbox.card_parser import (
+        extract_tool_decision_card_if_valid,
+        is_frago_ask_command,
+    )
+
+    turn_tool_calls_by_id: dict[str, tuple[str, Any]] = {}
+    turn_cmd_call_queue: list[tuple[str, Any]] = []
+    turn_tool_cards: list[dict[str, Any]] = []
     for record in records[last_user_pos + 1 :]:
         record_type = record.get("type")
         is_daemon_hint = False
@@ -1168,6 +1311,15 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 if tc_is_collab and tc_id:
                     collab_call_ids.add(tc_id)
                 tc_name = str(tc.get("name") or "").strip().lower()
+                tc_args = tc.get("arguments")
+                if tc_args is None:
+                    tc_args = tc.get("args")
+                if tc_args is None:
+                    tc_args = tc.get("input")
+                if tc_id:
+                    turn_tool_calls_by_id[tc_id] = (tc_name, tc_args)
+                if "run_command" in tc_name or "bash" in tc_name or "ask" in tc_name:
+                    turn_cmd_call_queue.append((tc_name, tc_args))
                 if tc_name and tc_name not in _BG_POLL_ONLY_TOOLS:
                     has_non_poll_tool = True
                 if (
@@ -1209,8 +1361,42 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_cmd_daemon_flags.pop(0)
             if pending_cmd_collab_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
                 pending_cmd_collab_flags.pop(0)
-            if pending_bg_tasks and record_type not in ("SCHEDULE",):
+            if pending_bg_tasks and str(record_type or "").strip().upper() not in _BG_POLL_ONLY_RECORD_TYPES:
                 post_bg_tool_calls = True
+            # 提取本轮通过 frago (app )?ask 产出的结构化决策卡（支持 truncated_fields 回读 full 转录）
+            rec_call_id = str(
+                record.get("tool_call_id") or record.get("call_id") or ""
+            ).strip()
+            paired_call: tuple[str, Any] | None = None
+            if rec_call_id and rec_call_id in turn_tool_calls_by_id:
+                paired_call = turn_tool_calls_by_id[rec_call_id]
+                if record_type == "RUN_COMMAND" and turn_cmd_call_queue:
+                    turn_cmd_call_queue.pop(0)
+            elif record_type == "RUN_COMMAND" and turn_cmd_call_queue:
+                paired_call = turn_cmd_call_queue.pop(0)
+            elif record_type == "RUN_COMMAND" and isinstance(record.get("command"), str):
+                paired_call = ("run_command", record.get("command"))
+            if paired_call is not None:
+                p_name, p_args = paired_call
+                rec_st_upper = str(record.get("status") or "").strip().upper()
+                step_is_err = rec_st_upper in (STATUS_ERROR, "FAILED", "CANCELED") or bool(
+                    record.get("is_error")
+                )
+                if not step_is_err and is_frago_ask_command(p_name, p_args):
+                    raw_out = record.get("content") if isinstance(record.get("content"), str) else ""
+                    trunc = record.get("truncated_fields")
+                    is_trunc = isinstance(trunc, list) and "content" in trunc
+                    if is_trunc:
+                        full_out = _read_full_step_content(
+                            conversation_id, record.get("step_index")
+                        )
+                        if full_out:
+                            raw_out = full_out
+                    card_detail = extract_tool_decision_card_if_valid(
+                        p_name, p_args, raw_out, is_error=False
+                    )
+                    if card_detail is not None:
+                        turn_tool_cards.append(card_detail)
 
         before_pending = set(pending_bg_tasks)
         before_timers = set(pending_timers)
@@ -1329,6 +1515,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         if future_deadlines:
             next_timer_expiry = min(future_deadlines)
 
+    cards_tuple = tuple(turn_tool_cards)
     marker = str(last_user_step) if last_user_step is not None else None
     if canceled:
         result = AgyTurn(
@@ -1339,6 +1526,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             pending_bg_tasks=False,
             canceled=True,
             turn_outcome="canceled",
+            tool_decision_cards=cards_tuple,
         )
     else:
         has_pending = bool(pending_bg_tasks or pending_timers)
@@ -1355,6 +1543,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_bg_has_collab=bool(pending_bg_tasks & pending_collab_ids),
                 has_pending_timers=bool(pending_timers),
                 post_bg_tool_calls=bool(post_bg_tool_calls and pending_bg_tasks),
+                tool_decision_cards=cards_tuple,
             )
         else:
             result = AgyTurn(
@@ -1365,8 +1554,10 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_bg_tasks=False,
                 canceled=False,
                 turn_outcome="completed",
+                tool_decision_cards=cards_tuple,
             )
-    _latest_turn_cache_put(cache_key, stat_sig, next_timer_expiry, result)
+    if not degraded_from_full:
+        _latest_turn_cache_put(cache_key, stat_sig, next_timer_expiry, result)
     return result
 
 
@@ -1642,7 +1833,7 @@ def list_conversations(
             continue
         if not include_native_subagents and cid in native_subagent_ids:
             continue
-        t_path = transcript_path(cid)
+        t_path = display_transcript_path(cid)
         try:
             st_mtime = t_path.stat().st_mtime
         except OSError:
@@ -1725,7 +1916,7 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
         cid = entry.get("agy_conversation_id")
         if not isinstance(cid, str) or not cid or cid not in ids_set or cid in seen_ids:
             continue
-        t_path = transcript_path(cid)
+        t_path = display_transcript_path(cid)
         try:
             st_mtime = t_path.stat().st_mtime
         except OSError:
@@ -1988,7 +2179,7 @@ def _iter_fresh_unclaimed_transcripts(
             and not (last_conv_by_cid[cid] & candidates)
         ):
             continue
-        t_path = transcript_path(cid)
+        t_path = display_transcript_path(cid)
         try:
             st = t_path.stat()
         except OSError:
@@ -2028,7 +2219,7 @@ def find_transcript_by_handle(
     with contextlib.suppress(Exception):
         existing = get_binding(raw_handle)
         if existing:
-            t_existing = transcript_path(existing)
+            t_existing = display_transcript_path(existing)
             if t_existing.is_file() and t_existing.stat().st_size > 0:
                 return existing
 
@@ -2047,7 +2238,7 @@ def find_transcript_by_handle(
         if not dentry.is_dir():
             continue
         cid = dentry.name
-        t_path = transcript_path(cid)
+        t_path = display_transcript_path(cid)
         try:
             st = t_path.stat()
         except OSError:
@@ -2238,7 +2429,7 @@ def claim_conversation(
     def _transcript_contradicts(cid: str) -> bool:
         if not squeezed_tail and len(safe_handle) < 6:
             return False
-        _ts, content = _first_user_input_from_transcript(transcript_path(cid))
+        _ts, content = _first_user_input_from_transcript(display_transcript_path(cid))
         return _content_contradicts_claim(
             content, safe_handle=safe_handle, squeezed_tail=squeezed_tail
         )
@@ -2252,7 +2443,7 @@ def claim_conversation(
             ):
                 return hinted
         else:
-            t_path = transcript_path(hinted)
+            t_path = display_transcript_path(hinted)
             try:
                 st = t_path.stat()
             except OSError:

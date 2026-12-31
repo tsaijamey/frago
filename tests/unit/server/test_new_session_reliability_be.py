@@ -344,7 +344,7 @@ class TestR1AgyColdStartSubmitAndClaimTimeout:
         assert "Traceback" not in launch.error
         assert "TmuxStartupError" not in launch.error
         assert "never reached ready signal" not in launch.error
-        assert "未能在启动阶段进入就绪状态" in launch.error
+        assert "冷启动未能在预期内进入就绪状态" in launch.error
         assert launch.handle in evicted
         assert len(broadcasts) == 1 and broadcasts[0]["error"] == launch.error
 

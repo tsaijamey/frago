@@ -9,6 +9,7 @@ Provides WebSocket broadcast capability for:
 import asyncio
 import json
 import threading
+import time
 import uuid
 from datetime import datetime
 from typing import Any
@@ -175,6 +176,8 @@ class MessageType:
     DATA_UPDATE_STATUS = "data_update_status"  # Self-update status
     DATA_MODEL_RANKING_UPDATED = "data_model_ranking_updated"
     DATA_HARNESS_SUBSCRIPTIONS_UPDATED = "data_harness_subscriptions_updated"
+    DATA_SESSION_INDEX_HEALTH_UPDATED = "data_session_index_health_updated"
+    DATA_PROXY_ADVISORY_UPDATED = "data_proxy_advisory_updated"
 
     # PA event stream (real-time PA decision visibility for Timeline)
     PA_INGESTION = "pa_ingestion"
@@ -244,6 +247,7 @@ async def broadcast_decision_inbox_update(
     *,
     action: str = "refresh",
     proposal_id: str | None = None,
+    session_id: str | None = None,
 ) -> None:
     """广播统一决策收件箱状态变更事件。"""
     payload: dict[str, Any] = {"action": action}
@@ -251,8 +255,42 @@ async def broadcast_decision_inbox_update(
         payload["counts"] = counts
     if proposal_id:
         payload["proposal_id"] = proposal_id
+    if session_id:
+        payload["session_id"] = session_id
     message = create_message(MessageType.DECISION_INBOX_UPDATE, payload)
     await manager.broadcast(message)
+
+
+async def broadcast_session_updated(
+    session_id: str,
+    *,
+    need_decision: bool,
+    running: bool,
+    status: str,
+    reason: str,
+    updated_at: float | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播会话轻量权威状态变更事件（沿用 session_updated，向后兼容既有监听者）。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return {}
+    payload: dict[str, Any] = {
+        "session_id": sid,
+        "need_decision": bool(need_decision),
+        "running": bool(running),
+        "status": str(status),
+        "reason": str(reason),
+        "updated_at": float(updated_at if updated_at is not None else time.time()),
+        "server_boot_id": get_server_boot_id(),
+    }
+    if extra:
+        for k, v in extra.items():
+            if k not in payload and v is not None:
+                payload[k] = v
+    message = create_message(MessageType.SESSION_UPDATED, payload)
+    await manager.broadcast(message)
+    return payload
 
 
 _recipe_rev_lock = threading.Lock()
@@ -379,3 +417,25 @@ async def broadcast_harness_subscriptions_updated(
     message = create_message(MessageType.DATA_HARNESS_SUBSCRIPTIONS_UPDATED, payload)
     await manager.broadcast(message)
     return payload
+
+
+async def broadcast_session_index_health_updated(
+    health: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播会话索引健康投影更新事件（Contract 2，含单调 sync_rev 与 server_boot_id）。"""
+    snap = dict(health or {})
+    snap.setdefault("server_boot_id", get_server_boot_id())
+    message = create_message(MessageType.DATA_SESSION_INDEX_HEALTH_UPDATED, snap)
+    await manager.broadcast(message)
+    return snap
+
+
+async def broadcast_proxy_advisory_updated(
+    advisory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播本地代理路径临期预警复检更新事件（含单调 advisory_rev 与 server_boot_id）。"""
+    snap = dict(advisory or {})
+    snap.setdefault("server_boot_id", get_server_boot_id())
+    message = create_message(MessageType.DATA_PROXY_ADVISORY_UPDATED, snap)
+    await manager.broadcast(message)
+    return snap

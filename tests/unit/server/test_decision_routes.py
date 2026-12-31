@@ -118,16 +118,16 @@ class TestDecisionRoutesEmptyAndDualSource:
                     "last_reply_at": now_ms - 10_000,
                     "created_at": now_ms - 20_000,
                 },
-                # 5) 超过 24 小时的隔日旧会话不计入今日在线流
+                # 5) 超过默认 7 天窗口的陈年已停旧会话不计入在线待决流
                 {
                     "session_id": "ses-old-1",
-                    "title": "昨日旧会话",
+                    "title": "8天前旧会话",
                     "status": "idle",
                     "lifecycle_state": "idle",
                     "need_decision": True,
                     "local_ops": False,
-                    "last_reply_at": now_ms - 36 * 3600 * 1000,
-                    "created_at": now_ms - 40 * 3600 * 1000,
+                    "last_reply_at": now_ms - 8 * 24 * 3600 * 1000,
+                    "created_at": now_ms - 9 * 24 * 3600 * 1000,
                 },
             ]
 
@@ -428,7 +428,7 @@ class TestDecisionRoutesActions:
     def test_today_window_excludes_schedule_origin_and_keeps_picked_group(
         self, inbox_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """与前端 withinToday / SessionRail 对齐：保留滚动 24h、保留 picked_today 家族组、排除 origin=schedule。"""
+        """与 7 天默认窗口与 picked_today 对齐：保留近 7 天会话、保留超窗 picked_today 家族组、排除 origin=schedule 与超 7 天未捡回旧会话。"""
         from frago.server.services import workbench_today
 
         now_ms = int(time.time() * 1000)
@@ -436,7 +436,7 @@ class TestDecisionRoutesActions:
 
         async def _fake_rows() -> list[dict[str, Any]]:
             return [
-                # 20 小时前（滚动 24h 内，应计入）
+                # 20 小时前（默认 7 天窗口内，应计入）
                 {
                     "session_id": "ses-20h",
                     "title": "20小时前待拍板",
@@ -448,7 +448,7 @@ class TestDecisionRoutesActions:
                     "last_reply_at": now_ms - 20 * 3600 * 1000,
                     "created_at": now_ms - 21 * 3600 * 1000,
                 },
-                # 30 小时前的旧子分支，因父会话在 picked_today 中而整组保留
+                # 8 天前的旧子分支，因父会话在 picked_today 中而整组保留
                 {
                     "session_id": "ses-picked-parent",
                     "title": "捡回的主会话",
@@ -457,8 +457,8 @@ class TestDecisionRoutesActions:
                     "need_decision": False,
                     "local_ops": False,
                     "origin": "interactive",
-                    "last_reply_at": now_ms - 30 * 3600 * 1000,
-                    "created_at": now_ms - 31 * 3600 * 1000,
+                    "last_reply_at": now_ms - 8 * 24 * 3600 * 1000,
+                    "created_at": now_ms - 9 * 24 * 3600 * 1000,
                 },
                 {
                     "session_id": "ses-picked-child",
@@ -469,8 +469,8 @@ class TestDecisionRoutesActions:
                     "need_decision": True,
                     "local_ops": False,
                     "origin": "interactive",
-                    "last_reply_at": now_ms - 30 * 3600 * 1000,
-                    "created_at": now_ms - 31 * 3600 * 1000,
+                    "last_reply_at": now_ms - 8 * 24 * 3600 * 1000,
+                    "created_at": now_ms - 9 * 24 * 3600 * 1000,
                 },
                 # origin=schedule（即使 local_ops=False 也不计入在线会话）
                 {
@@ -484,7 +484,7 @@ class TestDecisionRoutesActions:
                     "last_reply_at": now_ms - 10_000,
                     "created_at": now_ms - 20_000,
                 },
-                # 30 小时前且未被捡回（应排除）
+                # 8 天前且未被捡回（超出默认 7 天窗口，应排除）
                 {
                     "session_id": "ses-old-unpicked",
                     "title": "旧未捡回会话",
@@ -493,8 +493,8 @@ class TestDecisionRoutesActions:
                     "need_decision": True,
                     "local_ops": False,
                     "origin": "interactive",
-                    "last_reply_at": now_ms - 30 * 3600 * 1000,
-                    "created_at": now_ms - 31 * 3600 * 1000,
+                    "last_reply_at": now_ms - 8 * 24 * 3600 * 1000,
+                    "created_at": now_ms - 9 * 24 * 3600 * 1000,
                 },
             ]
 

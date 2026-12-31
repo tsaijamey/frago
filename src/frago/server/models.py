@@ -324,7 +324,12 @@ class SystemStatusResponse(BaseModel):
     browser_connected: bool = False
     projects_count: int = 0
     tasks_running: int = 0
+    tasks_awaiting_decision: int = 0
+    tasks_stalled_suspected: int = 0
+    session_counts_by_tier: dict[str, int] = Field(default_factory=dict)
+    session_index_sync: dict[str, Any] | None = None
     tab_count: int = 0
+    proxy_advisory: dict[str, Any] | None = None
 
 
 class ServerInfoResponse(BaseModel):

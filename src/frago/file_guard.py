@@ -170,7 +170,7 @@ def locked_file(
             os.close(fd)
 
 
-def _atomic_replace_bytes(target: Path, data: bytes) -> None:
+def _atomic_replace_bytes(target: Path, data: bytes, *, fsync: bool = True) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent),
@@ -181,7 +181,8 @@ def _atomic_replace_bytes(target: Path, data: bytes) -> None:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            if fsync:
+                os.fsync(handle.fileno())
         os.replace(tmp_name, target)
     except Exception:
         with contextlib.suppress(OSError):
@@ -196,14 +197,15 @@ def atomic_write_text(
     *,
     encoding: str = "utf-8",
     save_lkg: bool = True,
+    fsync: bool = True,
 ) -> None:
-    """Atomically write ``content`` to ``path`` using temp-file + fsync + os.replace."""
+    """Atomically write ``content`` to ``path`` using temp-file + optional fsync + os.replace."""
     target = Path(path)
     raw = content.encode(encoding)
-    _atomic_replace_bytes(target, raw)
+    _atomic_replace_bytes(target, raw, fsync=fsync)
     if save_lkg:
         with contextlib.suppress(OSError):
-            _atomic_replace_bytes(lkg_path_for(target), raw)
+            _atomic_replace_bytes(lkg_path_for(target), raw, fsync=fsync)
 
 
 def has_nonempty_file(path: Path) -> bool:

@@ -109,6 +109,7 @@ class UiSessionRunner:
         profile_env: dict[str, str] | None = None,
         model: str | None = None,
         on_stage: Callable[[str], None] | None = None,
+        on_submitted: Callable[[], None] | None = None,
         require_existing_session: bool = False,
     ) -> SessionActivation:
         """向该 session_id 的常驻会话投喂一轮，返回激活态。
@@ -145,6 +146,8 @@ class UiSessionRunner:
             run_kwargs["model"] = model
         if on_stage is not None and _accepts_kw(self._pool.run, "on_stage"):
             run_kwargs["on_stage"] = on_stage
+        if on_submitted is not None and _accepts_kw(self._pool.run, "on_submitted"):
+            run_kwargs["on_submitted"] = on_submitted
         if require_existing_session and _accepts_kw(self._pool.run, "require_existing_session"):
             run_kwargs["require_existing_session"] = True
         try:
@@ -188,6 +191,41 @@ class UiSessionRunner:
                             observed_error=detail,
                         )
             raise RuntimeError(detail)
+        if result.status == "needs_input":
+            turn_reason = getattr(result, "reason_code", None)
+            if turn_reason:
+                from frago.agent_driver.startup_readiness import diagnose_harness_startup_block
+                from frago.ontology import (
+                    is_human_action_startup_failure,
+                    render_startup_failure_notice,
+                )
+
+                if is_human_action_startup_failure(turn_reason):
+                    eff_kernel = agent_type or self._agent_type
+                    diag_reason = str(turn_reason)
+                    notice = render_startup_failure_notice(
+                        diag_reason,
+                        surface="webui_workbench",
+                        kernel_display_name=None,
+                    )
+                    with contextlib.suppress(Exception):
+                        diag = diagnose_harness_startup_block(
+                            agent_kernel_id=eff_kernel,
+                            delivery_surface="webui_workbench",
+                            pane_tail=str(result.text or result.raw_delta or ""),
+                            explicit_reason_code=diag_reason,
+                            notice_kernel_label="",
+                        )
+                        diag_reason = str(diag.get("reason_code") or diag_reason)
+                        notice = str(diag.get("notice") or notice)
+                    raise TmuxSendError(
+                        session_id,
+                        notice,
+                        tmux_name=str(getattr(result, "tmux_name", "") or ""),
+                        tail=str(result.raw_delta or result.text or "")[-400:],
+                        error_kind="startup_auth_or_trust_blocked",
+                        reason_code=diag_reason,
+                    )
         if timeout_s > 0 and result.status == "timeout":
             logger.warning(
                 "ui session send timed out (session=%s, agent=%s, timeout_s=%s)",

@@ -38,8 +38,6 @@ import functools
 import json
 import logging
 import os
-
-from frago.compat import strip_windows_drive_leading_slash
 import re
 import sqlite3
 import subprocess
@@ -53,6 +51,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from frago.compat import strip_windows_drive_leading_slash
 from frago.session.engine_cli import run_engine_command
 
 try:  # pragma: no cover - Windows 上没有这个模块
@@ -120,6 +119,9 @@ class OpencodeTurn:
 
     error: str | None = None
     """本轮终结消息附带的报错说明（如 APIError）；无报错时为 None。"""
+
+    tool_decision_cards: tuple[dict[str, Any], ...] = ()
+    """本轮助手消息工具片段中通过 ``frago (app )?ask`` 产出的结构化决策卡。"""
 
 
 def _extract_message_error(data: dict[str, Any]) -> str | None:
@@ -893,17 +895,55 @@ def user_message_count(opencode_session_id: str) -> int | None:
 
 
 # ── 本轮完成判定 ────────────────────────────────────────────────────
-def _v2_turn_text(
+def _extract_tool_cards_from_parts(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """从 opencode 助手消息片段提取已完成且通过白名单校验的 ``frago (app )?ask`` 决策卡。"""
+    from frago.decision_inbox.card_parser import extract_tool_decision_card_if_valid
+
+    cards: list[dict[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") != "tool":
+            continue
+        state = part.get("state")
+        if not isinstance(state, dict):
+            continue
+        status = str(state.get("status") or "").strip().lower()
+        if status != "completed":
+            continue
+        tool_name = str(part.get("tool") or part.get("name") or "").strip()
+        tool_input = state.get("input")
+        raw_out = state.get("output")
+        if raw_out is None:
+            raw_content = state.get("content")
+            if isinstance(raw_content, list):
+                raw_out = "\n".join(
+                    str(entry.get("text", ""))
+                    for entry in raw_content
+                    if isinstance(entry, dict) and entry.get("type") == "text"
+                )
+            elif raw_content is not None:
+                raw_out = raw_content
+        output_text = (
+            raw_out
+            if isinstance(raw_out, str)
+            else json.dumps(raw_out, ensure_ascii=False)
+            if raw_out is not None
+            else ""
+        )
+        detail = extract_tool_decision_card_if_valid(
+            tool_name, tool_input, output_text, is_error=False
+        )
+        if detail is not None:
+            cards.append(detail)
+    return cards
+
+
+def _v2_turn_text_and_cards(
     conn: sqlite3.Connection,
     turn: list[tuple[str, dict[str, Any]]],
     *,
     names: frozenset[str] | None = None,
-) -> str:
-    """聚合这批 v2 助手消息的 text 片段，兼容 2.0–2.5 内嵌 ``data.content`` 与 2.6+ 独立 ``session_part`` 表。
-
-    规则与 1.18 那条路一致：``reasoning``（思考）与工具片段一律丢弃；
-    ``synthetic`` 是 opencode 自己注入的编辑器上下文，也不是答案。
-    """
+) -> tuple[str, tuple[dict[str, Any], ...]]:
+    """聚合这批 v2 助手消息的 text 片段与工具决策卡（兼容 2.0–2.5 内嵌与 2.6+ ``session_part`` 表）。"""
     missing_inline_mids = [mid for mid, data in turn if not _v2_content(data)]
     parts_by_msg = (
         _v2_session_parts_by_message(conn, missing_inline_mids, names=names)
@@ -911,12 +951,18 @@ def _v2_turn_text(
         else {}
     )
     chunks: list[str] = []
+    all_parts: list[dict[str, Any]] = []
     for mid, data in turn:
         inline_parts = _v2_content(data)
         source_parts = (
             inline_parts
             if inline_parts
             else [part for _ord, _tc, _tu, part in parts_by_msg.get(mid, ())]
+        )
+        all_parts.extend(
+            _v2_normalize_part(p, "assistant")
+            for p in source_parts
+            if isinstance(p, dict)
         )
         for part in source_parts:
             if part.get("type") != _TEXT_PART_TYPE:
@@ -926,7 +972,17 @@ def _v2_turn_text(
             piece = part.get("text")
             if isinstance(piece, str) and piece.strip():
                 chunks.append(piece.strip())
-    return "\n".join(chunks).strip()
+    return "\n".join(chunks).strip(), tuple(_extract_tool_cards_from_parts(all_parts))
+
+
+def _v2_turn_text(
+    conn: sqlite3.Connection,
+    turn: list[tuple[str, dict[str, Any]]],
+    *,
+    names: frozenset[str] | None = None,
+) -> str:
+    text, _cards = _v2_turn_text_and_cards(conn, turn, names=names)
+    return text
 
 
 def _v2_latest_turn(conn: sqlite3.Connection, session_id: str) -> OpencodeTurn | None:
@@ -970,13 +1026,17 @@ def _v2_latest_turn(conn: sqlite3.Connection, session_id: str) -> OpencodeTurn |
         completed_at = stamp
         turn_error = msg_err
 
+    turn_text, turn_cards = (
+        ("", ()) if turn_error else _v2_turn_text_and_cards(conn, turn, names=names)
+    )
     return OpencodeTurn(
         parent_id=parent_id,
         final_message_id=final_message_id,
         done=final_message_id is not None,
-        text="" if turn_error else _v2_turn_text(conn, turn, names=names),
+        text=turn_text,
         completed_at=completed_at,
         error=turn_error,
+        tool_decision_cards=turn_cards,
     )
 
 
@@ -1045,7 +1105,11 @@ def latest_turn(opencode_session_id: str) -> OpencodeTurn | None:
         completed_at = stamp
         turn_error = msg_err
 
-    text = "" if turn_error else _turn_text([mid for mid, _ in turn_messages])
+    text, turn_cards = (
+        ("", ())
+        if turn_error
+        else _turn_text_and_cards([mid for mid, _ in turn_messages])
+    )
     return OpencodeTurn(
         parent_id=parent_id,
         final_message_id=final_message_id,
@@ -1053,19 +1117,17 @@ def latest_turn(opencode_session_id: str) -> OpencodeTurn | None:
         text=text,
         completed_at=completed_at,
         error=turn_error,
+        tool_decision_cards=turn_cards,
     )
 
 
-def _turn_text(message_ids: list[str]) -> str:
-    """聚合这批助手消息下的 text 片段，按 ``part.time_created`` 升序拼接。
-
-    ``reasoning``（思考）与工具类片段一律丢弃——它们不是给人看的答案。
-    """
+def _turn_text_and_cards(message_ids: list[str]) -> tuple[str, tuple[dict[str, Any], ...]]:
+    """聚合这批助手消息下的 text 片段与工具决策卡，按 ``part.time_created`` 升序扫描。"""
     if not message_ids:
-        return ""
+        return "", ()
     conn = _connect()
     if conn is None:
-        return ""
+        return "", ()
     placeholders = ",".join("?" * len(message_ids))
     try:
         rows = conn.execute(
@@ -1075,19 +1137,29 @@ def _turn_text(message_ids: list[str]) -> str:
         ).fetchall()
     except sqlite3.Error as exc:
         logger.debug("opencode part read failed: %s", exc)
-        return ""
+        return "", ()
     finally:
         conn.close()
 
     chunks: list[str] = []
+    parsed_parts: list[dict[str, Any]] = []
     for (raw,) in rows:
         data = _loads(raw)
+        if not data:
+            continue
+        parsed_parts.append(data)
         if data.get("type") != _TEXT_PART_TYPE:
             continue
         piece = data.get("text")
         if isinstance(piece, str) and piece.strip():
             chunks.append(piece.strip())
-    return "\n".join(chunks).strip()
+    return "\n".join(chunks).strip(), tuple(_extract_tool_cards_from_parts(parsed_parts))
+
+
+def _turn_text(message_ids: list[str]) -> str:
+    """聚合这批助手消息下的 text 片段，按 ``part.time_created`` 升序拼接。"""
+    text, _cards = _turn_text_and_cards(message_ids)
+    return text
 
 
 # ── 增量片段读取 ────────────────────────────────────────────────────

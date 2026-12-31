@@ -65,44 +65,83 @@ def _get_browser_status_cached() -> tuple[bool, bool]:
     return browser_available, browser_connected
 
 
-def _count_running_tasks() -> int:
-    """Count running sessions purely from SessionOntologyService (indexed) + in-memory CoreAgent state.
+def _count_sessions_by_liveness_tier() -> dict[str, int]:
+    """Count sessions by Contract 1 `liveness_tier` using ontology index + in-memory live probes."""
+    from frago.ontology.projectors import project_session_liveness
 
-    Zero directory scan, zero disk writes, zero tmux subprocesses, zero full-table deserialization.
-    """
-    running_ids: set[str] = set()
-    try:
-        from frago.session.service import get_default_session_service
+    counts = {
+        "active_running": 0,
+        "awaiting_decision": 0,
+        "suspect_stalled": 0,
+        "terminal": 0,
+    }
+    now_ms = int(time.time() * 1000)
 
-        svc = get_default_session_service()
-        list_running_fn = getattr(svc, "list_running_session_ids", None)
-        used_indexed = False
-        if callable(list_running_fn):
-            indexed_ids = list_running_fn()
-            if isinstance(indexed_ids, (set, frozenset, list, tuple)):
-                used_indexed = True
-                for sid in indexed_ids:
-                    if sid:
-                        running_ids.add(str(sid))
-        if not used_indexed:
-            for rec in svc.list_sessions():
-                if getattr(rec, "lifecycle_state", None) == "running":
-                    sid = getattr(rec, "session_id", None)
-                    if sid:
-                        running_ids.add(str(sid))
-    except Exception as exc:
-        logger.debug("Ontology running task count skipped: %s", exc)
-
-    try:
+    core_live: dict[str, bool] = {}
+    with contextlib.suppress(Exception):
         from frago.server.services import coreagent_runner
 
-        for sid, busy in (coreagent_runner.live_states() or {}).items():
-            if busy:
-                running_ids.add(str(sid))
-    except Exception:
-        pass
+        core_live = {str(k): bool(v) for k, v in (coreagent_runner.live_states() or {}).items()}
 
-    return len(running_ids)
+    live_ids: set[str] = {sid for sid, alive in core_live.items() if alive}
+    with contextlib.suppress(Exception):
+        from frago.session.service import collect_live_runtime_probes
+
+        probes = collect_live_runtime_probes(core_alive=core_live, now_s=now_ms / 1000.0)
+        live_ids.update(probes.live_tmux_ids)
+        live_ids.update(probes.live_drive_pids)
+        live_ids.update(probes.live_core_markers)
+        live_ids.update(probes.live_dispatch_targets)
+
+    seen: set[str] = set()
+    try:
+        from frago.session.service import _parse_iso_epoch, get_default_session_service
+
+        svc = get_default_session_service()
+        for rec in svc.list_sessions():
+            sid = str(getattr(rec, "session_id", "") or "").strip()
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            lc = str(getattr(rec, "lifecycle_state", "") or "").strip().lower()
+            extra = getattr(rec, "extra", None)
+            raw_upd = getattr(rec, "updated_at", None) or getattr(rec, "created_at", None)
+            if isinstance(raw_upd, (int, float)) and not isinstance(raw_upd, bool) and raw_upd > 0:
+                upd_s: float | None = float(raw_upd)
+            else:
+                upd_s = _parse_iso_epoch(raw_upd)
+            proj = project_session_liveness(
+                session_id=sid,
+                status=lc,
+                lifecycle_state=lc,
+                is_alive=(sid in live_ids),
+                need_decision=(lc == "awaiting_input"),
+                has_running_worker=False,
+                last_active_ms=int(upd_s * 1000) if upd_s else None,
+                now_ms=now_ms,
+                extra=extra if isinstance(extra, dict) else None,
+                step_count=int(getattr(rec, "step_count", 0) or 0),
+                has_transcript=bool(getattr(rec, "transcript_uri", "") or getattr(rec, "step_count", 0)),
+            )
+            tier = proj["liveness_tier"]
+            if tier == "active_running" and proj["is_placeholder_handle"]:
+                counts["suspect_stalled"] += 1
+            elif tier in counts:
+                counts[tier] += 1
+    except Exception as exc:
+        logger.debug("Ontology liveness tier count skipped: %s", exc)
+
+    # Count any busy in-memory coreagent not yet registered in ontology
+    for sid, busy in core_live.items():
+        if busy and sid not in seen:
+            counts["active_running"] += 1
+
+    return counts
+
+
+def _count_running_tasks() -> int:
+    """Count true active running sessions (excludes suspect_stalled and placeholder handles)."""
+    return _count_sessions_by_liveness_tier()["active_running"]
 
 
 class UnsupportedPlatformError(RuntimeError):
@@ -124,9 +163,17 @@ class SystemService:
             - tasks_running: Number of running tasks
         """
         try:
-            # Count running tasks via lightweight ontology store + live in-memory runner state
-            # (zero ~/.frago/sessions scan, zero tmux subprocess, zero disk writes).
-            tasks_running = _count_running_tasks()
+            # Count sessions accurately by Contract 1 liveness tier (excludes suspect_stalled/placeholders)
+            tier_counts = _count_sessions_by_liveness_tier()
+            tasks_running = tier_counts["active_running"]
+
+            session_index_sync: dict[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                from frago.server.services.sync_service import SyncService
+
+                session_index_sync = SyncService.get_instance().get_index_health_snapshot(
+                    stalled_total_count=tier_counts["suspect_stalled"]
+                )
 
             # Check browser status via CDP with a short TTL cache (never launches browser)
             browser_available, browser_connected = _get_browser_status_cached()
@@ -145,6 +192,14 @@ class SystemService:
             except Exception:
                 pass
 
+            proxy_advisory: dict[str, Any] | None = None
+            try:
+                from frago.server.services.proxy_advisory_service import get_proxy_advisory
+
+                proxy_advisory = get_proxy_advisory()
+            except Exception:
+                logger.debug("Failed to project proxy_advisory in status", exc_info=True)
+
             return {
                 "cpu_percent": cpu_percent,
                 "memory_percent": memory_percent,
@@ -152,7 +207,12 @@ class SystemService:
                 "browser_connected": browser_connected,
                 "projects_count": 0,  # TODO: implement project counting
                 "tasks_running": tasks_running,
+                "tasks_awaiting_decision": tier_counts["awaiting_decision"],
+                "tasks_stalled_suspected": tier_counts["suspect_stalled"],
+                "session_counts_by_tier": tier_counts,
+                "session_index_sync": session_index_sync,
                 "tab_count": tab_count,
+                "proxy_advisory": proxy_advisory,
             }
 
         except Exception as e:

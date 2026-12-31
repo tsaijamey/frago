@@ -1442,6 +1442,107 @@ def list_sessions(
         pool_size = min(pool_size * 2, len(candidates))
         _extend_to(pool_size)
 
+    # Top-1 实时读层归一化（PM-RELEASE-20261229-TOP1-INDEX-LIVENESS-1）：
+    # 合并 session-ontology.db 主索引 + 轻量原生视图（agy WAL 摘要库 / coreagent / claude / codex / opencode）
+    # 与 ~/.frago/sessions/ 冷档案，按 session_id 去重；设 FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY=1 可秒级回滚。
+    legacy_only = os.environ.get("FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY", "").strip() == "1"
+    custom_dir_env = (os.environ.get("FRAGO_SESSION_DIR") or "").strip()
+    include_native = (not legacy_only) and (
+        not custom_dir_env or os.environ.get("FRAGO_INCLUDE_NATIVE_IN_CUSTOM_DIR", "").strip() == "1"
+    )
+    if include_native:
+        merged_by_id: dict[str, MonitoredSession] = {s.session_id: s for s in sessions}
+
+        def _agent_type_from_str(raw: str) -> AgentType:
+            low = str(raw or "").strip().lower()
+            if low in {"claude", "claude-code"}:
+                return AgentType.CLAUDE
+            for member in AgentType:
+                if member.value == low:
+                    return member
+            return AgentType.CLAUDE
+
+        # 1) 合并 session-ontology.db 主索引记录（零扫盘）
+        for sid, onto_rec in onto_map.items():
+            if sid in merged_by_id:
+                continue
+            a_type = _agent_type_from_str(getattr(onto_rec, "agent_kernel", "claude"))
+            if agent_type is not None and a_type != agent_type:
+                continue
+            lc = str(getattr(onto_rec, "lifecycle_state", "completed") or "completed").lower()
+            rec_status = _status_from_ontology_state(lc)
+            raw_created = getattr(onto_rec, "created_at", None)
+            raw_updated = getattr(onto_rec, "updated_at", None)
+            created_ts = (
+                _epoch_from_number(raw_created)
+                or _epoch_from_iso(raw_created)
+                or now.timestamp()
+            )
+            updated_ts = (
+                _epoch_from_number(raw_updated)
+                or _epoch_from_iso(raw_updated)
+                or created_ts
+            )
+            candidate = MonitoredSession(
+                session_id=sid,
+                agent_type=a_type,
+                source=SessionSource.DIRECT,
+                status=rec_status,
+                project_path=str(getattr(onto_rec, "cwd", "") or ""),
+                started_at=datetime.fromtimestamp(created_ts),
+                last_activity=datetime.fromtimestamp(updated_ts),
+                step_count=int(getattr(onto_rec, "step_count", 0) or 0),
+                tool_call_count=int(getattr(onto_rec, "tool_calls", 0) or 0),
+                source_file=str(getattr(onto_rec, "transcript_uri", "") or ""),
+                name=str(getattr(onto_rec, "prompt_head", "") or "")[:100] or None,
+            )
+            candidate.status = _reconcile_monitored_status(
+                candidate,
+                now,
+                onto_map=onto_map,
+                live_tmux_ids=live_tmux_ids,
+                core_alive=core_alive,
+                probes=probes,
+                persist_reconciliation=False,
+            )
+            if status is not None and candidate.status != status:
+                continue
+            merged_by_id[sid] = candidate
+
+        # 2) 轻量原生视图兜底（agy WAL conversation_summaries.db / coreagent / record_reader）
+        with contextlib.suppress(Exception):
+            from frago.session import agy_store
+
+            if agent_type in (None, AgentType.AGY):
+                for conv in agy_store.list_conversations()[: max(limit * 3, 50)]:
+                    cid = conv.conversation_id
+                    if not cid or cid in merged_by_id:
+                        continue
+                    mod_ts = float(conv.last_modified or conv.last_user_input or 0.0)
+                    if mod_ts <= 0:
+                        continue
+                    cand_status = SessionStatus.RUNNING if (live_tmux_ids and cid in live_tmux_ids) else SessionStatus.COMPLETED
+                    if status is not None and cand_status != status:
+                        continue
+                    merged_by_id[cid] = MonitoredSession(
+                        session_id=cid,
+                        agent_type=AgentType.AGY,
+                        source=SessionSource.DIRECT,
+                        status=cand_status,
+                        project_path=str(conv.workspace or ""),
+                        started_at=datetime.fromtimestamp(mod_ts),
+                        last_activity=datetime.fromtimestamp(mod_ts),
+                        step_count=0,
+                        tool_call_count=0,
+                        name=str(conv.title or conv.preview or "")[:100] or None,
+                    )
+
+        sessions = sorted(
+            merged_by_id.values(),
+            key=lambda s: (_created_epoch(s), s.session_id),
+            reverse=True,
+        )
+
     return sessions[:limit]
 
 

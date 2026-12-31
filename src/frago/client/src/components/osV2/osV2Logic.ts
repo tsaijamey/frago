@@ -24,6 +24,8 @@ import {
   emptyEmployeeWorkSourceCounts,
   isEmployeeActivityState,
   isEmployeeWorkSource,
+  isSessionPlaceholderHandle,
+  isSessionSuspectStalled,
   matchesEmployeeSourceCountsFilter,
   matchesTaskSourceFilter,
   type EmployeeSourceFilterBucket,
@@ -111,6 +113,8 @@ export interface L2MasterDetailPartition {
   running: WorkbenchSession[];
   /** 异常与中断会话（tool_aborted / error，独立保留，绝不混入今日交付或历史）。 */
   abnormal: WorkbenchSession[];
+  /** 疑似停滞待核实会话（Top-1：独立柔和琥珀灰默认折收条，绝不混入运转中、今日交付或右窄轨历史）。 */
+  stalled: WorkbenchSession[];
   /** 今日 00:00 后已完成的交付（按未读青点优先 + 当天钟点倒序）。 */
   todayDelivered: TodayDeliveredItem[];
   /** 昨天与更早的历史清单（按时间倒序）。 */
@@ -209,13 +213,21 @@ export function getSessionDeliveryTs(s: WorkbenchSession): number {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
 }
 
-/** 判断某场会话是否为「今日已完成交付」（排除运行中、待拍板与异常中断）。 */
+/** 判断某场会话是否为「今日已完成交付」（排除运行中、待拍板、异常中断、疑似停滞与占位句柄）。 */
 export function isSessionDeliveredToday(
   s: WorkbenchSession,
   nowMs = Date.now()
 ): boolean {
+  if (isSessionSuspectStalled(s) || isSessionPlaceholderHandle(s)) {
+    return false;
+  }
   const life = sessionLifecycleOf(s);
-  if (life.key === 'running' || life.key === 'error' || life.key === 'waiting') {
+  if (
+    life.key === 'running' ||
+    life.key === 'error' ||
+    life.key === 'waiting' ||
+    life.key === 'stalled_suspect'
+  ) {
     return false;
   }
   if (isSessionWaitingDecision(s)) return false;
@@ -393,10 +405,20 @@ export function getEmployeeActiveSessions(
   sessions: WorkbenchSession[]
 ): number {
   if (emp.work_summary) {
+    const rawTasks = emp.work_summary.active_tasks ?? [];
+    const droppedStalled = rawTasks.filter(
+      (t) => isSessionSuspectStalled(t) || isSessionPlaceholderHandle(t)
+    ).length;
+    if (droppedStalled > 0) {
+      return Math.max(0, emp.work_summary.active_task_count - droppedStalled);
+    }
     return Math.max(0, emp.work_summary.active_task_count);
   }
   const liveActive = sessions.filter(
-    (s) => isSessionWaitingDecision(s) || isV2SessionRunning(s)
+    (s) =>
+      !isSessionSuspectStalled(s) &&
+      !isSessionPlaceholderHandle(s) &&
+      (isSessionWaitingDecision(s) || isV2SessionRunning(s))
   ).length;
   const reported = emp.session_counts?.active ?? 0;
   return Math.max(reported, liveActive);
@@ -410,7 +432,9 @@ export function getEmployeePendingDecisionCount(
   if (emp.work_summary) {
     return Math.max(0, emp.work_summary.pending_decision_count);
   }
-  const waitingCount = sessions.filter((s) => isSessionWaitingDecision(s)).length;
+  const waitingCount = sessions.filter(
+    (s) => !isSessionPlaceholderHandle(s) && isSessionWaitingDecision(s)
+  ).length;
   if (waitingCount > 0) return waitingCount;
   return pendingDecisionEmployeeIds?.has(emp.member_post_id) ? 1 : 0;
 }
@@ -420,10 +444,17 @@ export function getEmployeeActiveTasks(
   sessions: WorkbenchSession[]
 ): EmployeeActiveTask[] {
   if (emp.work_summary) {
-    return emp.work_summary.active_tasks ?? [];
+    return (emp.work_summary.active_tasks ?? []).filter(
+      (t) => !isSessionSuspectStalled(t) && !isSessionPlaceholderHandle(t)
+    );
   }
   return sessions
-    .filter((s) => isSessionWaitingDecision(s) || isV2SessionRunning(s))
+    .filter(
+      (s) =>
+        !isSessionSuspectStalled(s) &&
+        !isSessionPlaceholderHandle(s) &&
+        (isSessionWaitingDecision(s) || isV2SessionRunning(s))
+    )
     .sort((a, b) => {
       const aDec = isSessionWaitingDecision(a) ? 1 : 0;
       const bDec = isSessionWaitingDecision(b) ? 1 : 0;
@@ -829,10 +860,12 @@ export function partitionL2MasterDetail(
   const decision: WorkbenchSession[] = [];
   const running: WorkbenchSession[] = [];
   const abnormal: WorkbenchSession[] = [];
+  const stalled: WorkbenchSession[] = [];
   const todayCompletedRaw: WorkbenchSession[] = [];
   const history: WorkbenchSession[] = [];
 
   for (const s of sessions) {
+    if (isSessionPlaceholderHandle(s)) continue;
     const life = sessionLifecycleOf(s);
     if (isSessionWaitingDecision(s) && life.key !== 'running' && life.key !== 'error') {
       decision.push(s);
@@ -842,6 +875,8 @@ export function partitionL2MasterDetail(
       abnormal.push(s);
     } else if (life.key === 'waiting') {
       decision.push(s);
+    } else if (life.key === 'stalled_suspect' || isSessionSuspectStalled(s)) {
+      stalled.push(s);
     } else {
       const deliveryTs = getSessionDeliveryTs(s);
       if (deliveryTs >= todayStart) {
@@ -855,6 +890,7 @@ export function partitionL2MasterDetail(
   decision.sort((a, b) => activityTs(b) - activityTs(a));
   running.sort((a, b) => activityTs(b) - activityTs(a));
   abnormal.sort((a, b) => activityTs(b) - activityTs(a));
+  stalled.sort((a, b) => activityTs(b) - activityTs(a));
   history.sort((a, b) => getSessionDeliveryTs(b) - getSessionDeliveryTs(a));
 
   const todayDelivered: TodayDeliveredItem[] = todayCompletedRaw
@@ -917,6 +953,7 @@ export function partitionL2MasterDetail(
     decision.length > 0 ||
     running.length > 0 ||
     abnormal.length > 0 ||
+    stalled.length > 0 ||
     todayDelivered.length > 0 ||
     history.length > 0 ||
     (options?.activeLaunchCount ?? 0) > 0;
@@ -925,6 +962,7 @@ export function partitionL2MasterDetail(
     decision,
     running,
     abnormal,
+    stalled,
     todayDelivered,
     history,
     historyGroups: groupOrder,
@@ -955,6 +993,7 @@ export function partitionSessionsByOwnership(
   }
 
   for (const s of allSessions) {
+    if (isSessionPlaceholderHandle(s)) continue;
     // 仅跳过无岗位临时后台子 Worker；携带显式 employee_id 的跨岗派单/分身必须完整保留
     if (s.origin === 'worker' && !s.employee_id) continue;
 

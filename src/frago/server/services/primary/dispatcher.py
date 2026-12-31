@@ -304,9 +304,9 @@ def _sync_route_cache_metadata(
         entry["employee_id"] = employee_id
 
 
-# 熔断与异常可见回执文案（严格遵守 04-pm-release-decision.md §1.3 防泄黑话与零路径清单）。
+# 熔断与异常可见回执文案（严格遵守防泄黑话与零路径清单；启动期失败已统一切流至本体
+# `SessionLaunchStage.startup_failure_notices` 唯一真源，彻底废止易误导为服务崩溃的「服务启动异常」）。
 _FAILURE_NOTICE_TEXTS: dict[str, str] = {
-    "startup_failed": "这条消息未能完成处理（服务启动异常），未对你的内容做任何改动。请稍后重发一次。",
     "circuit_broken": "这条消息连续尝试后仍未送达处理，未产生新的变更。请稍后重发，若仍无回应再联系管理员查看。",
     "busy_exhausted": "当前对话仍在忙线未能及时接手这条消息，未产生新的变更。请稍等片刻后重发。",
     "turn_failed": "这轮处理意外中断，未能给出完整答复。请核对是否已有部分变更后重发需求。",
@@ -320,8 +320,10 @@ async def _send_failure_notice_once(
     *,
     turn_snapshot: TurnRouteSnapshot,
     reason: str,
+    notice_text: str | None = None,
 ) -> bool:
     """向源外部对话发送 1 条且仅 1 条克制提示（受 MAX_REPLY_FAILED_DEPTH=1 约束）。"""
+    from frago.ontology import SESSION_LAUNCH_FAILURE_CODES, render_startup_failure_notice
     from frago.server.services.primary.delivery import MAX_REPLY_FAILED_DEPTH
 
     channel = (turn_snapshot.channel or "").strip()
@@ -363,13 +365,22 @@ async def _send_failure_notice_once(
         return False
 
     depth_map[depth_key] = MAX_REPLY_FAILED_DEPTH
-    notice_text = _FAILURE_NOTICE_TEXTS.get(reason, _FAILURE_NOTICE_TEXTS["turn_failed"])
+    if notice_text and notice_text.strip():
+        resolved_notice = notice_text.strip()
+    elif reason in SESSION_LAUNCH_FAILURE_CODES:
+        resolved_notice = render_startup_failure_notice(reason, surface="external_channel")
+    elif reason == "startup_failed":
+        resolved_notice = render_startup_failure_notice(
+            "startup_not_ready", surface="external_channel"
+        )
+    else:
+        resolved_notice = _FAILURE_NOTICE_TEXTS.get(reason, _FAILURE_NOTICE_TEXTS["turn_failed"])
     notice_route = turn_snapshot.to_route_dict()
     notice_route["reply_context"] = reply_ctx
     notice_route["reply_failed_depth"] = MAX_REPLY_FAILED_DEPTH
     notice_route["skip_outbox"] = True
     try:
-        await svc.deliver(notice_text, notice_route)
+        await svc.deliver(resolved_notice, notice_route)
         return True
     except Exception:
         logger.warning(
@@ -919,6 +930,34 @@ async def dispatch_group_tmux(
             session_id=initial_sid,
             employee_id=resolved.employee_id,
         )
+        if (
+            channel
+            and channel.lower() != "cli"
+            and channel not in NON_DELIVERABLE_CHANNELS
+        ):
+            pa_watcher._watched_convs_set(svc).add(tid)
+            try:
+                from frago.session.service import (
+                    SessionOntologyService,
+                    can_write_ontology_store,
+                )
+
+                session_svc = SessionOntologyService()
+                if can_write_ontology_store(session_svc):
+                    session_svc.upsert_channel_outbound_route(
+                        tid,
+                        channel=channel,
+                        reply_context=reply_ctx if isinstance(reply_ctx, dict) else None,
+                        session_id=initial_sid,
+                        employee_id=resolved.employee_id,
+                        agent_kernel=resolved.agent_kernel,
+                    )
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "Persist outbound channel route failed on dispatch (conv=%s)",
+                    tid,
+                    exc_info=True,
+                )
 
     input_len = len(merged)
     logger.info(
@@ -993,10 +1032,32 @@ async def dispatch_group_tmux(
                 if step_cold_start and tid:
                     svc._bootstrapping_convs.discard(tid)
                 break
-            except TmuxStartupError:
+            except TmuxStartupError as startup_exc:
+                from frago.agent_driver.startup_readiness import diagnose_harness_startup_block
+                from frago.ontology import (
+                    classify_launch_failure_reason,
+                    render_startup_failure_notice,
+                )
+
+                diag_reason = classify_launch_failure_reason(startup_exc)
+                diag_notice = render_startup_failure_notice(
+                    diag_reason, surface="external_channel"
+                )
+                with contextlib.suppress(Exception):
+                    diag = diagnose_harness_startup_block(
+                        agent_kernel_id=resolved.agent_kernel,
+                        delivery_surface="external_channel",
+                        pane_tail=str(getattr(startup_exc, "tail", "") or ""),
+                        explicit_reason_code=getattr(startup_exc, "reason_code", None),
+                        exc=startup_exc,
+                    )
+                    diag_reason = str(diag.get("reason_code") or diag_reason)
+                    diag_notice = str(diag.get("notice") or diag_notice)
                 logger.exception(
-                    "PA tmux session failed to start (thread=%s); dropping this round "
-                    "to avoid infinite re-enqueue", tid,
+                    "PA tmux session failed to start (thread=%s, reason_code=%s); dropping this round "
+                    "to avoid infinite re-enqueue",
+                    tid,
+                    diag_reason,
                 )
                 if tid:
                     svc._bootstrapping_convs.discard(tid)
@@ -1009,12 +1070,70 @@ async def dispatch_group_tmux(
                     tid,
                     group,
                     turn_snapshot=active_snapshot,
-                    reason="startup_failed",
+                    reason=diag_reason,
+                    notice_text=diag_notice,
                 )
                 return
             except Exception as exc:
                 if tid:
                     svc._bootstrapping_convs.discard(tid)
+                from frago.ontology import STARTUP_FAILURE_NOTICES
+
+                is_startup_send_block = isinstance(exc, TmuxSendError) and (
+                    getattr(exc, "error_kind", None)
+                    in {
+                        "startup_auth_or_trust_blocked",
+                        "session_record_missing",
+                        "startup_process_exited",
+                    }
+                    or getattr(exc, "reason_code", None) in STARTUP_FAILURE_NOTICES
+                )
+                if (
+                    type(exc).__name__ in {"CoreAgentUnavailable", "AuthWallError"}
+                    or is_startup_send_block
+                ):
+                    from frago.agent_driver.startup_readiness import diagnose_harness_startup_block
+                    from frago.ontology import (
+                        classify_launch_failure_reason,
+                        render_startup_failure_notice,
+                    )
+
+                    diag_reason = classify_launch_failure_reason(exc)
+                    diag_notice = render_startup_failure_notice(
+                        diag_reason, surface="external_channel"
+                    )
+                    pane_tail = str(getattr(exc, "tail", "") or str(exc))
+                    explicit_rc = getattr(exc, "reason_code", None) or diag_reason
+                    with contextlib.suppress(Exception):
+                        diag = diagnose_harness_startup_block(
+                            agent_kernel_id=resolved.agent_kernel,
+                            delivery_surface="external_channel",
+                            pane_tail=pane_tail,
+                            explicit_reason_code=explicit_rc,
+                            exc=exc,
+                        )
+                        diag_reason = str(diag.get("reason_code") or diag_reason)
+                        diag_notice = str(diag.get("notice") or diag_notice)
+                    logger.warning(
+                        "PA kernel startup unavailable/blocked (thread=%s, kernel=%s, reason_code=%s): %s",
+                        tid,
+                        resolved.agent_kernel,
+                        diag_reason,
+                        exc,
+                    )
+                    if resolved.agent_kernel == "agy":
+                        _cleanup_new_agy_spool_files(spool_sids, spool_before)
+                    failures_map.pop(session_key, None)
+                    _writeback_schedules_for(svc, group, status="failed")
+                    await _send_failure_notice_once(
+                        svc,
+                        tid,
+                        group,
+                        turn_snapshot=active_snapshot,
+                        reason=diag_reason,
+                        notice_text=diag_notice,
+                    )
+                    return
                 if resolved.agent_kernel == "agy":
                     post_session = runner.session(session_key) if hasattr(runner, "session") else None
                     post_sid = getattr(post_session, "session_id", None) if post_session is not None else None
@@ -1195,6 +1314,33 @@ async def dispatch_group_tmux(
                     session_id=resolved_post_sid,
                     employee_id=resolved.employee_id,
                 )
+                if (
+                    channel
+                    and channel.lower() != "cli"
+                    and channel not in NON_DELIVERABLE_CHANNELS
+                ):
+                    try:
+                        from frago.session.service import (
+                            SessionOntologyService,
+                            can_write_ontology_store,
+                        )
+
+                        session_svc = SessionOntologyService()
+                        if can_write_ontology_store(session_svc):
+                            session_svc.upsert_channel_outbound_route(
+                                tid,
+                                channel=channel,
+                                reply_context=reply_ctx if isinstance(reply_ctx, dict) else None,
+                                session_id=resolved_post_sid,
+                                employee_id=resolved.employee_id,
+                                agent_kernel=resolved.agent_kernel,
+                            )
+                    except Exception:  # noqa: BLE001
+                        logger.debug(
+                            "Update outbound route post-claim failed (conv=%s)",
+                            tid,
+                            exc_info=True,
+                        )
 
         if result.status not in {"ok", "needs_input"}:
             if tid:
@@ -1306,6 +1452,46 @@ async def dispatch_group_tmux(
 
         # Phase 1: 撞上阻断门（认证墙 / agent 自抛的选择菜单）。
         if result.status == "needs_input":
+            turn_reason = getattr(result, "reason_code", None)
+            if turn_reason:
+                from frago.agent_driver.startup_readiness import diagnose_harness_startup_block
+                from frago.ontology import (
+                    is_human_action_startup_failure,
+                    render_startup_failure_notice,
+                )
+
+                if is_human_action_startup_failure(turn_reason):
+                    diag_reason = str(turn_reason)
+                    diag_notice = render_startup_failure_notice(
+                        diag_reason, surface="external_channel"
+                    )
+                    with contextlib.suppress(Exception):
+                        diag = diagnose_harness_startup_block(
+                            agent_kernel_id=resolved.agent_kernel,
+                            delivery_surface="external_channel",
+                            pane_tail=str(result.text or result.raw_delta or ""),
+                            explicit_reason_code=diag_reason,
+                        )
+                        diag_reason = str(diag.get("reason_code") or diag_reason)
+                        diag_notice = str(diag.get("notice") or diag_notice)
+                    logger.warning(
+                        "PA turn blocked by human-action diagnostic "
+                        "(thread=%s, kernel=%s, reason_code=%s)",
+                        tid,
+                        resolved.agent_kernel,
+                        diag_reason,
+                    )
+                    failures_map.pop(session_key, None)
+                    _writeback_schedules_for(svc, group, status="failed")
+                    await _send_failure_notice_once(
+                        svc,
+                        tid,
+                        group,
+                        turn_snapshot=active_snapshot,
+                        reason=diag_reason,
+                        notice_text=diag_notice,
+                    )
+                    return
             logger.info(
                 "Queue consumer [tmux]: PA needs_input at blocking gate (thread=%s)", tid
             )

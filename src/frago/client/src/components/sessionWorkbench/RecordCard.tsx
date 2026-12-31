@@ -93,6 +93,21 @@ import {
   type RecordKind,
   type WorkbenchRecord,
 } from '@/hooks/useWorkbenchRecords';
+import {
+  projectGuardBlock,
+  shouldHideGuardCallArgs,
+  shouldHideGuardRaw,
+  type RecordGuardBlockProjection,
+} from '@/ontology/runtime';
+
+const EMPTY_HIDDEN_CALL_IDS: ReadonlySet<string> = new Set();
+
+/**
+ * Top-2 防回显上下文：承载本记录流中命中 `hide_call_args` 的安全拦截 call_id 集合，
+ * 确保独立 ToolCall、ToolRunLine 与 ToolRun 折箱头在任何镜头下均物理隐藏原始命令参数。
+ */
+export const GuardHiddenCallIdsContext =
+  createContext<ReadonlySet<string>>(EMPTY_HIDDEN_CALL_IDS);
 
 // ── 配色 ──────────────────────────────────────────────────────────────
 // **这一栏只有三个色相**：品牌绿（活跃、子轨迹）、告警橙、报错红。全部走主题变量，
@@ -2371,16 +2386,118 @@ function ContextInject({ record }: { record: WorkbenchRecord }) {
   );
 }
 
-function ToolCall({ record }: { record: WorkbenchRecord }) {
+export function GuardBlockCard({
+  record,
+  guard,
+  compact = false,
+  testId = 'guard-block-card',
+}: {
+  record: WorkbenchRecord;
+  guard: RecordGuardBlockProjection;
+  compact?: boolean;
+  testId?: string;
+}) {
   const { t } = useTranslation();
+  const isSecret = guard.category === 'secret_leak_guard';
+  const isPaused =
+    guard.category === 'engine_unavailable_fail_closed' ||
+    guard.category === 'high_risk_fail_closed';
+  const toneCls = isSecret ? 'is-secret' : isPaused ? 'is-paused' : 'is-policy';
+  const hideRaw = shouldHideGuardRaw(guard);
+
+  return (
+    <article
+      data-testid={testId}
+      data-record-id={record.id}
+      data-guard-category={guard.category}
+      data-guard-action={guard.action_summary_code}
+      className={`guard-card ${toneCls} ${compact ? 'is-compact' : ''} min-w-0`}
+      role="status"
+    >
+      <div className="guard-card-hd">
+        <div className="guard-card-hd-l">
+          {isSecret ? (
+            <ShieldCheck size={14} strokeWidth={1.8} className="guard-card-ic" aria-hidden="true" />
+          ) : (
+            <ShieldAlert size={14} strokeWidth={1.8} className="guard-card-ic" aria-hidden="true" />
+          )}
+          <span className="guard-card-title">
+            {t(`workbench.record.guardBlock.title.${guard.category}`)}
+          </span>
+          <span className="guard-card-badge">
+            {t(`workbench.record.guardBlock.badge.${guard.category}`)}
+          </span>
+        </div>
+        {record.ts ? <Timestamp ts={record.ts} /> : null}
+      </div>
+
+      <div className="guard-card-grid">
+        <div className="guard-card-cell">
+          <span className="guard-card-cell-k">{t('workbench.record.guardBlock.actionLabel')}</span>
+          <p className="guard-card-cell-v">
+            {t(`workbench.record.guardBlock.action.${guard.action_summary_code}`)}
+          </p>
+        </div>
+        <div className="guard-card-cell">
+          <span className="guard-card-cell-k">
+            {t('workbench.record.guardBlock.guidanceLabel')}
+          </span>
+          <p className="guard-card-cell-v">
+            {t(`workbench.record.guardBlock.guidance.${guard.guidance_code}`)}
+          </p>
+        </div>
+      </div>
+
+      {isSecret ? (
+        <div className="guard-card-shields" data-testid="guard-four-shields">
+          <span className="guard-shields-lbl">{t('workbench.record.guardBlock.shieldsTitle')}:</span>
+          <span className="guard-shield-pill">{t('workbench.record.guardBlock.shield1')}</span>
+          <span className="guard-shield-pill">{t('workbench.record.guardBlock.shield2')}</span>
+          <span className="guard-shield-pill">{t('workbench.record.guardBlock.shield3')}</span>
+          <span className="guard-shield-pill">{t('workbench.record.guardBlock.shield4')}</span>
+        </div>
+      ) : null}
+
+      <div className="guard-card-ft">
+        <Lock size={11} strokeWidth={1.8} className="shrink-0" aria-hidden="true" />
+        <span>
+          {hideRaw
+            ? t('workbench.record.guardBlock.lockedFoot')
+            : t('workbench.record.guardBlock.pausedFoot')}
+        </span>
+      </div>
+    </article>
+  );
+}
+
+function ToolCall({
+  record,
+  hideCallArgs = false,
+}: {
+  record: WorkbenchRecord;
+  hideCallArgs?: boolean;
+}) {
+  const { t } = useTranslation();
+  const hiddenCallIds = useContext(GuardHiddenCallIdsContext);
   const p = record.payload;
   const family = str(p, 'tool_family') || 'other';
+  const callId = str(p, 'call_id');
+  const ownGuard = projectGuardBlock(p);
+  const redactArgs =
+    hideCallArgs ||
+    shouldHideGuardCallArgs(ownGuard) ||
+    Boolean(callId && hiddenCallIds.has(callId));
+
   return (
     <ToolShell
       record={record}
-      icon={toolIcon(family)}
+      icon={redactArgs ? <Lock size={14} /> : toolIcon(family)}
       title={str(p, 'tool_name') || t('workbench.record.unnamedTool')}
-      subtitle={str(p, 'title') || previewArgs(dict(p.args))}
+      subtitle={
+        redactArgs
+          ? t('workbench.record.guardBlock.redactedCallPreview')
+          : str(p, 'title') || previewArgs(dict(p.args))
+      }
       chips={
         <span className="rounded-full bg-bg-subtle px-2 py-[1px] text-[11px] text-text-muted">
           {TOOL_FAMILY_LABEL_KEY[family] ? t(TOOL_FAMILY_LABEL_KEY[family]) : family}
@@ -2389,7 +2506,17 @@ function ToolCall({ record }: { record: WorkbenchRecord }) {
       collapsible
       defaultOpen={false}
     >
-      <Mono text={JSON.stringify(dict(p.args), null, 2)} />
+      {redactArgs ? (
+        <p
+          data-testid="tool-call-redacted-body"
+          className="flex items-center gap-1.5 text-[12px] text-text-muted"
+        >
+          <Lock size={12} className="shrink-0" aria-hidden="true" />
+          <span>{t('workbench.record.guardBlock.redactedCallBody')}</span>
+        </p>
+      ) : (
+        <Mono text={JSON.stringify(dict(p.args), null, 2)} />
+      )}
     </ToolShell>
   );
 }
@@ -2397,13 +2524,24 @@ function ToolCall({ record }: { record: WorkbenchRecord }) {
 function ToolResult({ record, sessionId }: { record: WorkbenchRecord; sessionId: string }) {
   const { t } = useTranslation();
   const p = record.payload;
+  const guard = projectGuardBlock(p);
   const truncation = str(p, 'truncation') || 'none';
   const [raw, setRaw] = useState<string | null>(null);
   const [rawError, setRawError] = useState<string | null>(null);
   const [rawLoading, setRawLoading] = useState(false);
 
+  // 防回显 ① & ②：命中结构化安全拦截投影时直接渲染纯双语人话护盾轻卡，
+  // 物理不挂载原始输出正文与「查看原文」按钮（与后端 /raw 403 双闸对齐）。
+  if (guard) {
+    return (
+      <div className="min-w-0">
+        <GuardBlockCard record={record} guard={guard} />
+      </div>
+    );
+  }
+
   // 原文按需取，且只有工具结果这条路有入口。报错卡永远没有这个按钮。
-  const canFetchRaw = record.raw_available && truncation !== 'none';
+  const canFetchRaw = !shouldHideGuardRaw(guard) && record.raw_available && truncation !== 'none';
 
   const takeRaw = async () => {
     setRawLoading(true);
@@ -2611,6 +2749,14 @@ function TodoSnapshot({ record }: { record: WorkbenchRecord }) {
 function PermissionOutcome({ record }: { record: WorkbenchRecord }) {
   const { t } = useTranslation();
   const p = record.payload;
+  const guard = projectGuardBlock(p);
+  if (guard) {
+    return (
+      <div className="min-w-0">
+        <GuardBlockCard record={record} guard={guard} />
+      </div>
+    );
+  }
   return (
     <ToolShell
       record={record}
@@ -3066,12 +3212,20 @@ function ToolRunLine({
   highlighted?: boolean;
 }) {
   const { t } = useTranslation();
+  const hiddenCallIds = useContext(GuardHiddenCallIdsContext);
   const [open, setOpen] = useState(false);
   const call = row.call?.payload ?? {};
   const result = row.result?.payload ?? {};
+  const rowGuard = projectGuardBlock(result) ?? projectGuardBlock(call);
+  const pairedCallId = str(call, 'call_id') || str(result, 'call_id');
+  const hideArgs =
+    shouldHideGuardCallArgs(rowGuard) ||
+    Boolean(pairedCallId && hiddenCallIds.has(pairedCallId));
   const name = str(call, 'tool_name') || str(result, 'tool_name') || t('workbench.record.unnamedTool');
   const family = str(call, 'tool_family') || 'other';
-  const preview = str(call, 'title') || previewArgs(dict(call.args));
+  const preview = hideArgs
+    ? t('workbench.record.guardBlock.redactedCallPreview')
+    : str(call, 'title') || previewArgs(dict(call.args));
   const status = str(result, 'status');
   const elapsed =
     num(result, 'duration_ms') ??
@@ -3081,12 +3235,14 @@ function ToolRunLine({
   const recordId = row.call?.id ?? row.result?.id;
   const resultBody = str(result, 'body');
   const uiComponent =
+    !rowGuard &&
     row.result &&
     !row.result.agent_path.length &&
     result.ui_component_delegated !== true
       ? parseUiComponentOutput(resultBody, result.ui_component_broken === true)
       : null;
   const imageGrids =
+    !rowGuard &&
     !failed &&
     row.result &&
     !row.result.agent_path.length &&
@@ -3168,7 +3324,13 @@ function ToolRunLine({
       ) : null}
       {open ? (
         <div className="min-w-0 space-y-1 px-3 pb-2 pt-1">
-          {row.call ? <RecordCardInner record={row.call} sessionId={sessionId} /> : null}
+          {row.call ? (
+            <RecordCardInner
+              record={row.call}
+              sessionId={sessionId}
+              hideCallArgs={hideArgs}
+            />
+          ) : null}
           {row.result ? <RecordCardInner record={row.result} sessionId={sessionId} /> : null}
         </div>
       ) : null}
@@ -3214,25 +3376,50 @@ export function ToolRun({
     if (hasAborted) setOpen(true);
   }, [hasAborted, forceOpenSeq]);
 
+  const hiddenCallIds = useContext(GuardHiddenCallIdsContext);
   let totalMs = 0;
   let errCount = 0;
   let deniedCount = 0;
+  let guardCount = 0;
   let firstPreview = '';
+  let exposedGuard: { record: WorkbenchRecord; guard: RecordGuardBlockProjection } | null = null;
+
   for (const r of rows) {
     const c = r.call?.payload ?? {};
     const res = r.result?.payload ?? {};
+    const rowGuard = projectGuardBlock(res) ?? projectGuardBlock(c);
+    const pairedCallId = str(c, 'call_id') || str(res, 'call_id');
+    const hideArgs =
+      shouldHideGuardCallArgs(rowGuard) ||
+      Boolean(pairedCallId && hiddenCallIds.has(pairedCallId));
     const status = str(res, 'status');
     const ms =
       num(res, 'duration_ms') ??
       (r.call && r.result && r.result.ts >= r.call.ts ? r.result.ts - r.call.ts : null);
     if (ms !== null && ms > 0) totalMs += ms;
-    if (status === 'error') errCount += 1;
-    if (status === 'denied') deniedCount += 1;
-    if (!firstPreview) {
+    if (rowGuard) {
+      guardCount += 1;
+      const targetRec = r.result ?? r.call;
+      if (
+        targetRec &&
+        (!exposedGuard ||
+          (exposedGuard.guard.category !== 'secret_leak_guard' &&
+            rowGuard.category === 'secret_leak_guard'))
+      ) {
+        exposedGuard = { record: targetRec, guard: rowGuard };
+      }
+    } else {
+      if (status === 'error') errCount += 1;
+      if (status === 'denied') deniedCount += 1;
+    }
+    if (!firstPreview && !hideArgs) {
       const nm = str(c, 'tool_name') || str(res, 'tool_name');
       const arg = str(c, 'title') || previewArgs(dict(c.args));
       firstPreview = `${nm} ${arg}`.trim();
     }
+  }
+  if (!firstPreview && guardCount > 0) {
+    firstPreview = t('workbench.record.guardBlock.runHeaderSummary');
   }
   const firstTs = (rows[0]?.call ?? rows[0]?.result)?.ts ?? 0;
 
@@ -3240,6 +3427,7 @@ export function ToolRun({
     <section
       data-testid="turn-tools-rail"
       data-has-aborted={hasAborted ? 'true' : undefined}
+      data-has-guard={guardCount > 0 ? 'true' : undefined}
       className="turn-tools min-w-0"
     >
       <button
@@ -3260,6 +3448,11 @@ export function ToolRun({
             {t('workbench.abort.toolPill')}
           </span>
         ) : null}
+        {guardCount > 0 ? (
+          <span data-testid="tool-run-guard-pill" className="warn-pill">
+            {t('workbench.record.guardBlock.runPill', { count: guardCount })}
+          </span>
+        ) : null}
         {errCount > 0 ? (
           <span className="err-pill">
             {errCount} {t('workbench.record.status.error')}
@@ -3273,6 +3466,16 @@ export function ToolRun({
         {firstPreview ? <span className="preview truncate">{firstPreview}</span> : <span className="flex-1" />}
         {firstTs ? <Timestamp ts={firstTs} /> : null}
       </button>
+      {!open && exposedGuard ? (
+        <div className="px-2.5 pb-2 pt-1.5" data-testid="tool-run-exposed-guard-wrap">
+          <GuardBlockCard
+            record={exposedGuard.record}
+            guard={exposedGuard.guard}
+            compact
+            testId="tool-run-exposed-guard-card"
+          />
+        </div>
+      ) : null}
       {open ? (
         <div data-testid="tool-run" className="turn-tools-list">
           <ul className="divide-y divide-border-color">
@@ -3413,6 +3616,8 @@ export interface RecordCardProps {
   streaming?: boolean;
   /** 主会话 `agent.say` 的视觉层级：最终交付 / 历史过程 / 运行态末条过程。 */
   progressState?: AgentSayProgressState;
+  /** Top-2 防回显：由配对安全拦截结果显式传入时强制脱敏 ToolCall 参数。 */
+  hideCallArgs?: boolean;
 }
 
 /**
@@ -3425,6 +3630,7 @@ function RecordCardInner({
   sessionId,
   streaming = false,
   progressState,
+  hideCallArgs = false,
 }: RecordCardProps) {
   const override = useContext(RecordOverrideContext);
   const special = override ? override(record) : null;
@@ -3458,7 +3664,7 @@ function RecordCardInner({
       );
     // 工具类
     case 'tool.call':
-      return <ToolCall record={record} />;
+      return <ToolCall record={record} hideCallArgs={hideCallArgs} />;
     case 'tool.result':
       return <ToolResult record={record} sessionId={sessionId} />;
     case 'subagent.dispatch':

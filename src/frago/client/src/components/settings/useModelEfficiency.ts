@@ -17,6 +17,7 @@ import {
   getHarnessSubscriptions,
   getModelRankings,
   getModelRankingStatus,
+  recheckProxyAdvisory,
   refreshHarnessSubscriptions,
   refreshModelRankings,
 } from '@/api/client';
@@ -30,6 +31,7 @@ import type {
   ModelRankingsResponse,
   ModelRankingStatusResponse,
   ModelRankingUnavailableItem,
+  ProxyPathAdvisorySnapshot,
 } from '@/types/api';
 import {
   acceptMonotonicReadonlySnapshot,
@@ -37,11 +39,14 @@ import {
   isHarnessOfficiallySubscribed,
   isHarnessProbeDegraded,
   mergeHarnessSubscriptionItems,
+  normalizeProxyPathAdvisorySnapshot,
   partitionModelRankingItems,
   projectModelRoutingLamp,
+  projectProxyPathAdvisory,
   sanitizeDiagnosticText,
   sanitizeEndpointHost,
   sanitizeMaskedApiKey,
+  shouldShowSettingsProxyBadge,
   type ModelRoutingLampProjectionState,
   type ModelRoutingMode,
   type ReadonlySnapshotWatermark,
@@ -52,7 +57,8 @@ export type ModelEfficiencyErrorCode =
   | 'refresh_failed'
   | 'poll_timeout'
   | 'probe_failed'
-  | 'clear_cooldown_failed';
+  | 'clear_cooldown_failed'
+  | 'proxy_recheck_failed';
 
 export interface CooldownClearFeedback {
   clearedCount: number;
@@ -69,16 +75,20 @@ export interface UseModelEfficiencyResult {
   refreshing: boolean;
   probingHarnesses: ReadonlySet<string>;
   clearingSignalKeys: ReadonlySet<string>;
+  recheckingProxyAdvisory: boolean;
   initialLoadErrorCode: ModelEfficiencyErrorCode | null;
   refreshErrorCode: ModelEfficiencyErrorCode | null;
   cooldownErrorCode: ModelEfficiencyErrorCode | null;
   cooldownClearFeedback: CooldownClearFeedback | null;
+  proxyAdvisoryErrorCode: ModelEfficiencyErrorCode | null;
   harnessErrorCodes: Record<string, ModelEfficiencyErrorCode>;
   refreshCompletedAt: number | null;
   refreshStatus: ModelRankingStatusResponse | null;
   subscriptions: HarnessSubscriptionsResponse | null;
   rankings: ModelRankingsResponse | null;
   routingLamp: ModelRoutingLampProjectionState | null;
+  proxyAdvisory: ProxyPathAdvisorySnapshot | null;
+  proxyAdvisoryShowBadge: boolean;
   disabledHarnesses: string[];
   connections: ConnectionsResponse | null;
   readyItems: ModelRankingItem[];
@@ -94,8 +104,10 @@ export interface UseModelEfficiencyResult {
   triggerFullRefresh: () => Promise<void>;
   retryHarnessProbe: (agentType?: string) => Promise<void>;
   clearQuotaSignals: (target?: ClearQuotaSignalsRequest) => Promise<void>;
+  recheckProxy: () => Promise<void>;
   dismissRefreshNotice: () => void;
   dismissCooldownNotice: () => void;
+  dismissProxyAdvisoryNotice: () => void;
 }
 
 function sanitizeConnectionsSnapshot(raw: ConnectionsResponse): ConnectionsResponse {
@@ -123,6 +135,7 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
   const [refreshing, setRefreshing] = useState(false);
   const [probingHarnesses, setProbingHarnesses] = useState<Set<string>>(() => new Set());
   const [clearingSignalKeys, setClearingSignalKeys] = useState<Set<string>>(() => new Set());
+  const [recheckingProxyAdvisory, setRecheckingProxyAdvisory] = useState(false);
   const [initialLoadErrorCode, setInitialLoadErrorCode] =
     useState<ModelEfficiencyErrorCode | null>(null);
   const [refreshErrorCode, setRefreshErrorCode] =
@@ -131,6 +144,8 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     useState<ModelEfficiencyErrorCode | null>(null);
   const [cooldownClearFeedback, setCooldownClearFeedback] =
     useState<CooldownClearFeedback | null>(null);
+  const [proxyAdvisoryErrorCode, setProxyAdvisoryErrorCode] =
+    useState<ModelEfficiencyErrorCode | null>(null);
   const [harnessErrorCodes, setHarnessErrorCodes] = useState<
     Record<string, ModelEfficiencyErrorCode>
   >({});
@@ -140,13 +155,17 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
   const [subscriptions, setSubscriptions] = useState<HarnessSubscriptionsResponse | null>(null);
   const [rankings, setRankings] = useState<ModelRankingsResponse | null>(null);
   const [connections, setConnections] = useState<ConnectionsResponse | null>(null);
+  const [proxyAdvisoryRaw, setProxyAdvisoryRaw] = useState<ProxyPathAdvisorySnapshot | null>(null);
 
   const mountedRef = useRef(true);
   const subscriptionsRef = useRef<HarnessSubscriptionsResponse | null>(null);
   const rankingsRef = useRef<ModelRankingsResponse | null>(null);
+  const proxyAdvisoryRef = useRef<ProxyPathAdvisorySnapshot | null>(null);
   const subWatermarkRef = useRef<ReadonlySnapshotWatermark | null>(null);
   const rankWatermarkRef = useRef<ReadonlySnapshotWatermark | null>(null);
+  const advisoryWatermarkRef = useRef<ReadonlySnapshotWatermark | null>(null);
   const refreshingRef = useRef(false);
+  const recheckingProxyRef = useRef(false);
   const probingRef = useRef<Set<string>>(new Set());
   const clearingRef = useRef<Set<string>>(new Set());
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -200,26 +219,55 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     [],
   );
 
-  const commitRankings = useCallback((incoming: ModelRankingsResponse): boolean => {
+  const commitProxyAdvisory = useCallback((incoming: unknown): boolean => {
+    const normalized = normalizeProxyPathAdvisorySnapshot(incoming);
+    if (!normalized) return false;
     const decision = acceptMonotonicReadonlySnapshot(
-      rankWatermarkRef.current,
-      rankingsRef.current,
+      advisoryWatermarkRef.current,
+      proxyAdvisoryRef.current,
       {
-        serverBootId: incoming.server_boot_id,
-        rev: incoming.ranking_rev,
-        payload: incoming,
+        serverBootId: normalized.server_boot_id,
+        rev: normalized.advisory_rev,
+        payload: normalized,
       },
     );
     if (!decision.accepted) {
       return false;
     }
-    rankWatermarkRef.current = decision.watermark;
-    rankingsRef.current = decision.payload;
+    advisoryWatermarkRef.current = decision.watermark;
+    proxyAdvisoryRef.current = decision.payload;
     if (mountedRef.current) {
-      setRankings(decision.payload);
+      setProxyAdvisoryRaw(decision.payload);
     }
     return true;
   }, []);
+
+  const commitRankings = useCallback(
+    (incoming: ModelRankingsResponse): boolean => {
+      if (incoming.proxy_advisory !== undefined) {
+        commitProxyAdvisory(incoming.proxy_advisory);
+      }
+      const decision = acceptMonotonicReadonlySnapshot(
+        rankWatermarkRef.current,
+        rankingsRef.current,
+        {
+          serverBootId: incoming.server_boot_id,
+          rev: incoming.ranking_rev,
+          payload: incoming,
+        },
+      );
+      if (!decision.accepted) {
+        return false;
+      }
+      rankWatermarkRef.current = decision.watermark;
+      rankingsRef.current = decision.payload;
+      if (mountedRef.current) {
+        setRankings(decision.payload);
+      }
+      return true;
+    },
+    [commitProxyAdvisory],
+  );
 
   const fetchAllSnapshots = useCallback(
     async (isInitial: boolean) => {
@@ -250,6 +298,9 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
         anySucceeded = true;
       }
       if (connRes.status === 'fulfilled') {
+        if (connRes.value.proxy_advisory !== undefined) {
+          commitProxyAdvisory(connRes.value.proxy_advisory);
+        }
         setConnections(sanitizeConnectionsSnapshot(connRes.value));
         anySucceeded = true;
       }
@@ -261,7 +312,7 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
         }
       }
     },
-    [commitRankings, commitSubscriptions],
+    [commitProxyAdvisory, commitRankings, commitSubscriptions],
   );
 
   const scheduleStatusPoll = useCallback(() => {
@@ -495,6 +546,28 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     [commitRankings],
   );
 
+  const recheckProxy = useCallback(async () => {
+    if (recheckingProxyRef.current) return;
+    recheckingProxyRef.current = true;
+    setRecheckingProxyAdvisory(true);
+    setProxyAdvisoryErrorCode(null);
+
+    try {
+      const res = await recheckProxyAdvisory();
+      if (!mountedRef.current) return;
+      const candidate = res.proxy_advisory ?? res;
+      commitProxyAdvisory(candidate);
+    } catch {
+      if (!mountedRef.current) return;
+      setProxyAdvisoryErrorCode('proxy_recheck_failed');
+    } finally {
+      recheckingProxyRef.current = false;
+      if (mountedRef.current) {
+        setRecheckingProxyAdvisory(false);
+      }
+    }
+  }, [commitProxyAdvisory]);
+
   const dismissRefreshNotice = useCallback(() => {
     setRefreshErrorCode(null);
     setRefreshCompletedAt(null);
@@ -503,6 +576,10 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
   const dismissCooldownNotice = useCallback(() => {
     setCooldownErrorCode(null);
     setCooldownClearFeedback(null);
+  }, []);
+
+  const dismissProxyAdvisoryNotice = useCallback(() => {
+    setProxyAdvisoryErrorCode(null);
   }, []);
 
   // Initial mount load
@@ -547,13 +624,30 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
       })();
     });
 
+    const unsubProxy = ws.on(MessageType.DATA_PROXY_ADVISORY_UPDATED, (msg) => {
+      const payload = (msg.data ?? msg) as Record<string, unknown>;
+      const candidate = payload.proxy_advisory ?? payload;
+      if (!commitProxyAdvisory(candidate)) {
+        void fetchAllSnapshots(false);
+      }
+    });
+
     return () => {
       unsubRankings();
       unsubSubs();
+      unsubProxy();
     };
-  }, [commitRankings, commitSubscriptions, fetchAllSnapshots, stopPolling]);
+  }, [commitProxyAdvisory, commitRankings, commitSubscriptions, fetchAllSnapshots, stopPolling]);
 
   const routingLamp = useMemo(() => projectModelRoutingLamp(rankings), [rankings]);
+  const proxyAdvisory = useMemo(
+    () => projectProxyPathAdvisory(proxyAdvisoryRaw),
+    [proxyAdvisoryRaw],
+  );
+  const proxyAdvisoryShowBadge = useMemo(
+    () => shouldShowSettingsProxyBadge(proxyAdvisory),
+    [proxyAdvisory],
+  );
 
   const disabledHarnesses = useMemo(() => {
     if (routingLamp?.disabled_harnesses && routingLamp.disabled_harnesses.length > 0) {
@@ -650,16 +744,20 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     refreshing,
     probingHarnesses,
     clearingSignalKeys,
+    recheckingProxyAdvisory,
     initialLoadErrorCode,
     refreshErrorCode,
     cooldownErrorCode,
     cooldownClearFeedback,
+    proxyAdvisoryErrorCode,
     harnessErrorCodes,
     refreshCompletedAt,
     refreshStatus,
     subscriptions,
     rankings,
     routingLamp,
+    proxyAdvisory,
+    proxyAdvisoryShowBadge,
     disabledHarnesses,
     connections,
     readyItems: partitioned.readyItems,
@@ -675,7 +773,9 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     triggerFullRefresh,
     retryHarnessProbe,
     clearQuotaSignals,
+    recheckProxy,
     dismissRefreshNotice,
     dismissCooldownNotice,
+    dismissProxyAdvisoryNotice,
   };
 }

@@ -250,29 +250,47 @@ def _extract_tool_decision_cards(
             turn_start = idx + 1
             break
 
+    from frago.decision_inbox.card_parser import extract_tool_decision_card_if_valid
+
+    tool_uses: dict[str, tuple[str, Any]] = {}
     cards: list[dict[str, Any]] = []
     for rec in records[turn_start:last_assistant_idx]:
-        if rec.get("isSidechain", False) or rec.get("type") != "user":
+        if rec.get("isSidechain", False):
             continue
+        rec_type = rec.get("type")
         msg = rec.get("message")
         if not isinstance(msg, dict):
             continue
         content = msg.get("content")
         if not isinstance(content, list):
             continue
+        if rec_type == "assistant":
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                tid = str(block.get("id") or "").strip()
+                tname = str(block.get("name") or "").strip()
+                tinput = block.get("input")
+                if tid:
+                    tool_uses[tid] = (tname, tinput)
+            continue
+        if rec_type != "user":
+            continue
         for block in content:
             if not isinstance(block, dict) or block.get("type") != "tool_result":
                 continue
-            if block.get("is_error") is True:
-                continue
+            is_err = bool(block.get("is_error") is True)
             raw_text = _coerce_tool_result_text(block.get("content"))
-            if not raw_text:
+            if not raw_text or '"frago_ui_component"' not in raw_text:
                 continue
-            if '"frago_ui_component"' not in raw_text and "answer-needed-by-human" not in raw_text:
+            tid = str(block.get("tool_use_id") or "").strip()
+            paired = tool_uses.get(tid) if tid else None
+            if paired is None:
                 continue
-            from frago.decision_inbox.card_parser import extract_decision_card_detail
-
-            detail = extract_decision_card_detail(raw_text)
+            tname, tinput = paired
+            detail = extract_tool_decision_card_if_valid(
+                tname, tinput, raw_text, is_error=is_err
+            )
             if detail is not None:
                 cards.append(detail)
     return cards
