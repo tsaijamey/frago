@@ -2383,3 +2383,189 @@ def test_agy_resume_retries_only_if_transcript_did_not_advance(
     else:
         assert calls == [sid, sid]
         assert rc == 0 and out == "retried" and not err
+
+
+# ---------------------------------------------------------------------------
+# Issue #183（落盘零明文）与 #186 缺陷 2（is_agy 遇 PermissionError 零重试快败）
+# ---------------------------------------------------------------------------
+
+
+def test_save_dispatch_job_redacts_env_list_and_error_but_keeps_memory_plaintext(
+    isolated_frago_env: Path,
+) -> None:
+    """#183：env_list 与失败详情落盘前 100% 脱敏，内存里的真值保持不动。"""
+    secret_env = [
+        "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx1234567890",
+        "FEISHU_APP_SECRET=abc123def456ghi789jkl012mno345",
+        "ANTHROPIC_AUTH_TOKEN=sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        "FRAGO_AGENT_ROLE=worker",
+    ]
+    job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-redact-001",
+        kind="worker",
+        mode="new",
+        caller_session_id="caller-redact",
+        caller_employee_id=None,
+        caller_cwd="/tmp",
+        target_session_id="worker-redact-sid",
+        target_name="worker-redact-sid",
+        employee_id=None,
+        agent="agy",
+        cwd="/tmp",
+        prompt="做点事",
+        task_summary="做点事",
+        status="failed",
+        env_list=list(secret_env),
+        error="启动失败：ANTHROPIC_API_KEY=sk-ant-api03-YYYYYYYYYYYYYYYYYYYYYYYYYYYY",
+    )
+
+    path = async_dispatch.save_dispatch_job(job)
+    raw = path.read_text(encoding="utf-8")
+
+    for secret in (
+        "sk-proj-abcdefghijklmnopqrstuvwx1234567890",
+        "abc123def456ghi789jkl012mno345",
+        "sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        "sk-ant-api03-YYYYYYYYYYYYYYYYYYYYYYYYYYYY",
+    ):
+        assert secret not in raw, f"落盘 JSON 出现明文凭据：{secret[:16]}…"
+    assert "OPENAI_API_KEY=[REDACTED:" in raw
+    assert "FEISHU_APP_SECRET=[REDACTED:" in raw
+    assert "ANTHROPIC_API_KEY=[REDACTED:" in raw
+    # 普通变量不受牵连
+    assert "FRAGO_AGENT_ROLE=worker" in raw
+    # 内存里的任务单不被清洗：同机执行仍拿得到真值
+    assert job.env_list == secret_env
+
+
+def test_env_handoff_restores_redacted_secret_and_never_fabricates_missing(
+    isolated_frago_env: Path,
+) -> None:
+    """#183：落盘占位靠内存交接还原真值；交接缺失时保持占位原样，绝不伪造凭据。"""
+    job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-handoff-001",
+        kind="worker",
+        mode="new",
+        caller_session_id="caller-handoff",
+        caller_employee_id=None,
+        caller_cwd="/tmp",
+        target_session_id="worker-handoff-sid",
+        target_name="worker-handoff-sid",
+        employee_id=None,
+        agent="agy",
+        cwd="/tmp",
+        prompt="do",
+        task_summary="do",
+        env_list=[
+            "OPENAI_API_KEY=[REDACTED:secret_assignment]",
+            "FRAGO_AGENT_ROLE=worker",
+        ],
+    )
+    async_dispatch.register_dispatch_env_handoff(
+        job.job_id,
+        ["OPENAI_API_KEY=sk-proj-realsecretvalue1234567890", "FRAGO_AGENT_ROLE=worker"],
+    )
+    assert async_dispatch.hydrate_dispatch_job_env(job) == 1
+    assert job.env_list == [
+        "OPENAI_API_KEY=sk-proj-realsecretvalue1234567890",
+        "FRAGO_AGENT_ROLE=worker",
+    ]
+    # 交接槽是一次性的：再还原一次已经没有可用的真值
+    assert async_dispatch.hydrate_dispatch_job_env(job) == 0
+
+    orphan = async_dispatch.AsyncDispatchJob(
+        job_id="disp-handoff-orphan",
+        kind="worker",
+        mode="new",
+        caller_session_id="caller-handoff",
+        caller_employee_id=None,
+        caller_cwd="/tmp",
+        target_session_id="worker-handoff-sid-2",
+        target_name="worker-handoff-sid-2",
+        employee_id=None,
+        agent="agy",
+        cwd="/tmp",
+        prompt="do",
+        task_summary="do",
+        env_list=["OPENAI_API_KEY=[REDACTED:secret_assignment]"],
+    )
+    assert async_dispatch.hydrate_dispatch_job_env(orphan) == 0
+    assert orphan.env_list == ["OPENAI_API_KEY=[REDACTED:secret_assignment]"]
+
+
+def test_detached_watcher_log_stream_never_writes_plaintext_credentials() -> None:
+    """#183：离线 watcher 日志流对高置信凭据零明文。"""
+    import io
+
+    buf = io.StringIO()
+    stream = async_dispatch._RedactingLogStream(buf)
+    stream.write(
+        "Traceback (most recent call last): ANTHROPIC_API_KEY=sk-ant-api03-WWWWWWWWWWWWWWWWWWWWWWWWWW\n"
+    )
+    stream.write("FEISHU_APP_SECRET=qwertyuiopasdfghjklzxcvbnm123456\n")
+
+    logged = buf.getvalue()
+    assert "sk-ant-api03-WWWWWWWWWWWWWWWWWWWWWWWWWW" not in logged
+    assert "qwertyuiopasdfghjklzxcvbnm123456" not in logged
+    assert "[REDACTED:" in logged
+
+
+@pytest.mark.parametrize("kind", ["worker", "employee", "clone"])
+def test_is_agy_permission_error_fails_fast_without_retry(
+    kind: str,
+    isolated_frago_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#186 缺陷 2：is_agy=True 遇确定性 PermissionError 必须零重试并原样透传。"""
+    from frago.session import service as session_service_mod
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    store = SessionOntologyStore(
+        isolated_frago_env / "session-ontology-store.json",
+        legacy_ledger_path=isolated_frago_env / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+    monkeypatch.setattr(async_dispatch, "current_next_seq", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(session_origin, "record_relation", lambda *_a, **_kw: None)
+
+    sid = f"{kind}-perm-sid"
+    svc.start_turn(sid, agent_kernel_id="agy", origin="worker")
+    job = async_dispatch.AsyncDispatchJob(
+        job_id=f"disp-perm-{kind}",
+        kind=kind,
+        mode="new",
+        caller_session_id="caller-perm",
+        caller_employee_id=None,
+        caller_cwd="/tmp",
+        target_session_id=sid,
+        target_name=sid,
+        employee_id="frago-developer",
+        agent="agy",
+        cwd="/tmp",
+        prompt="do work",
+        task_summary="do work",
+        status="running",
+    )
+
+    calls: list[int] = []
+
+    def _deny(*_a: Any, **_kw: Any) -> Any:
+        calls.append(1)
+        raise PermissionError("会话归属锁定：拒绝续接员工会话")
+
+    if kind == "worker":
+        monkeypatch.setattr(agent_cli, "_run_worker_turn_sync", _deny)
+        executor = async_dispatch._execute_worker_job
+    else:
+        monkeypatch.setattr(emp_cli, "_run_agent_turn_for_employee", _deny)
+        executor = (
+            async_dispatch._execute_clone_job
+            if kind == "clone"
+            else async_dispatch._execute_employee_job
+        )
+
+    with pytest.raises(PermissionError):
+        executor(job)
+    assert len(calls) == 1, f"{kind} 路径遇 PermissionError 必须零重试"
