@@ -1801,6 +1801,9 @@
           "unclassified",
           "external_client"
         ],
+        "cross_slot_override_allowed_tiers": [
+          "owner_internal"
+        ],
         "reply_scope_enum": [
           "in_session",
           "cross_context"
@@ -1829,6 +1832,8 @@
           "tenant_trust_tier": "FRAGO_TENANT_TRUST_TIER"
         },
         "current_code_locations": [
+          "src/frago/ontology/runtime.py#CHANNEL_TENANT_TRUST_TIERS",
+          "src/frago/channels/doc_cli_service.py",
           "src/frago/init/models.py#TaskIngestionChannel",
           "src/frago/server/services/routing/channel_route_resolver.py",
           "src/frago/channel_outbound_guard.py",
@@ -1836,7 +1841,7 @@
           "src/frago/server/services/channel_reply_service.py",
           "src/frago/recipes/runner.py"
         ],
-        "description": "依附于 CommunicationChannel（+R）的反刚性租户信任分级质量态（~R，通过 exhibits_state 挂载；与 PM-RELEASE-20261230-FEISHU-WORKSPACE-TODO-P1-1 及 PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1 同口径）：缺省或非法值一律按 Fail-Closed 归入 unclassified；external_client 与 unclassified（以及绑定 external_client 受众员工的最严交集）物理锁定为「仅允许回复当前来源会话（in_session）」，在 frago reply（新旧签名）、POST /api/channels/reply 与直调发信配方（feishu_send_message 等）双入口同时封堵跨通道/跨会话/跨 secret_profile 发信，多机器人配置下彻底禁止静默回落无前缀默认槽位，子 Worker 单向收紧继承锁定态不可提权。"
+        "description": "依附于 CommunicationChannel（+R）的反刚性租户信任分级质量态（~R，通过 exhibits_state 挂载；与 PM-RELEASE-20261230-FEISHU-WORKSPACE-TODO-P1-1 及 PM-RELEASE-20261230-FEISHU-OUTBOUND-UNIFY-1 同口径）：区分未分类（unclassified）、主人自有组织（owner_internal）与外部客户租户（external_client），缺省或非法值一律按 Fail-Closed 归入 unclassified；external_client 与 unclassified（以及绑定 external_client 受众员工的最严交集）物理锁定为「仅允许回复当前来源会话（in_session）」并禁止跨机器人密钥槽位覆写，在 frago reply（新旧签名）、frago channel doc、POST /api/channels/reply 与直调发信配方（feishu_send_message 等）多入口同时封堵跨通道/跨会话/跨 secret_profile 发信，多机器人配置下彻底禁止静默回落无前缀默认槽位，子 Worker 单向收紧继承锁定态不可提权。"
       },
       {
         "class_id": "ServerlessChannelState",
@@ -1983,27 +1988,6 @@
           "src/frago/init/doctor.py"
         ],
         "description": "受管 AgentKernel 在特定本机环境与工作目录下的启动前置就绪质量态（ready / needs_auto_prepare / blocked_human_action / kernel_missing / probe_error），承载 8 项受控前置条件核验快照并直出至 frago doctor 与 /api/init/diagnostics，严禁将环境依赖字段塞入刚性 AgentKernel 或私设旁路状态文件。"
-      },
-      {
-        "class_id": "ChannelTenantTrustTier",
-        "pillar": "5. 边界",
-        "rigidity": "~R",
-        "bearer_type": "CommunicationChannel",
-        "allowed_values": [
-          "unclassified",
-          "owner_internal",
-          "external_client"
-        ],
-        "default_value": "unclassified",
-        "cross_slot_override_allowed_tiers": [
-          "owner_internal"
-        ],
-        "current_code_locations": [
-          "src/frago/ontology/runtime.py#CHANNEL_TENANT_TRUST_TIERS",
-          "src/frago/channels/doc_cli_service.py",
-          "src/frago/init/models.py#TaskIngestionChannel"
-        ],
-        "description": "依附于 CommunicationChannel（+R）的反刚性多企业租户信任级（~R）：区分未分类（unclassified）、主人自有组织（owner_internal）与外部客户租户（external_client）；external_client 与 unclassified 通道物理禁止跨机器人密钥槽位覆写，防止多机器人越权串号。"
       },
       {
         "class_id": "CollaborativeDocItemState",

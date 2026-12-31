@@ -5280,13 +5280,8 @@ def build_diagnose_harness_startup_block_contract(
 
 # ============================================================================
 # Collaborative Decision Cloud Doc & Tenant Trust Governance (v1.10.0)
+# (CHANNEL_TENANT_TRUST_TIERS is defined above in ChannelTenantTrustTier section)
 # ============================================================================
-
-CHANNEL_TENANT_TRUST_TIERS: tuple[str, ...] = (
-    "unclassified",
-    "owner_internal",
-    "external_client",
-)
 
 COLLABORATIVE_DOC_ITEM_STATES: tuple[str, ...] = (
     "pending_human",
