@@ -131,14 +131,14 @@ def test_trust_preserves_other_keys(app_dir):
     data = _settings(app_dir)
     assert data["colorScheme"] == "dark"
     assert data["model"] == "Gemini 3.8 Flash (Medium)"
-    assert data["trustedWorkspaces"] == [os.path.realpath("/tmp/some-project")]
+    assert data["trustedWorkspaces"] == agy_driver._workspace_trust_candidates("/tmp/some-project")
 
 
 def test_trust_is_idempotent(app_dir):
     """已经信过就不再写：值没变就一个字节都不动，不与正在跑的 agy 抢盘。"""
     path = app_dir / "settings.json"
     path.write_text(
-        json.dumps({"trustedWorkspaces": [os.path.realpath("/tmp/some-project")]}),
+        json.dumps({"trustedWorkspaces": agy_driver._workspace_trust_candidates("/tmp/some-project")}),
         encoding="utf-8",
     )
     before = path.read_text(encoding="utf-8")
@@ -170,26 +170,30 @@ def test_trust_gives_up_on_unparsable_settings(app_dir):
 def test_trust_creates_the_file_when_absent(app_dir):
     agy_driver._ensure_workspace_trusted("/tmp/fresh")
 
-    assert _settings(app_dir)["trustedWorkspaces"] == [os.path.realpath("/tmp/fresh")]
+    assert _settings(app_dir)["trustedWorkspaces"] == agy_driver._workspace_trust_candidates("/tmp/fresh")
 
 
-def test_trust_resolves_symlink_to_realpath(app_dir, tmp_path):
-    """经软链传入 cwd 时，trustedWorkspaces MUST 记录解析软链后的真实路径。"""
+def test_trust_records_both_realpath_and_logical_symlink_path(app_dir, tmp_path):
+    """经软链传入 cwd 时，trustedWorkspaces 须同时记录真实路径与逻辑软链路径，且幂等补缺。"""
     real_ws = tmp_path / "real-workspace"
     real_ws.mkdir()
     link_ws = tmp_path / "symlink-workspace"
     link_ws.symlink_to(real_ws)
 
+    expected_real = os.path.realpath(real_ws)
+    expected_logical = os.path.normpath(os.path.abspath(str(link_ws)))
+
+    # 场景 1：仅已有真实路径（旧版写入遗留）时，补齐逻辑软链路径且不重复写真实路径
+    path = app_dir / "settings.json"
+    path.write_text(json.dumps({"trustedWorkspaces": [expected_real]}), encoding="utf-8")
     agy_driver._ensure_workspace_trusted(str(link_ws))
 
-    expected = os.path.realpath(real_ws)
-    assert _settings(app_dir)["trustedWorkspaces"] == [expected]
-    assert str(link_ws) not in _settings(app_dir)["trustedWorkspaces"]
+    assert _settings(app_dir)["trustedWorkspaces"] == [expected_real, expected_logical]
 
-    # 幂等：再次经软链或真实路径调用不再重写文件
-    path = app_dir / "settings.json"
+    # 场景 2：幂等——再次经软链或真实路径调用不再重写文件
     before = path.read_text(encoding="utf-8")
     agy_driver._ensure_workspace_trusted(str(link_ws))
+    agy_driver._ensure_workspace_trusted(str(real_ws))
     assert path.read_text(encoding="utf-8") == before
 
 

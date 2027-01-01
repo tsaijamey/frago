@@ -579,25 +579,45 @@ def _ensure_onboarding_ready() -> list[str]:
     return applied
 
 
+def _workspace_trust_candidates(cwd: str) -> list[str]:
+    """返回 ``cwd`` 需写入 ``trustedWorkspaces`` 的去重路径列表（真实路径 + 逻辑路径）。
+
+    macOS 软链（如 ``/tmp -> /private/tmp``、``/var -> /private/var``）上 ``agy``
+    可能按 ``realpath`` 比对，而 Linux 容器中经 ``tmux -c <软链路径>`` 启动时（如
+    ``/Users/frago -> /home/agy``），``agy 1.6.x`` 按未解软链的逻辑 ``PWD`` 比对
+    ``trustedWorkspaces``。当逻辑路径与真实路径不同时同时登记两者，即可彻底消除跨平台
+    软链目录触发信任弹窗的错位问题；无软链差异时仅返回单一路径。
+    """
+    if not cwd:
+        return []
+    resolved = os.path.realpath(cwd)
+    logical = os.path.normpath(os.path.abspath(cwd))
+    if logical == resolved:
+        return [resolved]
+    return [resolved, logical]
+
+
 def _prepare_config_seed(ctx: LaunchCtx) -> list[str]:
     """Tier B：启动前幂等补齐 agy 目录信任与首次引导标记（先读后判、零覆写、零遥测）。"""
     applied: list[str] = []
     try:
-        resolved = os.path.realpath(ctx.cwd)
+        candidates = _workspace_trust_candidates(ctx.cwd)
         s_data = _load_settings(_settings_path())
-        already_trusted = (
-            isinstance(s_data, dict)
-            and isinstance(s_data.get("trustedWorkspaces"), list)
-            and resolved in s_data["trustedWorkspaces"]
+        before_trusted = (
+            s_data.get("trustedWorkspaces")
+            if isinstance(s_data, dict) and isinstance(s_data.get("trustedWorkspaces"), list)
+            else []
         )
+        already_trusted = bool(candidates) and all(c in before_trusted for c in candidates)
         _ensure_workspace_trusted(ctx.cwd)
-        if not already_trusted:
+        if not already_trusted and candidates:
             after = _load_settings(_settings_path())
-            if (
-                isinstance(after, dict)
-                and isinstance(after.get("trustedWorkspaces"), list)
-                and resolved in after["trustedWorkspaces"]
-            ):
+            after_trusted = (
+                after.get("trustedWorkspaces")
+                if isinstance(after, dict) and isinstance(after.get("trustedWorkspaces"), list)
+                else []
+            )
+            if all(c in after_trusted for c in candidates):
                 applied.append("seed_agy_workspace_trust")
     except Exception:
         logger.warning("agy Tier B workspace trust seed failed", exc_info=True)
@@ -610,14 +630,14 @@ def _probe_readiness(ctx: LaunchCtx) -> dict[str, Any]:
     located = _locate()
     installed = bool(located)
 
-    resolved_cwd = os.path.realpath(ctx.cwd) if ctx.cwd else ""
+    candidates = _workspace_trust_candidates(ctx.cwd) if ctx.cwd else []
     s_data = _load_settings(_settings_path())
     trusted_list = (
         s_data.get("trustedWorkspaces")
         if isinstance(s_data, dict) and isinstance(s_data.get("trustedWorkspaces"), list)
         else []
     )
-    ws_trusted = bool(resolved_cwd) and resolved_cwd in trusted_list
+    ws_trusted = bool(candidates) and all(c in trusted_list for c in candidates)
     has_color = bool(
         isinstance(s_data, dict)
         and isinstance(s_data.get("colorScheme"), str)
@@ -778,9 +798,10 @@ def _ensure_workspace_trusted(cwd: str) -> None:
       把 agent 启动整个打死。走临时文件 + ``os.replace`` 原子替换收窄窗口。
     """
     try:
-        # 解析软链（macOS 上 /var -> /private/var、/tmp -> /private/tmp）：agy 内部按
-        # 真实路径比对 trustedWorkspaces，写未解软链的路径会让信任菜单照常弹出。
-        resolved = os.path.realpath(cwd)
+        # 软链目录同时登记 realpath 与逻辑 abspath，避免 macOS 与 Linux 容器下 agy 比对口径差异触发信任弹窗。
+        candidates = _workspace_trust_candidates(cwd)
+        if not candidates:
+            return
         path = _settings_path()
         data = _load_settings(path)
         if data is None:
@@ -791,14 +812,15 @@ def _ensure_workspace_trusted(cwd: str) -> None:
         trusted = data.get("trustedWorkspaces")
         if not isinstance(trusted, list):
             trusted = []
-        if resolved in trusted:
+        missing = [c for c in candidates if c not in trusted]
+        if not missing:
             return
-        data["trustedWorkspaces"] = [*trusted, resolved]
+        data["trustedWorkspaces"] = [*trusted, *missing]
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(path))
-        logger.debug("pre-trusted %s for agy", resolved)
+        logger.debug("pre-trusted %s for agy", missing)
     except Exception:  # 信任写入尽力而为，NEVER 让它把 launch 打死
         logger.warning("could not pre-trust workspace %r for agy", cwd, exc_info=True)
 

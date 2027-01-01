@@ -217,6 +217,54 @@ class TestDecisionD1AgyOnboardingSeed:
         assert s_path.read_bytes() == s_bytes_1
         assert onboarding_path.read_bytes() == o_bytes_1
 
+    def test_symlink_workspace_seeds_missing_logical_path_for_readiness(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app_dir = tmp_path / "antigravity-cli"
+        app_dir.mkdir(parents=True)
+        real_ws = tmp_path / "real-ws"
+        real_ws.mkdir()
+        link_ws = tmp_path / "link-ws"
+        link_ws.symlink_to(real_ws)
+        monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(app_dir))
+        monkeypatch.setattr(agy_driver, "_locate", lambda: "/usr/local/bin/agy")
+
+        real_path = os.path.realpath(real_ws)
+        logical_path = os.path.normpath(os.path.abspath(str(link_ws)))
+
+        # 模拟仅写入 realpath 的旧态：probe 必须识别缺口，prepare 补齐逻辑软链路径
+        (app_dir / "settings.json").write_text(
+            json.dumps({"colorScheme": "dark", "trustedWorkspaces": [real_path]}),
+            encoding="utf-8",
+        )
+        (app_dir / "cache").mkdir(parents=True)
+        (app_dir / "cache" / "onboarding.json").write_text(
+            json.dumps({"onboardingComplete": True}),
+            encoding="utf-8",
+        )
+
+        before = prepare_kernel_startup_readiness(
+            agent_kernel_id="agy",
+            cwd=str(link_ws),
+            delivery_surface="external_channel",
+            allow_config_seed=False,
+            policy_version=KERNEL_STARTUP_POLICY_VERSION,
+        )
+        assert before["status"] == "needs_auto_prepare"
+        assert "seed_agy_workspace_trust" in before["auto_prepare_actions"]
+
+        after = prepare_kernel_startup_readiness(
+            agent_kernel_id="agy",
+            cwd=str(link_ws),
+            delivery_surface="external_channel",
+            allow_config_seed=True,
+            policy_version=KERNEL_STARTUP_POLICY_VERSION,
+        )
+        assert after["status"] == "ready"
+        settings = json.loads((app_dir / "settings.json").read_text(encoding="utf-8"))
+        assert real_path in settings["trustedWorkspaces"]
+        assert logical_path in settings["trustedWorkspaces"]
+
     def test_preserves_existing_color_scheme_model_and_never_clobbers_corrupt_files(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
