@@ -1452,7 +1452,7 @@ class TestReal4CliDefects345:
         assert agy_drv.needs_input_signal.matches(self.AGY_166_NOT_SIGNED_IN_PANE) is True
         assert agy_drv.ready_signal.matches(self.AGY_166_NOT_SIGNED_IN_PANE) is False
 
-        # open() ≤ 5s 秒级拦截并清理 tmux
+        # open() 尊重 5s OAuth 刷新宽限窗，随后在 5s+ 秒级拦截并清理 tmux（绝不空等满 30s）
         clock = _VirtualClock()
         fake = _FakeTmuxRunner([self.AGY_166_NOT_SIGNED_IN_PANE])
         sess = TmuxAgentSession(
@@ -1469,7 +1469,7 @@ class TestReal4CliDefects345:
 
         assert exc_info.value.reason_code == "startup_auth_required"
         assert exc_info.value.blocker_name == "agy-auth-wall"
-        assert clock.now <= 5.0
+        assert agy_driver.AGY_AUTH_WALL_GRACE_S <= clock.now <= 6.0
         assert fake.killed is True
         assert sess.status == "dead"
 
@@ -1977,3 +1977,189 @@ class TestReal4CliDefects345:
             assert "Not logged in" not in notices[0]
 
         asyncio.run(_check_feishu())
+
+
+class TestAgyAuthWallRefreshGraceWindow:
+    """D1-A-①：agy 冷启动 OAuth 令牌刷新瞬时未登录闪屏 5s 宽限窗正反例与边界回归。"""
+
+    AGY_AUTH_FLASH_PANE = TestReal4CliDefects345.AGY_166_NOT_SIGNED_IN_PANE
+    AGY_READY_PANE = (
+        "  agy v1.6.6\n"
+        "> \n"
+        "────────────────────────\n"
+        "? for shortcuts\n"
+    )
+
+    def test_startup_blocker_rule_is_triggered_dual_threshold(self) -> None:
+        from frago.agent_driver.driver import StartupBlockerRule
+
+        immediate = StartupBlockerRule(
+            name="immediate",
+            reason_code="startup_onboarding_required",
+            pattern="wizard",
+            streak_required=2,
+        )
+        assert immediate.min_duration_s == 0.0
+        assert immediate.is_triggered(streak=1, elapsed_s=0.0) is False
+        assert immediate.is_triggered(streak=2, elapsed_s=0.0) is True
+
+        graced = StartupBlockerRule(
+            name="graced-auth",
+            reason_code="startup_auth_required",
+            pattern="not signed in",
+            streak_required=2,
+            min_duration_s=5.0,
+        )
+        # 单拍即使超时仍需 >= streak_required 防单帧抖动；连拍未满 5s 亦不触发
+        assert graced.is_triggered(streak=1, elapsed_s=6.0) is False
+        assert graced.is_triggered(streak=16, elapsed_s=4.8) is False
+        # 浮点累计边界（如 50 * 0.1 == 4.999999999999998）仍精准触发
+        assert graced.is_triggered(streak=2, elapsed_s=sum([0.1] * 50)) is True
+        assert graced.is_triggered(streak=18, elapsed_s=5.1) is True
+
+        # 验证 agy 仅对 agy-auth-wall 启用 5s 宽限窗，其余确定性阻断仍保持亚秒 fail-fast
+        spec = load_driver("agy").facets.startup_readiness.spec
+        assert spec is not None
+        by_name = {r.name: r for r in spec.startup_blocker_rules}
+        assert by_name["agy-auth-wall"].min_duration_s == agy_driver.AGY_AUTH_WALL_GRACE_S
+        assert by_name["agy-auth-wall"].streak_required == 2
+        assert by_name["agy-onboarding-wizard"].min_duration_s == 0.0
+        assert by_name["agy-workspace-trust"].min_duration_s == 0.0
+
+    @pytest.mark.parametrize(
+        ("poll_interval_s", "flash_polls"),
+        [
+            (0.3, 4),   # 约 1.2s 后台 OAuth 刷新恢复
+            (0.3, 10),  # 约 3.0s 弱网 OAuth 刷新恢复
+            (0.5, 6),   # 约 3.0s，不同 poll_interval_s 下同样不误杀
+        ],
+    )
+    def test_open_tolerates_transient_auth_flash_and_recovers_to_ready(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        poll_interval_s: float,
+        flash_polls: int,
+    ) -> None:
+        monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path / "agy"))
+        clock = _VirtualClock()
+        panes = [self.AGY_AUTH_FLASH_PANE] * flash_polls + [self.AGY_READY_PANE]
+        fake = _FakeTmuxRunner(panes)
+        sess = TmuxAgentSession(
+            f"agy-oauth-recover-{poll_interval_s}-{flash_polls}",
+            load_driver("agy"),
+            cwd=str(tmp_path),
+            runner=fake,
+            clock=clock,
+            sleep=clock.sleep,
+            poll_interval_s=poll_interval_s,
+        )
+        sess.open(ready_timeout_s=30.0)
+        assert sess.status == "ready"
+        assert fake.killed is False
+        assert 1.0 <= clock.now <= 3.5
+
+    @pytest.mark.parametrize("poll_interval_s", [0.1, 0.3, 0.5])
+    def test_open_fails_with_startup_auth_required_after_5s_grace_regardless_of_poll_interval(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        poll_interval_s: float,
+    ) -> None:
+        monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path / "agy"))
+        clock = _VirtualClock()
+        fake = _FakeTmuxRunner([self.AGY_AUTH_FLASH_PANE])
+        sess = TmuxAgentSession(
+            f"agy-auth-persist-{poll_interval_s}",
+            load_driver("agy"),
+            cwd=str(tmp_path),
+            runner=fake,
+            clock=clock,
+            sleep=clock.sleep,
+            poll_interval_s=poll_interval_s,
+        )
+        with pytest.raises(TmuxStartupError) as exc_info:
+            sess.open(ready_timeout_s=30.0)
+
+        assert exc_info.value.reason_code == "startup_auth_required"
+        assert exc_info.value.blocker_name == "agy-auth-wall"
+        assert agy_driver.AGY_AUTH_WALL_GRACE_S - 1e-6 <= clock.now <= 5.5
+        assert fake.killed is True
+        assert sess.status == "dead"
+
+    def test_open_with_initial_prompt_tolerates_transient_auth_flash_then_advances(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """冷启动直传恢复路径：短暂闪屏 2.4s 后 OAuth 刷新并推进转录，绝不误杀。"""
+        monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path / "agy"))
+        agy_drv = load_driver("agy")
+        assert agy_drv.cold_start_spec is not None
+
+        clock = _VirtualClock()
+        fake = _FakeTmuxRunner([self.AGY_AUTH_FLASH_PANE] * 8 + [self.AGY_READY_PANE])
+        monkeypatch.setattr(agy_driver.agy_store, "conversation_exists", lambda _sid: True)
+        sess = TmuxAgentSession(
+            "agy-cold-flash-recover",
+            agy_drv,
+            cwd=str(tmp_path),
+            native_session_id=True,
+            runner=fake,
+            clock=clock,
+            sleep=clock.sleep,
+            poll_interval_s=0.3,
+        )
+        monkeypatch.setattr(sess, "_pane_dead_status", lambda: (False, None))
+        monkeypatch.setattr(
+            sess,
+            "_read_cold_start_baseline",
+            lambda _spec: 10 if clock.now < 2.4 else 42,
+        )
+
+        _marker, pane = sess.open_with_initial_prompt(
+            "resume ping",
+            require_existing_session=True,
+        )
+        assert sess.status == "ready"
+        assert fake.killed is False
+        assert 2.0 <= clock.now <= 3.0
+        assert "? for shortcuts" in pane
+
+    def test_open_with_initial_prompt_fails_startup_auth_required_after_5s_grace(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """冷启动直传恢复路径：持续停留登录屏 5s+ 且转录零推进，早于 15s 确认窗精准收口。"""
+        monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path / "agy"))
+        agy_drv = load_driver("agy")
+        assert agy_drv.cold_start_spec is not None
+
+        clock = _VirtualClock()
+        fake = _FakeTmuxRunner([self.AGY_AUTH_FLASH_PANE])
+        monkeypatch.setattr(agy_driver.agy_store, "conversation_exists", lambda _sid: True)
+        sess = TmuxAgentSession(
+            "agy-cold-auth-persist",
+            agy_drv,
+            cwd=str(tmp_path),
+            native_session_id=True,
+            runner=fake,
+            clock=clock,
+            sleep=clock.sleep,
+            poll_interval_s=0.3,
+        )
+        monkeypatch.setattr(sess, "_pane_dead_status", lambda: (False, None))
+        monkeypatch.setattr(sess, "_read_cold_start_baseline", lambda _spec: 10)
+
+        with pytest.raises(TmuxSendError) as exc_info:
+            sess.open_with_initial_prompt(
+                "resume ping",
+                require_existing_session=True,
+            )
+
+        assert exc_info.value.error_kind == "startup_auth_or_trust_blocked"
+        assert exc_info.value.reason_code == "startup_auth_required"
+        assert agy_driver.AGY_AUTH_WALL_GRACE_S - 1e-6 <= clock.now <= 6.0
+        assert fake.killed is True
+        assert sess.status == "dead"

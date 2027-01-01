@@ -699,6 +699,11 @@ def _probe_readiness(ctx: LaunchCtx) -> dict[str, Any]:
     }
 
 
+# Google OAuth access token 每小时到期；临期或过期冷启动时 agy TUI 会短暂闪出未登录菜单屏，
+# 同时后台异步用 refresh_token 换新令牌（正常约 0.5s，弱网下可能达 1–3s）。为 agy-auth-wall
+# 设置 5s 持续宽限窗：既放行后台刷新后自然切入就绪态，又保证真未登录在 5s+ 后立即收口清理。
+AGY_AUTH_WALL_GRACE_S: float = 5.0
+
 _AGY_STARTUP_READINESS_SPEC = StartupReadinessSpec(
     probe_readiness=_probe_readiness,
     prepare_env_and_flags=None,
@@ -747,6 +752,7 @@ _AGY_STARTUP_READINESS_SPEC = StartupReadinessSpec(
             ),
             streak_required=2,
             remediation_hint="请先完成 agy 登录或检查连接凭据后重试。",
+            min_duration_s=AGY_AUTH_WALL_GRACE_S,
         ),
     ),
 )

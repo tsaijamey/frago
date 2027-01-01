@@ -158,13 +158,20 @@ class PreReadyModalHandler:
 
 @dataclass(frozen=True)
 class StartupBlockerRule:
-    """Tier D 启动期真实阻断秒级 fail-fast 规则（连续命中 streak_required 拍即中断）。"""
+    """Tier D 启动期真实阻断秒级 fail-fast 规则。
+
+    默认连续命中 ``streak_required`` 拍即中断；若同时声明 ``min_duration_s > 0``
+    （例如 ``agy`` 启动期后台异步刷新过期 OAuth 令牌时可能短暂闪出登录菜单），
+    则须同时满足「连续命中满 ``streak_required`` 拍」且「同一阻断持续停留满
+    ``min_duration_s`` 秒」才触发中断，避免与 ``poll_interval_s`` 耦合误杀瞬时自愈屏面。
+    """
 
     name: str
     reason_code: str
     pattern: str
     streak_required: int = 2
     remediation_hint: str | None = None
+    min_duration_s: float = 0.0
 
     @property
     def regex(self) -> re.Pattern[str]:
@@ -174,6 +181,15 @@ class StartupBlockerRule:
         if not text:
             return False
         return self.regex.search(text) is not None
+
+    def is_triggered(self, *, streak: int, elapsed_s: float) -> bool:
+        """判断是否已同时满足连续命中拍数与持续宽限时间窗双门限。"""
+        if streak < max(1, int(self.streak_required)):
+            return False
+        required_duration = max(0.0, float(self.min_duration_s))
+        if required_duration <= 0.0:
+            return True
+        return elapsed_s + 1e-9 >= required_duration
 
 
 @dataclass(frozen=True)

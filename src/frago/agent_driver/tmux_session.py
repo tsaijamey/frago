@@ -1261,6 +1261,7 @@ class TmuxAgentSession:
         modal_attempts: dict[str, int] = {}
         active_blocker: str | None = None
         blocker_streak = 0
+        blocker_first_seen_at: float | None = None
 
         deadline = (
             None
@@ -1279,6 +1280,7 @@ class TmuxAgentSession:
                     break
 
                 plain_pane = _ESCAPES.sub("", pane) if pane else ""
+                now: float | None = None
 
                 # Tier C：就绪前良性弹窗单键兜底（受单次启动最大触发次数上限约束）
                 handled_modal = False
@@ -1293,10 +1295,11 @@ class TmuxAgentSession:
                                 handler.action(self)
                             active_blocker = None
                             blocker_streak = 0
+                            blocker_first_seen_at = None
                             handled_modal = True
                             break
 
-                # Tier D：启动期真实阻断秒级 fail-fast（连续命中 streak_required 拍即中断）
+                # Tier D：启动期真实阻断秒级 fail-fast（同时满足 streak_required 与 min_duration_s）
                 if not handled_modal and plain_pane and blocker_rules:
                     busy_now = False
                     if self.driver.is_busy is not None:
@@ -1309,12 +1312,26 @@ class TmuxAgentSession:
                                 matched_rule = rule
                                 break
                     if matched_rule is not None:
+                        required_duration_s = max(0.0, float(matched_rule.min_duration_s))
+                        if required_duration_s > 0.0 and now is None:
+                            now = self._clock()
                         if active_blocker == matched_rule.name:
                             blocker_streak += 1
+                            if required_duration_s > 0.0 and blocker_first_seen_at is None:
+                                blocker_first_seen_at = now
                         else:
                             active_blocker = matched_rule.name
                             blocker_streak = 1
-                        if blocker_streak >= max(1, int(matched_rule.streak_required)):
+                            blocker_first_seen_at = now if required_duration_s > 0.0 else None
+                        elapsed_blocked_s = (
+                            (now - blocker_first_seen_at)
+                            if (now is not None and blocker_first_seen_at is not None)
+                            else 0.0
+                        )
+                        if matched_rule.is_triggered(
+                            streak=blocker_streak,
+                            elapsed_s=elapsed_blocked_s,
+                        ):
                             self._fail_startup(
                                 _pane_tail(plain_pane),
                                 reason_code=matched_rule.reason_code,
@@ -1324,9 +1341,13 @@ class TmuxAgentSession:
                     else:
                         active_blocker = None
                         blocker_streak = 0
+                        blocker_first_seen_at = None
 
-                if deadline is not None and self._clock() >= deadline:
-                    break
+                if deadline is not None:
+                    if now is None:
+                        now = self._clock()
+                    if now >= deadline:
+                        break
                 self._sleep(self._poll_interval_s)
         except _SessionVanished as vanished:
             # agent 在就绪前自己退了（崩溃 / 启动失败 / 撞 id），tmux 会话随之消失。
@@ -1567,6 +1588,7 @@ class TmuxAgentSession:
             modal_attempts: dict[str, int] = {}
             active_blocker: str | None = None
             block_streak = 0
+            blocker_first_seen_at: float | None = None
             last_visible_pane = ""
 
             while True:
@@ -1676,6 +1698,7 @@ class TmuxAgentSession:
                                 handler.action(self)
                             active_blocker = None
                             block_streak = 0
+                            blocker_first_seen_at = None
                             handled_modal = True
                             break
 
@@ -1718,15 +1741,26 @@ class TmuxAgentSession:
                     )
                     if active_blocker == blocker_key:
                         block_streak += 1
+                        if blocker_first_seen_at is None:
+                            blocker_first_seen_at = now
                     else:
                         active_blocker = blocker_key
                         block_streak = 1
-                    required_streak = (
-                        max(1, int(matched_blocker.streak_required))
-                        if matched_blocker is not None
-                        else 2
+                        blocker_first_seen_at = now
+                    elapsed_blocked_s = (
+                        (now - blocker_first_seen_at)
+                        if blocker_first_seen_at is not None
+                        else 0.0
                     )
-                    if block_streak >= required_streak:
+                    blocker_triggered = (
+                        matched_blocker.is_triggered(
+                            streak=block_streak,
+                            elapsed_s=elapsed_blocked_s,
+                        )
+                        if matched_blocker is not None
+                        else (block_streak >= 2)
+                    )
+                    if blocker_triggered:
                         with contextlib.suppress(Exception):
                             self.close()
                         self.status = "dead"
@@ -1745,6 +1779,7 @@ class TmuxAgentSession:
                 elif not handled_modal:
                     active_blocker = None
                     block_streak = 0
+                    blocker_first_seen_at = None
 
                 # 驱动级确认窗内钩子（如 OpenCode 四条件唯一单键 Enter 状态机）
                 if not handled_modal and spec.post_launch_poll_hook is not None and pane:
