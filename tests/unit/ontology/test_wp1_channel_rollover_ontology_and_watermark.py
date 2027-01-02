@@ -645,6 +645,118 @@ class TestSqliteSchemaV2MigrationAndBackfill:
         assert len(store2.get_channel_conversation_generations("feishu:cli_bot:oc_agy1")) == 1
         store2.close()
 
+    @pytest.mark.parametrize(
+        ("kernel", "filename", "id_field"),
+        [
+            ("agy", "agy-sessions.json", "agy_conversation_id"),
+            ("codex", "codex-sessions.json", "codex_session_id"),
+            ("opencode", "opencode-sessions.json", "opencode_session_id"),
+        ],
+    )
+    def test_g1_backfill_prefers_live_binding_and_repairs_on_reopen(
+        self, tmp_path: Path, kernel: str, filename: str, id_field: str
+    ) -> None:
+        root = tmp_path / "frago_home"
+        db_path = root / "workbench" / "session-ontology.db"
+        conv_key = "feishu:cli_bot:oc_binding"
+        store = SessionOntologyStore(db_path, bindings_root=root)
+        conn = store._get_conn()
+        with store._write_tx(conn):
+            conn.execute("DELETE FROM store_meta WHERE key = 'backfilled_channel_conversations_v2'")
+            conn.execute("UPDATE store_meta SET value = '1' WHERE key = 'schema_version'")
+            conn.execute(
+                "INSERT INTO sessions(session_id, agent_kernel_id, origin, is_worker, cwd, created_at, extra_json) "
+                "VALUES (?, ?, 'channel', 0, '', 1, ?)",
+                ("old-native", kernel, json.dumps({"conv_key": conv_key})),
+            )
+            conn.execute(
+                "INSERT INTO session_state(session_id, lifecycle_state, updated_at, assistant_steps) "
+                "VALUES ('old-native', 'completed', 1, 11)"
+            )
+        store.close()
+        binding_file = root / filename
+        binding_file.write_text(json.dumps({conv_key: {id_field: "live-native"}}))
+
+        store = SessionOntologyStore(db_path, bindings_root=root)
+        assert store.get_channel_conversation(conv_key)["active_session_id"] == "live-native"
+        gen = store.get_channel_conversation_generations(conv_key)[0]
+        assert (gen["session_id"], gen["agent_kernel"], gen["assistant_steps"]) == (
+            "live-native", kernel, 0,
+        )
+        store.close()
+
+        # A legacy server can rotate the binding after a new CLI wrote the migration marker.
+        binding_file.write_text(json.dumps({conv_key: {id_field: "later-native"}}))
+        store = SessionOntologyStore(db_path, bindings_root=root)
+        assert store.get_channel_conversation(conv_key)["active_session_id"] == "later-native"
+        assert store.get_channel_conversation_generations(conv_key)[0]["session_id"] == "later-native"
+        # Explicit backfill is idempotent but can reconcile a later same-kernel binding.
+        with store._write_tx(store._get_conn()):
+            store._get_conn().execute(
+                "INSERT INTO sessions(session_id, agent_kernel_id, origin, is_worker, cwd, created_at, extra_json) "
+                "VALUES (?, ?, 'channel', 0, '', 2, ?)",
+                ("new-native", kernel, json.dumps({"conv_key": conv_key})),
+            )
+            store._get_conn().execute(
+                "INSERT INTO session_state(session_id, lifecycle_state, updated_at, assistant_steps) "
+                "VALUES ('new-native', 'completed', 2, 7)"
+            )
+        binding_file.write_text(json.dumps({conv_key: {id_field: "new-native"}}))
+        assert store.backfill_channel_conversations() == 0
+        assert store.get_channel_conversation(conv_key)["active_session_id"] == "new-native"
+        gen = store.get_channel_conversation_generations(conv_key)[0]
+        assert (gen["session_id"], gen["assistant_steps"]) == ("new-native", 7)
+        assert store.backfill_channel_conversations() == 0
+        assert store.get_channel_conversation_generations(conv_key)[0] == gen
+
+        # Never rewrite a retired G1 row or override an active G2 slot.
+        row = store.get_channel_conversation(conv_key)
+        row.update(active_generation=2, slot_key=f"{conv_key}#g2", active_session_id="generation-two")
+        assert store.upsert_channel_conversation(row)
+        store.close()
+        binding_file.write_text(json.dumps({conv_key: {id_field: "stale-legacy"}}))
+        store = SessionOntologyStore(db_path, bindings_root=root)
+        assert store.get_channel_conversation(conv_key)["active_session_id"] == "generation-two"
+        assert store.get_channel_conversation_generations(conv_key)[0]["session_id"] == "new-native"
+        store.close()
+
+    def test_g1_reconcile_does_not_switch_kernels_or_rewrite_inflight_handoff(self, tmp_path: Path) -> None:
+        root = tmp_path / "frago_home"
+        db_path = root / "workbench" / "session-ontology.db"
+        root.mkdir()
+        conv_key = "feishu:cli_bot:oc_binding"
+        agy_binding = root / "agy-sessions.json"
+        agy_binding.write_text(json.dumps({conv_key: {"agy_conversation_id": "agy-original"}}))
+        store = SessionOntologyStore(db_path, bindings_root=root)
+        store.schema_version()
+        assert store.get_channel_conversation(conv_key)["active_session_id"] == "agy-original"
+        store.close()
+        (root / "codex-sessions.json").write_text(json.dumps({conv_key: {"codex_session_id": "codex-old"}}))
+        agy_binding.write_text(json.dumps({conv_key: {"agy_conversation_id": "agy-current"}}))
+        store = SessionOntologyStore(db_path, bindings_root=root)
+        row = store.get_channel_conversation(conv_key)
+        assert row["active_session_id"] == "agy-current"
+        assert store.get_channel_conversation_generations(conv_key)[0]["agent_kernel"] == "agy"
+        # Corrupt live JSON may fall back for initial import, never overwrite a valid G1.
+        store.close()
+        session_store_mod.lkg_path_for(agy_binding).write_text(
+            json.dumps({conv_key: {"agy_conversation_id": "agy-original"}})
+        )
+        agy_binding.write_text("not-json")
+        store = SessionOntologyStore(db_path, bindings_root=root)
+        row = store.get_channel_conversation(conv_key)
+        assert row["active_session_id"] == "agy-current"
+        assert store.backfill_channel_conversations() == 0
+        assert store.get_channel_conversation(conv_key)["active_session_id"] == "agy-current"
+        row["state"] = "rolling_over"
+        assert store.upsert_channel_conversation(row)
+        store.close()
+        agy_binding.write_text(json.dumps({conv_key: {"agy_conversation_id": "other-generation"}}))
+        store = SessionOntologyStore(db_path, bindings_root=root)
+        assert store.get_channel_conversation(conv_key)["active_session_id"] == "agy-current"
+        assert store.get_channel_conversation_generations(conv_key)[0]["session_id"] == "agy-current"
+        store.close()
+
     def test_isolation_guard_refuses_host_frago_home_scan(self) -> None:
         host_frago_home = Path(session_store_mod._REAL_HOST_FRAGO_HOME_STR)
         synthetic_non_default = host_frago_home / "workbench" / "isolated-unit-test.db"
