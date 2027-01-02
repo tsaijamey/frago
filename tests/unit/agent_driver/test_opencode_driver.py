@@ -1051,3 +1051,66 @@ def test_opencode_is_terminal_busy_and_submit_busy_guard() -> None:
         driver.submit(_session(fake, "busy-o1"), "next prompt")
     assert _enters(fake) == 0
 
+
+
+def test_permission_allow_includes_webfetch_and_opencode_api() -> None:
+    """Top-3: Keep legacy `webfetch` allow while adding OpenCode v2.7.0 `opencode_api`."""
+    assert opencode_driver._PERMISSION_ALLOW["webfetch"] == "allow"
+    assert opencode_driver._PERMISSION_ALLOW["opencode_api"] == "allow"
+    cfg = opencode_driver._base_config()
+    assert cfg["permission"]["webfetch"] == "allow"
+    assert cfg["permission"]["opencode_api"] == "allow"
+
+
+def test_list_native_models_logs_distinct_diagnostics_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Top-3: Distinguish timeout, non-zero exit (redacted stderr), and empty stdout."""
+    import logging
+    import subprocess
+
+    monkeypatch.setattr(opencode_driver, "find_agent_cli", lambda _n: "/usr/local/bin/opencode")
+    monkeypatch.setattr(
+        opencode_driver,
+        "_read_config",
+        lambda: {"provider": {"openrouter": {"models": {"demo": {"name": "Demo"}}}}},
+    )
+
+    # 1) Non-zero exit with secret-looking stderr -> redacted warning + fallback
+    class _FailProc:
+        returncode = 1
+        stdout = ""
+        stderr = "plugin init failed Bearer sk-secret-token-1234567890"
+
+    monkeypatch.setattr(opencode_driver.subprocess, "run", lambda *_a, **_k: _FailProc())
+    with caplog.at_level(logging.INFO, logger=opencode_driver.logger.name):
+        items = opencode_driver._list_native_models()
+    assert items == [{"id": "openrouter/demo", "label": "Demo (openrouter/demo)"}]
+    assert any("exited with rc=1" in r.message for r in caplog.records)
+    assert not any("sk-secret-token-1234567890" in r.message for r in caplog.records)
+
+    # 2) TimeoutExpired -> timeout warning + fallback
+    caplog.clear()
+
+    def _raise_timeout(*_a, **_k):
+        raise subprocess.TimeoutExpired(cmd=["opencode", "models"], timeout=5)
+
+    monkeypatch.setattr(opencode_driver.subprocess, "run", _raise_timeout)
+    with caplog.at_level(logging.INFO, logger=opencode_driver.logger.name):
+        items2 = opencode_driver._list_native_models()
+    assert items2 == [{"id": "openrouter/demo", "label": "Demo (openrouter/demo)"}]
+    assert any("timed out" in r.message for r in caplog.records)
+
+    # 3) Empty stdout -> empty stdout info + fallback
+    caplog.clear()
+
+    class _EmptyProc:
+        returncode = 0
+        stdout = "   \n"
+        stderr = ""
+
+    monkeypatch.setattr(opencode_driver.subprocess, "run", lambda *_a, **_k: _EmptyProc())
+    with caplog.at_level(logging.INFO, logger=opencode_driver.logger.name):
+        items3 = opencode_driver._list_native_models()
+    assert items3 == [{"id": "openrouter/demo", "label": "Demo (openrouter/demo)"}]
+    assert any("empty stdout" in r.message for r in caplog.records)

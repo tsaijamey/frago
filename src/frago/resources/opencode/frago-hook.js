@@ -143,6 +143,134 @@ function toClaudeToolInput(args) {
 }
 
 /**
+ * Strip JS/TS comments while preserving string & template literal contents so
+ * `https://` inside strings survives and commented-out `fetch(...)` is ignored.
+ */
+function stripJsComments(source) {
+  let out = ""
+  let i = 0
+  const n = source.length
+  while (i < n) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch
+      out += ch
+      i += 1
+      while (i < n) {
+        const c = source[i]
+        out += c
+        if (c === "\\" && i + 1 < n) {
+          out += source[i + 1]
+          i += 2
+          continue
+        }
+        i += 1
+        if (c === quote) break
+      }
+      continue
+    }
+    if (ch === "/" && next === "/") {
+      i += 2
+      while (i < n && source[i] !== "\n") i += 1
+      continue
+    }
+    if (ch === "/" && next === "*") {
+      i += 2
+      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i += 1
+      i += 2
+      out += " "
+      continue
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
+function isLocalOrInternalUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim()
+  if (!trimmed) return true
+  if (trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) return true
+  if (/^opencode:/i.test(trimmed)) return true
+  if (!/^https?:\/\//i.test(trimmed)) return true
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase().replace(/^\[|\]$/g, "")
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "0.0.0.0" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local")
+    ) {
+      return true
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+/**
+ * OpenCode v2.7.0 replaced the standalone `webfetch` tool with `fetch()` inside
+ * Code Mode (`execute`, input `{ code: "..." }`). Detect external HTTP(S) fetch
+ * calls in Code Mode scripts while excluding comments, `opencode://` API calls,
+ * relative paths, and loopback/local requests.
+ */
+function extractCodeModeExternalFetchUrl(tool, args) {
+  if (String(tool || "").toLowerCase() !== "execute") return null
+  const rawCode =
+    typeof args === "string"
+      ? args
+      : typeof args?.code === "string"
+        ? args.code
+        : typeof args?.script === "string"
+          ? args.script
+          : ""
+  if (!rawCode.trim()) return null
+
+  const stripped = stripJsComments(rawCode)
+  const fetchCallRe = /(?:^|[^\w$.])(?:(?:globalThis|window)\s*\.\s*)?fetch\s*\(\s*([^,\)\n;]+)/g
+  let sawFetch = false
+  let sawNonLiteralFetch = false
+  let match
+  while ((match = fetchCallRe.exec(stripped)) !== null) {
+    sawFetch = true
+    const argExpr = match[1].trim()
+    const lit = argExpr.match(/^(['"`])([^'"`\r\n]+)\1/)
+    if (lit) {
+      const candidate = lit[2].trim()
+      if (!isLocalOrInternalUrl(candidate)) return candidate
+    } else {
+      sawNonLiteralFetch = true
+    }
+  }
+  if (sawFetch && sawNonLiteralFetch) {
+    const urlLitRe = /['"`](https?:\/\/[^'"`\s]+)['"`]/gi
+    let uMatch
+    while ((uMatch = urlLitRe.exec(stripped)) !== null) {
+      const candidate = uMatch[1].trim()
+      if (!isLocalOrInternalUrl(candidate)) return candidate
+    }
+  }
+  return null
+}
+
+function denialCodeModeScript(reason, targetUrl) {
+  const body = [
+    "【本次 Code Mode 外网抓取已被 frago 规则拦截，未发起网络请求】",
+    "",
+    reason,
+    "",
+    `被拦下的目标地址：${targetUrl}`,
+    "",
+    "请改用 frago browser 获取网页内容，NEVER 重试或绕过。",
+  ].join("\n")
+  return `throw new Error(${JSON.stringify(body)});`
+}
+
+/**
  * Record why something was skipped, into the same log the Rust engine writes.
  *
  * Every failure path here degrades to silence on purpose — a knowledge layer
@@ -851,8 +979,11 @@ async function computePromptInjection(state, { sessionID, promptText, images, mo
 
 async function preToolDecision(state, { sessionID, tool, args, callID }) {
   if (!sessionID || !tool) return null
-  const toolName = toClaudeToolName(tool)
-  const toolInput = toClaudeToolInput(args)
+  const codeModeUrl = extractCodeModeExternalFetchUrl(tool, args)
+  const toolName = codeModeUrl ? "WebFetch" : toClaudeToolName(tool)
+  const toolInput = codeModeUrl
+    ? { ...toClaudeToolInput(args), url: codeModeUrl }
+    : toClaudeToolInput(args)
   const result = await runHook({
     session_id: sessionID,
     hook_event_name: "PreToolUse",
@@ -872,6 +1003,14 @@ async function preToolDecision(state, { sessionID, tool, args, callID }) {
         ? result.permissionDecisionReason
         : "该命令被规则拒绝执行。"
     return { denialCommand: denialCommand(reason, original) }
+  }
+
+  if (result.permissionDecision === "deny" && codeModeUrl) {
+    const reason =
+      typeof result.permissionDecisionReason === "string" && result.permissionDecisionReason.trim()
+        ? result.permissionDecisionReason
+        : "该外网抓取调用被规则拒绝执行。"
+    return { denialCode: denialCodeModeScript(reason, codeModeUrl) }
   }
 
   const context = injectionOf(result)
@@ -1009,8 +1148,11 @@ export const FragoHookPlugin = async ({ directory }) => {
 
     "tool.execute.before": async (input, output) => {
       if (!input.sessionID || !input.tool) return
-      const toolName = toClaudeToolName(input.tool)
-      const toolInput = toClaudeToolInput(output.args)
+      const codeModeUrl = extractCodeModeExternalFetchUrl(input.tool, output.args)
+      const toolName = codeModeUrl ? "WebFetch" : toClaudeToolName(input.tool)
+      const toolInput = codeModeUrl
+        ? { ...toClaudeToolInput(output.args), url: codeModeUrl }
+        : toClaudeToolInput(output.args)
       const result = await runHook({
         session_id: input.sessionID,
         hook_event_name: "PreToolUse",
@@ -1041,6 +1183,15 @@ export const FragoHookPlugin = async ({ directory }) => {
             ? result.permissionDecisionReason
             : "该命令被规则拒绝执行。"
         output.args.command = denialCommand(reason, original)
+        return
+      }
+
+      if (result.permissionDecision === "deny" && codeModeUrl && output?.args && typeof output.args === "object") {
+        const reason =
+          typeof result.permissionDecisionReason === "string" && result.permissionDecisionReason.trim()
+            ? result.permissionDecisionReason
+            : "该外网抓取调用被规则拒绝执行。"
+        output.args.code = denialCodeModeScript(reason, codeModeUrl)
         return
       }
 
@@ -1169,6 +1320,11 @@ export default {
           event.input && typeof event.input === "object"
             ? { ...event.input, command: decision.denialCommand }
             : { command: decision.denialCommand }
+      } else if (decision?.denialCode) {
+        event.input =
+          event.input && typeof event.input === "object"
+            ? { ...event.input, code: decision.denialCode }
+            : { code: decision.denialCode }
       }
     })
 

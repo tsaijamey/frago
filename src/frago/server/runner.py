@@ -190,6 +190,7 @@ def run_server(
         "port": port,
         "log_level": log_level,
         "access_log": log_level == "debug",
+        **_resolve_uvicorn_proxy_kwargs(),
     }
     # Pass log_config only when caller supplied one (daemon mode injects a
     # RotatingFileHandler-based dict). Omitting the kwarg lets uvicorn fall back
@@ -257,6 +258,67 @@ def run_server(
         logger.info("Server shutdown complete")
 
 
+def _resolve_uvicorn_proxy_kwargs() -> dict[str, Any]:
+    """Derive uvicorn proxy-header kwargs from ``FRAGO_TRUSTED_PROXIES``.
+
+    Shared by both the primary HTTP server and the optional HTTPS sidecar so
+    uvicorn and ``frago.server.identity`` always agree on which reverse-proxy
+    peers may rewrite client IP / ``X-Forwarded-Proto``.
+
+    Security invariants:
+    - When ``FRAGO_TRUSTED_PROXIES`` is unset or empty, return ``{}`` so uvicorn
+      keeps its safe loopback-only default (NEVER degrades to ``"*"``).
+    - Never changes ``FRAGO_BEHIND_PROXY`` default semantics.
+    - Rejects malformed entries with a warning instead of trusting arbitrary text.
+    """
+    import ipaddress
+
+    from frago.server.identity import trusted_proxies
+
+    raw_entries = trusted_proxies()
+    if not raw_entries:
+        return {}
+
+    valid: list[str] = []
+    invalid: list[str] = []
+    for entry in raw_entries:
+        if any(ch.isspace() for ch in entry):
+            invalid.append(entry)
+            continue
+        if entry == "*":
+            valid.append(entry)
+            continue
+        try:
+            ipaddress.ip_network(entry, strict=False)
+            valid.append(entry)
+        except ValueError:
+            invalid.append(entry)
+
+    if invalid:
+        logger.warning(
+            "SECURITY: ignoring invalid FRAGO_TRUSTED_PROXIES entries: %s",
+            ", ".join(invalid),
+        )
+    if not valid:
+        return {}
+
+    env_forwarded = (os.environ.get("FORWARDED_ALLOW_IPS") or "").strip()
+    if env_forwarded:
+        env_parts = [p.strip() for p in env_forwarded.split(",") if p.strip()]
+        if env_parts != valid:
+            logger.warning(
+                "SECURITY: FORWARDED_ALLOW_IPS (%s) conflicts with FRAGO_TRUSTED_PROXIES (%s); "
+                "using FRAGO_TRUSTED_PROXIES as authoritative source",
+                env_forwarded,
+                ",".join(valid),
+            )
+
+    return {
+        "proxy_headers": True,
+        "forwarded_allow_ips": valid,
+    }
+
+
 def _start_https_sidecar(
     app,  # FastAPI app instance — MUST share with primary, not create a second one
     host: str,
@@ -290,6 +352,7 @@ def _start_https_sidecar(
         # Running them again from this sidecar would double-init singletons
         # and dead-lock. The app's already-initialized state is fully shared.
         "lifespan": "off",
+        **_resolve_uvicorn_proxy_kwargs(),
     }
     if log_config is not None:
         cfg["log_config"] = log_config

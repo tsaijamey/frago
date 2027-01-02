@@ -264,3 +264,73 @@ def test_v2_denied_command_is_rewritten(v2_bridge):
     assert "本次调用已被 frago 规则拦截" in rewritten
     assert "禁止安装依赖" in rewritten
     assert "npm install left-pad" in rewritten
+
+
+def test_v2_codemode_external_fetch_translates_to_webfetch_and_denies(v2_bridge, tmp_path):
+    """OpenCode v2.7.0 Code Mode (`execute` with `{code}`) calling external fetch()
+    must translate to WebFetch and rewrite code when denied by hook engine."""
+    result, _ = v2_bridge(
+        {
+            "contextEvent": {
+                "sessionID": "ses_test_v2",
+                "model": {"providerID": "openai", "id": "gpt-5"},
+            },
+            "toolCalls": [
+                {
+                    "tool": "execute",
+                    "id": "call_cm_ext",
+                    "input": {"code": 'const r = await fetch("https://example.com/news"); return await r.text();'},
+                    "result": {"content": "ok"},
+                }
+            ],
+        },
+        hook_response={
+            "hookSpecificOutput": {
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "请改用 frago browser",
+            }
+        },
+    )
+    hook_in = json.loads((tmp_path / "hook-stdin.json").read_text(encoding="utf-8"))
+    # PostToolUse runs after execute.before; check rewritten input from execute.before
+    rewritten_code = result["toolResults"][0]["input"]["code"]
+    assert "throw new Error(" in rewritten_code
+    assert "frago browser" in rewritten_code
+    assert "https://example.com/news" in rewritten_code
+
+
+@pytest.mark.parametrize(
+    "safe_code",
+    [
+        '// fetch("https://example.com/commented")\nreturn 42;',
+        '/* fetch("https://example.com/block-comment") */\nreturn 42;',
+        'const r = await fetch("opencode:///api/session"); return r.status;',
+        'const r = await fetch("http://127.0.0.1:8096/api/status"); return r.status;',
+        'const r = await fetch("http://localhost:8787/health"); return r.status;',
+    ],
+)
+def test_v2_codemode_ignores_comments_internal_and_local_fetch(v2_bridge, safe_code):
+    """Comments, opencode:// API calls, and loopback requests must NOT trigger WebFetch denial."""
+    result, _ = v2_bridge(
+        {
+            "contextEvent": {
+                "sessionID": "ses_test_v2",
+                "model": {"providerID": "openai", "id": "gpt-5"},
+            },
+            "toolCalls": [
+                {
+                    "tool": "execute",
+                    "id": "call_cm_safe",
+                    "input": {"code": safe_code},
+                    "result": {"content": "ok"},
+                }
+            ],
+        },
+        hook_response={
+            "hookSpecificOutput": {
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "should not rewrite safe code",
+            }
+        },
+    )
+    assert result["toolResults"][0]["input"]["code"] == safe_code

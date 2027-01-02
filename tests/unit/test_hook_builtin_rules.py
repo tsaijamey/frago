@@ -1032,3 +1032,55 @@ def test_agy_native_subagent_workflow_deny_zero_false_positives_on_regular_tools
     )
     hook_out = out.get("hookSpecificOutput", {})
     assert hook_out.get("permissionDecision") != "deny", f"Unexpected deny for {tool_name}: {out!r}"
+
+
+def test_websearch_and_webfetch_builtin_rules_deny_with_browser_guidance_via_frago_core(
+    tmp_path: Path,
+) -> None:
+    """PM-RELEASE-20270102-GATE007-CUTOVER-1: WebSearch/WebFetch must return gentle deny
+    with frago browser guidance and browserless fallback note (never pure context injection)."""
+    home_dir = tmp_path / "home"
+    hook_dir = home_dir / ".frago" / "hook"
+    hook_dir.mkdir(parents=True, exist_ok=True)
+    (hook_dir / "builtin-rules.json").write_text(
+        BUILTIN_RULES_PATH.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    binary = get_bundled_binary_path()
+
+    env = os.environ.copy()
+    env["HOME"] = str(home_dir)
+    env["TMPDIR"] = str(temp_dir)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+
+    for tool_name, tool_input in (
+        ("WebSearch", {"query": "frago docs"}),
+        ("WebFetch", {"url": "https://example.com"}),
+    ):
+        payload = json.dumps(
+            {
+                "session_id": f"unit-test-{tool_name.lower()}-{uuid.uuid4().hex}",
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool_name,
+                "tool_input": tool_input,
+            },
+            ensure_ascii=False,
+        )
+        proc = subprocess.run(
+            [str(binary), "--engine"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            check=True,
+        )
+        data = json.loads(proc.stdout)
+        specific = data.get("hookSpecificOutput") or {}
+        assert specific.get("permissionDecision") == "deny"
+        reason = specific.get("permissionDecisionReason") or ""
+        assert "frago browser" in reason
+        assert "frago browser status" in reason

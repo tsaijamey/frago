@@ -567,3 +567,44 @@ class TestDropCheckoutVenvFromPath:
         monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", "/bin"]))
         server_command._drop_checkout_venv_from_path(tmp_path)
         assert os.environ["PATH"] == os.pathsep.join(["/usr/bin", "/bin"])
+
+
+class TestPersistUvEnvAlignment:
+    def test_aligns_missing_uv_vars_when_persist_root_exists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        persist = tmp_path / "persist_uv"
+        (persist / "tools").mkdir(parents=True)
+        (persist / "bin").mkdir(parents=True)
+        (persist / "python").mkdir(parents=True)
+        monkeypatch.setattr(server_command, "_PERSIST_UV_ROOT", persist)
+
+        env, warnings, aligned = server_command._resolve_uv_install_env({"PATH": "/usr/bin"})
+        assert aligned is True
+        assert env["UV_TOOL_DIR"] == str(persist / "tools")
+        assert env["UV_TOOL_BIN_DIR"] == str(persist / "bin")
+        assert env["UV_PYTHON_INSTALL_DIR"] == str(persist / "python")
+        assert warnings and "aligning" in warnings[0]
+
+    def test_respects_explicit_override_and_warns_if_outside_persist_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        persist = tmp_path / "persist_uv"
+        persist.mkdir()
+        monkeypatch.setattr(server_command, "_PERSIST_UV_ROOT", persist)
+        custom_tools = str(tmp_path / "custom_tools")
+        custom_bin = str(tmp_path / "custom_bin")
+        custom_py = str(tmp_path / "custom_py")
+
+        env, warnings, aligned = server_command._resolve_uv_install_env(
+            {
+                "UV_TOOL_DIR": custom_tools,
+                "UV_TOOL_BIN_DIR": custom_bin,
+                "UV_PYTHON_INSTALL_DIR": custom_py,
+            }
+        )
+        assert aligned is False
+        assert env["UV_TOOL_DIR"] == custom_tools
+        assert env["UV_TOOL_BIN_DIR"] == custom_bin
+        assert env["UV_PYTHON_INSTALL_DIR"] == custom_py
+        assert warnings and "outside persistent root" in warnings[0]

@@ -447,3 +447,82 @@ async def test_pa_queue_rejection_exposes_notify_error_status(svc, monkeypatch):
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_pre_semaphore_slot_claim_blocks_same_minute_duplicate_spawns(tmp_path):
+    """Top-2 Step 1: When concurrency semaphore is saturated during a burst minute (e.g. 08:17),
+    repeated ticks must not spawn duplicate executions for waiting schedules, and in-lock slot
+    re-verification must prevent duplicate execution even if a second task enters."""
+    import asyncio
+    from datetime import datetime, timedelta
+    from frago.server.services.scheduler_service import SchedulerService
+
+    svc = SchedulerService()
+    svc._schedules_path = tmp_path / "schedules.json"
+    svc._max_concurrent_runs = 1
+    svc._concurrency_sem = asyncio.Semaphore(1)
+
+    now = datetime(2027, 1, 2, 8, 17, 0)
+    slot_due = now
+    s1 = {
+        "id": "sch_blocker",
+        "name": "blocker",
+        "enabled": True,
+        "kind": "command",
+        "command": "echo 1",
+        "cron": "17 8 * * *",
+        "overlap": "skip",
+        "created_at": (now - timedelta(days=1)).isoformat(),
+        "last_run_at": (now - timedelta(days=1)).isoformat(),
+    }
+    s2 = {
+        "id": "sch_waiting",
+        "name": "waiting",
+        "enabled": True,
+        "kind": "command",
+        "command": "echo 2",
+        "cron": "17 8 * * *",
+        "overlap": "skip",
+        "created_at": (now - timedelta(days=1)).isoformat(),
+        "last_run_at": (now - timedelta(days=1)).isoformat(),
+    }
+    svc._schedules = [s1, s2]
+    svc._save()
+
+    blocker_entered = asyncio.Event()
+    blocker_release = asyncio.Event()
+    ran_ids: list[str] = []
+
+    async def fake_execute_native(schedule, *, triggered_at=None):
+        ran_ids.append(schedule["id"])
+        if schedule["id"] == "sch_blocker":
+            blocker_entered.set()
+            await blocker_release.wait()
+
+    svc._execute_native = fake_execute_native  # type: ignore[method-assign]
+    svc._check_schedule_resource_admission = lambda _s, **_k: (True, {"decision": "admit"})  # type: ignore[method-assign]
+
+    t1 = svc._spawn_due_execution(s1, slot_due_at=slot_due)
+    t2 = svc._spawn_due_execution(s2, slot_due_at=slot_due)
+    assert t1 is not None and t2 is not None
+    await blocker_entered.wait()
+
+    # Simulate multiple 5s ticks while s2 is still queued behind the semaphore
+    assert svc._spawn_due_execution(s2, slot_due_at=slot_due) is None
+    assert svc._spawn_due_execution(s2, slot_due_at=slot_due) is None
+
+    blocker_release.set()
+    await asyncio.gather(t1, t2)
+    assert ran_ids == ["sch_blocker", "sch_waiting"]
+
+    # Even a direct re-entry with the same already-claimed slot_due_at must be skipped in lock
+    await svc._execute(dict(s2), slot_due_at=slot_due)
+    assert ran_ids == ["sch_blocker", "sch_waiting"]
+
+    # Manual trigger must still run without advancing last_run_at
+    before_last_run = next(s["last_run_at"] for s in svc._schedules if s["id"] == "sch_waiting")
+    await svc.run_manual(s2, triggered_at=datetime(2027, 1, 2, 8, 20, 0).isoformat())
+    after_last_run = next(s["last_run_at"] for s in svc._schedules if s["id"] == "sch_waiting")
+    assert ran_ids == ["sch_blocker", "sch_waiting", "sch_waiting"]
+    assert after_last_run == before_last_run

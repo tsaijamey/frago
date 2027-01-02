@@ -33,11 +33,41 @@ def _reset_browser_status_cache() -> None:
         _BROWSER_STATUS_CACHE = None
 
 
+def _probe_cft_available() -> bool:
+    """Read-only check for Frago-managed Chrome for Testing binary (never downloads/launches)."""
+    try:
+        from frago.browser.backends.extension import cft_binary
+
+        return cft_binary() is not None
+    except Exception:
+        return False
+
+
+def _probe_extension_bridge_connected() -> bool:
+    """Read-only probe of extension native-host daemon connectivity (never launches/wakes browser)."""
+    try:
+        from frago.browser.extension.native_host import SOCK_PATH, DaemonClient
+        from frago.browser.extension.transport import probe_bridge_endpoint
+
+        if not probe_bridge_endpoint(SOCK_PATH, timeout=0.3):
+            return False
+        client = DaemonClient(SOCK_PATH)
+        try:
+            resp = client.call("system.activity", {}, timeout=1.0)
+        finally:
+            client.close()
+        result = resp.get("result") if isinstance(resp, dict) else None
+        return bool(isinstance(result, dict) and result.get("extension_connected"))
+    except Exception:
+        return False
+
+
 def _get_browser_status_cached() -> tuple[bool, bool]:
     """Return ``(browser_available, browser_connected)`` with a 5s TTL cache.
 
-    Never launches Chrome; only checks binary presence and performs a read-only
-    CDP status probe at most once per ``_BROWSER_STATUS_TTL_S``.
+    Never launches Chrome; checks system CDP browser OR Frago-managed CfT for
+    availability, and checks CDP OR extension bridge for connectivity at most
+    once per ``_BROWSER_STATUS_TTL_S``.
     """
     global _BROWSER_STATUS_CACHE
     now = time.monotonic()
@@ -59,6 +89,11 @@ def _get_browser_status_cached() -> tuple[bool, bool]:
         browser_connected = bool(status.get("running", False))
     except Exception:
         pass
+
+    if not browser_available:
+        browser_available = _probe_cft_available()
+    if not browser_connected:
+        browser_connected = _probe_extension_bridge_connected()
 
     with _BROWSER_STATUS_LOCK:
         _BROWSER_STATUS_CACHE = (time.monotonic(), browser_available, browser_connected)

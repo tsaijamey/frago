@@ -27,6 +27,8 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(isolation, "_interpreter_writable", lambda: [scratch])
     # Confined, whatever this test machine has installed.
     monkeypatch.setattr(command_grants, "_confined", lambda: True)
+    # Isolate host PATH binaries so host container tools don't leak into unit assertions.
+    monkeypatch.setattr(command_grants.shutil, "which", lambda _cmd: None)
     return home
 
 
@@ -45,18 +47,18 @@ def recipe(tmp_path):
     return code
 
 
-def answer(paths, verdict="allow", reason="只读，只查公开数据"):
+def answer(paths, verdict="allow", reason="只读，只查公开数据", *, executable="", machine=None):
     def fake(recipe_name, recipe_dir, command, lines):
         return {
             "fingerprint": command_grants.fingerprint(command, recipe_dir),
             "verdict": verdict,
-            "executable": "/opt/homebrew/bin/gh",
+            "executable": executable,
             "paths": [{"path": str(p), "why": "配置"} for p in paths],
             "dropped": [],
             "reason": reason,
             "audited_at": "2026-09-18T00:00:00Z",
             "auditor": {"role": "coreagent", "profile": "x", "model": "m"},
-            "machine": "Test",
+            "machine": command_grants._current_machine() if machine is None else machine,
         }
     return fake
 
@@ -557,3 +559,149 @@ class TestAnAnswerWithoutAVerdict:
             command_grants.audit("demo", recipe, "gh", [])
         assert len(auth_calls) == 1
 
+
+
+class TestCrossMachineStalenessAndExecutableDirs:
+    def test_stale_machine_invalidates_cache_and_reaudits(self, machine, recipe, monkeypatch):
+        config = machine / ".config" / "gh"
+        config.mkdir(parents=True)
+        path = grants_path("demo")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "format": 1,
+                    "recipe": "demo",
+                    "commands": {
+                        "gh": {
+                            "fingerprint": command_grants.fingerprint("gh", recipe),
+                            "verdict": "allow",
+                            "executable": "/opt/homebrew/bin/gh",
+                            "paths": [{"path": "/Users/old/.config/gh", "why": "old"}],
+                            "dropped": [],
+                            "reason": "old",
+                            "audited_at": "2026-10-27T00:00:00Z",
+                            "machine": "OtherOS otherarch",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        asked = []
+        monkeypatch.setattr(
+            command_grants,
+            "audit",
+            lambda *a: asked.append(1) or answer([config])(*a),
+        )
+        granted, refusal = command_grants.for_run("demo", recipe, ["gh"])
+        assert refusal == ""
+        assert asked == [1]
+        assert granted == {"gh": [config]}
+
+    def test_missing_executable_invalidates_cache_and_reaudits(self, machine, recipe, monkeypatch):
+        config = machine / ".config" / "gh"
+        config.mkdir(parents=True)
+        path = grants_path("demo")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "format": 1,
+                    "recipe": "demo",
+                    "commands": {
+                        "gh": {
+                            "fingerprint": command_grants.fingerprint("gh", recipe),
+                            "verdict": "allow",
+                            "executable": str(machine / "nonexistent-bin" / "gh"),
+                            "paths": [{"path": str(config), "why": "cfg"}],
+                            "dropped": [],
+                            "reason": "ok",
+                            "audited_at": "2026-10-27T00:00:00Z",
+                            "machine": command_grants._current_machine(),
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        asked = []
+        monkeypatch.setattr(
+            command_grants,
+            "audit",
+            lambda *a: asked.append(1) or answer([config])(*a),
+        )
+        granted, refusal = command_grants.for_run("demo", recipe, ["gh"])
+        assert refusal == ""
+        assert asked == [1]
+        assert granted == {"gh": [config]}
+
+    def test_recorded_and_writable_skip_stale_cross_machine_entry(self, machine, recipe):
+        target = machine / "cache"
+        target.mkdir(parents=True)
+        path = grants_path("demo")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "format": 1,
+                    "recipe": "demo",
+                    "commands": {
+                        "gh": {
+                            "fingerprint": command_grants.fingerprint("gh", recipe),
+                            "verdict": "allow",
+                            "executable": "/opt/homebrew/bin/gh",
+                            "paths": [{"path": str(target), "why": "w", "access": "write"}],
+                            "machine": "OtherOS otherarch",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        granted, notes = command_grants.recorded("demo", recipe, ["gh"])
+        assert granted == {}
+        assert notes and "已失效" in notes[0]
+        assert command_grants.writable("demo", recipe, ["gh"]) == {}
+
+    def test_executable_read_dirs_mounts_local_bin_and_frago_tools_bin(self, machine, recipe, monkeypatch):
+        import os
+
+        tool_bin_dir = machine / ".frago" / "tools" / "gh" / "bin"
+        tool_bin_dir.mkdir(parents=True)
+        real_gh = tool_bin_dir / "gh"
+        real_gh.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        local_bin = machine / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        shim_gh = local_bin / "gh"
+        os.symlink(real_gh, shim_gh)
+
+        config = machine / ".config" / "gh"
+        config.mkdir(parents=True)
+
+        monkeypatch.setattr(command_grants.shutil, "which", lambda cmd: str(shim_gh) if cmd == "gh" else None)
+        monkeypatch.setattr(
+            command_grants,
+            "audit",
+            answer([config], executable=str(shim_gh)),
+        )
+        granted, refusal = command_grants.for_run("demo", recipe, ["gh"])
+        assert refusal == ""
+        assert config in granted["gh"]
+        assert local_bin in granted["gh"]
+        assert tool_bin_dir in granted["gh"]
+
+        # ~/.frago/tools/gh/bin is allowed read-only by screen, while ~/.frago/users remains blocked
+        kept, dropped = command_grants.screen(
+            [{"path": str(tool_bin_dir), "why": "gh bin", "access": "read"}],
+            home=machine,
+        )
+        assert [k["path"] for k in kept] == [str(tool_bin_dir)] and not dropped
+        users_dir = machine / ".frago" / "users"
+        users_dir.mkdir(parents=True)
+        kept2, dropped2 = command_grants.screen(
+            [{"path": str(users_dir), "why": "nope", "access": "read"}],
+            home=machine,
+        )
+        assert not kept2 and dropped2

@@ -107,6 +107,28 @@ _SHELL_NAMES = frozenset(
     }
 )
 _AGENT_PROCESS_NAMES = frozenset({"claude", "codex", "opencode", "agy", "frago-core", "node"})
+_DEFAULT_BLOCKING_PROMPT_GRACE_SECS = 105.0
+_BLOCKING_TUI_PROMPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("grant_requested_permission", re.compile(r"Grant requested permission\?", re.IGNORECASE)),
+    (
+        "interrupted_what_should_do",
+        re.compile(r"Interrupted\s*[·•\-]\s*What should .*? do instead\?", re.IGNORECASE),
+    ),
+)
+
+
+def _detect_blocking_tui_prompt(pane_text: str) -> str | None:
+    """在窗格末尾若干行识别确定性阻塞 TUI 提示（如权限审批菜单或中断询问）。"""
+    if not pane_text:
+        return None
+    tail_lines = [ln.strip() for ln in pane_text.splitlines() if ln.strip()][-25:]
+    if not tail_lines:
+        return None
+    tail_text = "\n".join(tail_lines)
+    for label, pattern in _BLOCKING_TUI_PROMPT_PATTERNS:
+        if pattern.search(tail_text):
+            return label
+    return None
 
 
 def _collect_process_table() -> dict[int, tuple[int, str, bool]]:
@@ -1143,13 +1165,31 @@ class AgentHarnessLifecycleCoordinator:
 
         wedged_grace_secs = float(getattr(cfg, "wedged_grace_secs", 1800))
         min_unchanged_scans = int(getattr(cfg, "wedged_min_unchanged_scans", 3))
+        blocking_prompt = _detect_blocking_tui_prompt(harness.pane_text)
+        if blocking_prompt:
+            raw_fast = getattr(
+                cfg,
+                "wedged_blocking_prompt_grace_secs",
+                _DEFAULT_BLOCKING_PROMPT_GRACE_SECS,
+            )
+            fast_grace = (
+                float(raw_fast)
+                if isinstance(raw_fast, (int, float)) and not isinstance(raw_fast, bool)
+                else _DEFAULT_BLOCKING_PROMPT_GRACE_SECS
+            )
+            effective_grace_secs = min(fast_grace, wedged_grace_secs)
+            effective_min_scans = min(min_unchanged_scans, 3)
+        else:
+            effective_grace_secs = wedged_grace_secs
+            effective_min_scans = min_unchanged_scans
+
         last_active_ts = self._compute_latest_activity_anchor(harness)
         silent_age = max(0.0, now - last_active_ts)
         hash_stable_age = max(0.0, now - first_hash_ts)
         if (
-            silent_age < wedged_grace_secs
-            or unchanged_scans < min_unchanged_scans
-            or hash_stable_age < wedged_grace_secs
+            silent_age < effective_grace_secs
+            or unchanged_scans < effective_min_scans
+            or hash_stable_age < effective_grace_secs
         ):
             return None
 
@@ -1187,9 +1227,10 @@ class AgentHarnessLifecycleCoordinator:
             self._detach_pooled_session(sid)
 
             # 2) 通过本体受控写路径落盘 error，复用 workbench 既有会话错误提示通道
+            prompt_note = f"、命中阻塞提示 {blocking_prompt}" if blocking_prompt else ""
             diag = (
                 f"检测到会话卡死（静默 {int(silent_age)}s、窗格连续 {unchanged_scans} 轮无变化"
-                f"且无活跃子进程）；已保全 tmux 现场 {preserved_tmux_name}（原 {harness.name}）并解锁后续队列（不重放卡死指令）"
+                f"{prompt_note}且无活跃子进程）；已保全 tmux 现场 {preserved_tmux_name}（原 {harness.name}）并解锁后续队列（不重放卡死指令）"
             )
             with contextlib.suppress(Exception):
                 from frago.session.service import get_default_session_service
@@ -1300,12 +1341,16 @@ class AgentHarnessLifecycleCoordinator:
                 )
             self._wedged_alerted_at[sid] = now
 
-        return {
+        out: dict[str, Any] = {
             "harness": harness.name,
             "forensic_tmux": preserved_tmux_name,
             "session_id": sid,
             "status": "wedged_backstop_option_a",
         }
+        if blocking_prompt:
+            out["blocking_prompt"] = blocking_prompt
+            out["grace_secs"] = effective_grace_secs
+        return out
 
     def _is_coreagent_runner_busy(self, session_id: str) -> bool:
         """检查常驻 coreagent_runner 是否正忙或仍有排队待跑轮次。"""
@@ -1388,6 +1433,100 @@ class AgentHarnessLifecycleCoordinator:
     _WEDGED_PREFIX = "frago-wedged-"
     _WEDGED_TS_RE = re.compile(r"-(\d{9,11})(?:-\d+)?$")
 
+    @classmethod
+    def _parse_wedged_forensic_name(cls, name: str) -> tuple[str | None, float | None]:
+        """从 ``frago-wedged-<session_id>-<ts>[-<idx>]`` 解析会话 ID 与保全时间戳。"""
+        if not name.startswith(cls._WEDGED_PREFIX):
+            return None, None
+        rest = name[len(cls._WEDGED_PREFIX) :]
+        m = cls._WEDGED_TS_RE.search(rest)
+        if not m:
+            return (rest or None), None
+        sid = rest[: m.start()] or None
+        try:
+            ts = float(m.group(1))
+        except ValueError:
+            ts = None
+        return sid, ts
+
+    @staticmethod
+    def _evaluate_recovered_after_wedged(
+        session_id: str | None,
+        wedged_ts: float,
+    ) -> dict[str, Any]:
+        """对照本体状态判定该保全现场对应的会话是否在保全之后已续跑完工。"""
+        if not session_id:
+            return {"recovered_after_wedged": False}
+        try:
+            from frago.session.service import _parse_iso_epoch, get_default_session_service
+
+            rec = get_default_session_service().get_session(session_id)
+            if rec is None:
+                return {"recovered_after_wedged": False}
+            lc = str(getattr(rec, "lifecycle_state", "") or "").strip().lower()
+            raw_upd = getattr(rec, "updated_at", None)
+            if isinstance(raw_upd, (int, float)) and not isinstance(raw_upd, bool):
+                upd_ts: float | None = float(raw_upd)
+            else:
+                upd_ts = _parse_iso_epoch(raw_upd)
+            recovered = bool(lc == "completed" and upd_ts is not None and upd_ts > wedged_ts)
+            info: dict[str, Any] = {
+                "recovered_after_wedged": recovered,
+                "ontology_lifecycle_state": lc or None,
+            }
+            if upd_ts is not None:
+                info["ontology_updated_at"] = upd_ts
+            return info
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("核对保全现场本体恢复态失败 session_id=%s: %s", session_id, exc)
+            return {"recovered_after_wedged": False}
+
+    def inspect_wedged_forensic_sessions(
+        self, *, now: float | None = None
+    ) -> list[dict[str, Any]]:
+        """只读巡检现存 ``frago-wedged-*`` 取证现场，并对照本体状态标明 ``recovered_after_wedged``。"""
+        now_ts = time.time() if now is None else float(now)
+        lines = _run_tmux(
+            "list-sessions",
+            "-F",
+            "#{session_name} #{session_created} #{session_attached}",
+        ).splitlines()
+        inspected: list[dict[str, Any]] = []
+        for line in lines:
+            parts = line.strip().split()
+            if len(parts) < 3:
+                continue
+            name, created_str, attached_str = parts[0], parts[1], parts[2]
+            if not name.startswith(self._WEDGED_PREFIX):
+                continue
+            try:
+                attached_count = int(attached_str)
+            except ValueError:
+                attached_count = 0
+            sid, wedged_ts = self._parse_wedged_forensic_name(name)
+            if wedged_ts is None:
+                try:
+                    wedged_ts = float(created_str)
+                except ValueError:
+                    continue
+            recovery_meta = self._evaluate_recovered_after_wedged(sid, wedged_ts)
+            inspected.append(
+                {
+                    "harness": name,
+                    "session_id": sid,
+                    "wedged_ts": int(wedged_ts),
+                    "age_secs": max(0, int(now_ts - wedged_ts)),
+                    "attached_clients": attached_count,
+                    "status": (
+                        "recovered_after_wedged"
+                        if recovery_meta.get("recovered_after_wedged")
+                        else "wedged_forensic_preserved"
+                    ),
+                    **recovery_meta,
+                }
+            )
+        return inspected
+
     def _reap_expired_wedged_forensic_sessions(
         self, *, now: float, ttl_secs: float
     ) -> list[dict[str, Any]]:
@@ -1414,11 +1553,7 @@ class AgentHarnessLifecycleCoordinator:
             if attached_count > 0:
                 continue
 
-            wedged_ts: float | None = None
-            m = self._WEDGED_TS_RE.search(name[len(self._WEDGED_PREFIX) :])
-            if m:
-                with contextlib.suppress(ValueError):
-                    wedged_ts = float(m.group(1))
+            sid, wedged_ts = self._parse_wedged_forensic_name(name)
             if wedged_ts is None:
                 try:
                     wedged_ts = float(created_str)
@@ -1428,19 +1563,23 @@ class AgentHarnessLifecycleCoordinator:
             age = now - wedged_ts
             if age < ttl_secs:
                 continue
+            recovery_meta = self._evaluate_recovered_after_wedged(sid, wedged_ts)
             killed, _ = _run_tmux_checked("kill-session", "-t", name)
             if killed:
                 logger.info(
-                    "已清理超期卡死取证现场 %s（age=%.0fs >= ttl=%.0fs）",
+                    "已清理超期卡死取证现场 %s（age=%.0fs >= ttl=%.0fs, recovered_after_wedged=%s）",
                     name,
                     age,
                     ttl_secs,
+                    recovery_meta.get("recovered_after_wedged", False),
                 )
                 reaped.append(
                     {
                         "harness": name,
+                        "session_id": sid,
                         "status": "wedged_forensic_expired_reaped",
                         "age_secs": int(age),
+                        **recovery_meta,
                     }
                 )
         return reaped

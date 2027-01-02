@@ -1359,3 +1359,99 @@ def test_reap_expired_wedged_forensic_sessions_respects_ttl_and_attached():
 
 
 
+
+
+def test_blocking_tui_prompt_triggers_fast_wedged_window_90_to_120s(monkeypatch):
+    """无人工附着会话命中确定性阻塞 TUI 提示（Grant requested permission? / Interrupted ...）时，
+    快检窗口缩短至 90–120s（默认 105s），无需干等 1800s；60s 时不误判。"""
+    from frago.server.services import harness_lifecycle_coordinator as hlc
+
+    coord = hlc.AgentHarnessLifecycleCoordinator()
+    base = 1_798_900_000.0
+    harness = hlc.TmuxHarnessMeta(
+        name="frago-agent-fast-wedge",
+        session_id="sid-fast-wedge",
+        kernel="agy",
+        created_epoch_secs=base - 115.0,
+        attached_clients=0,
+        pane_command="agy",
+        pane_pid=None,
+        pane_text="Reason: # browser-search\ntool:search_web\nGrant requested permission?\n> 1. Yes, grant permission",
+    )
+    cfg = MagicMock()
+    cfg.wedged_grace_secs = 1800
+    cfg.wedged_min_unchanged_scans = 3
+    cfg.wedged_blocking_prompt_grace_secs = 105.0
+
+    monkeypatch.setattr(coord, "_compute_latest_activity_anchor", lambda _h: base - 115.0)
+    monkeypatch.setattr(coord, "_has_active_child_processes", lambda _h: False)
+    monkeypatch.setattr(coord, "_has_alive_dispatch_watcher", lambda _s: False)
+    monkeypatch.setattr(coord, "_find_pooled_session", lambda _s: None)
+    monkeypatch.setattr(coord, "_detach_pooled_session", lambda _s: False)
+    monkeypatch.setattr(coord, "_preserve_wedged_tmux_scene", lambda h, now: f"frago-wedged-{h.session_id}-{int(now)}")
+
+    with (
+        patch("frago.session.service.get_default_session_service"),
+        patch("frago.server.services.workbench_queue.clear_wedged_inject_state"),
+        patch("frago.server.services.workbench_queue.list_queue", return_value=[]),
+        patch("frago.server.services.callback_inbox_dispatcher.try_deliver_callback_inbox"),
+        patch("frago.server.services.session_watchdog._notify"),
+    ):
+        # 60s (< 105s) must not trigger
+        assert (
+            coord._evaluate_and_handle_wedged_backstop(
+                harness,
+                now=base - 55.0,
+                cfg=cfg,
+                completion_done=False,
+                idle_verdict=None,
+                unchanged_scans=3,
+                first_hash_ts=base - 115.0,
+            )
+            is None
+        )
+        # 115s (>= 105s) triggers fast backstop
+        res = coord._evaluate_and_handle_wedged_backstop(
+            harness,
+            now=base,
+            cfg=cfg,
+            completion_done=False,
+            idle_verdict=None,
+            unchanged_scans=3,
+            first_hash_ts=base - 115.0,
+        )
+        assert res is not None
+        assert res["status"] == "wedged_backstop_option_a"
+        assert res["blocking_prompt"] == "grant_requested_permission"
+        assert res["grace_secs"] == 105.0
+
+
+def test_inspect_wedged_forensic_sessions_marks_recovered_after_wedged(monkeypatch):
+    """取证巡检输出须对照本体状态标明 recovered_after_wedged。"""
+    from frago.server.services import harness_lifecycle_coordinator as hlc
+
+    coord = hlc.AgentHarnessLifecycleCoordinator()
+    wedged_ts = 1_798_805_980
+    tmux_lines = "\n".join(
+        [
+            f"frago-wedged-sid-rec-{wedged_ts} {wedged_ts} 0",
+            f"frago-wedged-sid-err-{wedged_ts} {wedged_ts} 0",
+        ]
+    )
+    monkeypatch.setattr(hlc, "_run_tmux", lambda *_a: tmux_lines)
+
+    rec_completed = MagicMock(lifecycle_state="completed", updated_at=wedged_ts + 782)
+    rec_error = MagicMock(lifecycle_state="error", updated_at=wedged_ts + 10)
+    fake_svc = MagicMock()
+    fake_svc.get_session.side_effect = lambda sid: (
+        rec_completed if sid == "sid-rec" else rec_error
+    )
+
+    with patch("frago.session.service.get_default_session_service", return_value=fake_svc):
+        rows = coord.inspect_wedged_forensic_sessions(now=wedged_ts + 1000)
+
+    by_sid = {r["session_id"]: r for r in rows}
+    assert by_sid["sid-rec"]["recovered_after_wedged"] is True
+    assert by_sid["sid-rec"]["status"] == "recovered_after_wedged"
+    assert by_sid["sid-err"]["recovered_after_wedged"] is False
+    assert by_sid["sid-err"]["status"] == "wedged_forensic_preserved"

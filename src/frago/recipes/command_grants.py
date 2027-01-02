@@ -59,6 +59,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import subprocess
 import uuid
 from datetime import UTC, datetime
@@ -219,6 +220,116 @@ def seal(recipe_name: str) -> None:
 #: Places no command's answer may include, whatever CoreAgent says. Matched as
 #: "is this path, or inside it"; the home directory and anything above it are
 #: refused separately.
+def _current_machine() -> str:
+    return f"{platform.system()} {platform.machine()}"
+
+
+def _is_allowed_frago_tool_dir(real_path: Path, home: Path) -> bool:
+    """Allow read-only mounting of a specific managed tool subtree under ``~/.frago/tools/<tool>``."""
+    tools_root = home / ".frago" / "tools"
+    with contextlib.suppress(OSError):
+        tools_root = tools_root.resolve()
+    return real_path != tools_root and real_path.is_relative_to(tools_root)
+
+
+def _entry_stale_reason(entry: dict[str, Any], current_fp: str) -> str | None:
+    """Return a human-readable reason if a cached grant entry is stale on this machine."""
+    if entry.get("fingerprint") != current_fp:
+        return "配方代码改过"
+    recorded_machine = str(entry.get("machine") or "").strip()
+    cur_machine = _current_machine()
+    if recorded_machine and recorded_machine != cur_machine:
+        return f"审计记录来自其它环境（{recorded_machine}，当前 {cur_machine}）"
+    if entry.get("verdict") == "allow":
+        recorded_exe = str(entry.get("executable") or "").strip()
+        if recorded_exe and not Path(recorded_exe).exists():
+            return f"已记录的可执行文件在本机不存在（{recorded_exe}）"
+    return None
+
+
+def _executable_read_dirs(command: str, entry: dict[str, Any]) -> list[Path]:
+    """Collect read-only host binary directories needed for a granted command in bwrap.
+
+    Covers user-local shims (e.g. ``~/.local/bin``) and Frago-managed tool subtrees
+    (e.g. ``~/.frago/tools/gh/bin``) while skipping directories already covered by
+    ``isolation._system_readable()`` and never widening ``~/.frago`` wholesale.
+    """
+    home = Path.home().resolve()
+    never = [p.resolve() if p.exists() else p for p in _never(home)]
+    system_dirs = list(isolation._system_readable())
+
+    candidates: list[Path] = []
+    recorded_exe = str(entry.get("executable") or "").strip()
+    if recorded_exe:
+        p = Path(recorded_exe).expanduser()
+        if p.exists():
+            candidates.append(p)
+    which_exe = shutil.which(command)
+    if which_exe:
+        p = Path(which_exe)
+        if p.exists() and p not in candidates:
+            candidates.append(p)
+
+    dirs: list[Path] = []
+
+    def _try_add(directory: Path) -> None:
+        if not directory.is_dir():
+            return
+        with contextlib.suppress(OSError):
+            real = directory.resolve()
+            if real == Path("/") or real == home or home.is_relative_to(real):
+                return
+            if any(
+                directory == sys_dir
+                or directory.is_relative_to(sys_dir)
+                or real == sys_dir
+                or real.is_relative_to(sys_dir)
+                for sys_dir in system_dirs
+            ):
+                return
+            frago_root = (home / ".frago").resolve() if (home / ".frago").exists() else (home / ".frago")
+            if real == frago_root or real.is_relative_to(frago_root):
+                if not _is_allowed_frago_tool_dir(real, home):
+                    return
+            else:
+                if any(
+                    real == n or real.is_relative_to(n) or n.is_relative_to(real)
+                    for n in never
+                ):
+                    return
+            if directory not in dirs:
+                dirs.append(directory)
+
+    for start in candidates:
+        current = start
+        seen: set[Path] = set()
+        for _ in range(16):
+            if current in seen:
+                break
+            seen.add(current)
+            _try_add(current.parent)
+            try:
+                if not current.is_symlink():
+                    break
+                raw = os.readlink(current)
+            except OSError:
+                break
+            nxt = Path(raw)
+            if not nxt.is_absolute():
+                nxt = Path(os.path.normpath(str(current.parent / nxt)))
+            current = nxt
+        with contextlib.suppress(OSError):
+            _try_add(start.resolve().parent)
+
+    return dirs
+
+
+def _read_paths_with_executable_dirs(command: str, entry: dict[str, Any]) -> list[Path]:
+    paths = list(_paths(entry, READ))
+    for d in _executable_read_dirs(command, entry):
+        if d not in paths:
+            paths.append(d)
+    return paths
 def _never(home: Path) -> list[Path]:
     return [
         home / ".frago",
@@ -308,6 +419,9 @@ def screen(paths: list[dict[str, Any]], home: Path | None = None
         hit = next((n for n in never if real == n or real.is_relative_to(n)
                     or n.is_relative_to(real)), None)
         if hit is not None:
+            if access == READ and _is_allowed_frago_tool_dir(real, home):
+                kept.append({"path": str(path), "why": why, "access": access})
+                continue
             dropped.append({"path": raw, "why": f"碰到了 {hit}，那里从来不是某个命令自己的东西"})
             continue
         kept.append({"path": str(path), "why": why, "access": access})
@@ -606,12 +720,16 @@ def for_run(
         lines = mentions(recipe_dir, command)
         current = fingerprint(command, recipe_dir)
         entry = record["commands"].get(command)
+        stale_reason = (
+            _entry_stale_reason(entry, current) if isinstance(entry, dict) else "未审计"
+        )
 
-        if not isinstance(entry, dict) or entry.get("fingerprint") != current:
+        if not isinstance(entry, dict) or stale_reason is not None:
             if not may_audit:
+                detail = f"（{stale_reason}）" if isinstance(entry, dict) and stale_reason else ""
                 refusals.append(
                     f"配方 {recipe_name} 要用命令 {command}，这台机器还没审计过它"
-                    f"{'（配方代码改过）' if isinstance(entry, dict) else ''}。"
+                    f"{detail}。"
                     f"服务端常驻启动时不做审计；先手动跑一次 frago recipe run {recipe_name}，"
                     f"审计通过后这里就能起。"
                 )
@@ -632,7 +750,7 @@ def for_run(
             changed = True
 
         if entry.get("verdict") == "allow":
-            granted[command] = _paths(entry, READ)
+            granted[command] = _read_paths_with_executable_dirs(command, entry)
         else:
             refusals.append(
                 f"配方 {recipe_name} 要用命令 {command}，这台机器审计没放行："
@@ -670,12 +788,14 @@ def recorded(
         current = fingerprint(command, recipe_dir)
         if not isinstance(entry, dict):
             notes.append(f"命令 {command} 在这台机器上还没审计过，第一次运行时会请 CoreAgent 看一次")
-        elif entry.get("fingerprint") != current:
-            notes.append(f"配方代码改过，命令 {command} 下次运行会重新审计")
-        elif entry.get("verdict") != "allow":
-            notes.append(f"命令 {command} 在这台机器上审计没放行：{entry.get('reason') or '没写理由'}")
         else:
-            granted[command] = _paths(entry, READ)
+            stale_reason = _entry_stale_reason(entry, current)
+            if stale_reason is not None:
+                notes.append(f"命令 {command} 的审计记录已失效（{stale_reason}），下次运行会重新审计")
+            elif entry.get("verdict") != "allow":
+                notes.append(f"命令 {command} 在这台机器上审计没放行：{entry.get('reason') or '没写理由'}")
+            else:
+                granted[command] = _read_paths_with_executable_dirs(command, entry)
     return granted, notes
 
 
@@ -698,8 +818,11 @@ def writable(
         if not _declarable(command):
             continue
         entry = record["commands"].get(command)
-        if (not isinstance(entry, dict) or entry.get("verdict") != "allow"
-                or entry.get("fingerprint") != fingerprint(command, recipe_dir)):
+        if (
+            not isinstance(entry, dict)
+            or entry.get("verdict") != "allow"
+            or _entry_stale_reason(entry, fingerprint(command, recipe_dir)) is not None
+        ):
             continue
         paths = _paths(entry, WRITE)
         if paths:

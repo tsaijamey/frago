@@ -101,6 +101,10 @@ class SchedulerService:
         self._pa_enqueue: Callable[[dict[str, Any]], Coroutine] | None = None
         # Track schedules with active (unresolved) tasks for overlap control
         self._active_schedule_ids: set = set()
+        # Synchronous pre-semaphore slot claim registries: prevent tick re-spawning duplicates
+        # while tasks wait behind _concurrency_sem during burst minutes (e.g. 08:17).
+        self._pending_schedule_ids: set[str] = set()
+        self._pending_slots: set[tuple[str, str]] = set()
         # Per-schedule_id reentrancy lock: prevents concurrent runs across tick & manual trigger
         self._schedule_locks: dict[str, asyncio.Lock] = {}
         # Concurrent execution tasks spawned by _loop so one long schedule never freezes others
@@ -677,23 +681,49 @@ class SchedulerService:
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
-    def _spawn_due_execution(self, schedule: dict[str, Any]) -> asyncio.Task[Any]:
-        """将到期任务隔离到独立 asyncio.Task 并发执行，防止单个长任务冻结主调度循环。"""
+    def _spawn_due_execution(
+        self,
+        schedule: dict[str, Any],
+        *,
+        slot_due_at: datetime | None = None,
+    ) -> asyncio.Task[Any] | None:
+        """将到期任务隔离到独立 asyncio.Task 并发执行，并在信号量排队前同步抢占当前时间槽。"""
+        schedule_id = schedule["id"]
+        overlap = schedule.get("overlap", "skip")
+        slot_key = (schedule_id, slot_due_at.isoformat()) if slot_due_at is not None else None
+
+        if overlap == "skip" and (
+            schedule_id in self._active_schedule_ids
+            or schedule_id in self._pending_schedule_ids
+        ):
+            return None
+        if slot_key is not None and slot_key in self._pending_slots:
+            return None
+
+        self._pending_schedule_ids.add(schedule_id)
+        if slot_key is not None:
+            self._pending_slots.add(slot_key)
+
         if self._concurrency_sem is None:
             self._concurrency_sem = asyncio.Semaphore(max(1, int(self._max_concurrent_runs)))
         sem = self._concurrency_sem
 
         async def _guarded_run() -> None:
-            async with sem:
-                await self._execute(schedule)
+            try:
+                async with sem:
+                    await self._execute(schedule, slot_due_at=slot_due_at)
+            finally:
+                self._pending_schedule_ids.discard(schedule_id)
+                if slot_key is not None:
+                    self._pending_slots.discard(slot_key)
 
         task = asyncio.create_task(_guarded_run())
         self._running_tasks.add(task)
         task.add_done_callback(self._running_tasks.discard)
         return task
 
-    def _is_due(self, schedule: dict[str, Any], now: datetime) -> bool:
-        """Check if a schedule is due for triggering."""
+    def _current_due_slot(self, schedule: dict[str, Any], now: datetime) -> datetime | None:
+        """Return the due slot timestamp when ``schedule`` is due at ``now``, else ``None``."""
         interval = schedule.get("interval_seconds")
         cron_expr = schedule.get("cron")
         last_run = _parse_dt(schedule.get("last_run_at"))
@@ -704,14 +734,18 @@ class SchedulerService:
                 base = last_run or _parse_dt(schedule.get("created_at")) or now
                 cron = croniter(cron_expr, base)
                 next_run = cron.get_next(datetime)
-                return now >= next_run
+                return next_run if now >= next_run else None
             except (ValueError, KeyError) as e:
                 logger.warning("[scheduler] Invalid cron expression for %s: %s", schedule["id"], e)
-                return False
+                return None
         elif interval:
             due_at = last_run + timedelta(seconds=interval) if last_run else now
-            return now >= due_at
-        return False
+            return due_at if now >= due_at else None
+        return None
+
+    def _is_due(self, schedule: dict[str, Any], now: datetime) -> bool:
+        """Check if a schedule is due for triggering."""
+        return self._current_due_slot(schedule, now) is not None
 
     def _next_run_at(self, schedule: dict[str, Any]) -> datetime | None:
         """Calculate the next run time for a schedule."""
@@ -783,8 +817,18 @@ class SchedulerService:
             logger.warning("[scheduler] expire writeback skipped (%s): %s", schedule_id, exc)
 
     def _record_run_start_sync(
-        self, schedule_id: str, now_iso: str, fallback: dict[str, Any]
-    ) -> dict[str, Any]:
+        self,
+        schedule_id: str,
+        now_iso: str,
+        fallback: dict[str, Any],
+        *,
+        slot_due_at: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically verify slot (when ``slot_due_at`` is set) and record run start.
+
+        Returns ``None`` only when ``slot_due_at`` was supplied and disk state already
+        shows ``last_run_at >= slot_due_at`` (i.e. this slot was already claimed).
+        """
         try:
             with locked_file(
                 self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True
@@ -792,12 +836,20 @@ class SchedulerService:
                 self._load(strict=True)
                 for s in self._schedules:
                     if s["id"] == schedule_id:
+                        if slot_due_at is not None:
+                            disk_last = _parse_dt(s.get("last_run_at"))
+                            if disk_last is not None and disk_last >= slot_due_at:
+                                return None
                         s["last_run_at"] = now_iso
                         s["run_count"] = s.get("run_count", 0) + 1
                         self._save()
                         return s
         except (FileLockTimeoutError, ProtectedFileReadError) as exc:
             logger.warning("[scheduler] last_run_at writeback skipped (%s): %s", schedule_id, exc)
+            if slot_due_at is not None:
+                mem_last = _parse_dt(fallback.get("last_run_at"))
+                if mem_last is not None and mem_last >= slot_due_at:
+                    return None
             fallback["last_run_at"] = now_iso
             fallback["run_count"] = fallback.get("run_count", 0) + 1
         return fallback
@@ -956,11 +1008,15 @@ class SchedulerService:
                     # Auto-disable expired schedules
                     await asyncio.to_thread(self._disable_expired_schedule_sync, schedule["id"])
                     continue
-                if self._is_due(schedule, now):
-                    # 避免同一轮重复派发已在运行中的 overlap=skip 任务
-                    if schedule.get("overlap", "skip") == "skip" and schedule["id"] in self._active_schedule_ids:
+                due_slot = self._current_due_slot(schedule, now)
+                if due_slot is not None:
+                    # 避免同一轮重复派发已在运行中或信号量排队中的任务
+                    if schedule.get("overlap", "skip") == "skip" and (
+                        schedule["id"] in self._active_schedule_ids
+                        or schedule["id"] in self._pending_schedule_ids
+                    ):
                         continue
-                    self._spawn_due_execution(schedule)
+                    self._spawn_due_execution(schedule, slot_due_at=due_slot)
             # 唤醒已排队且资源水位允许的 P4 定时任务（同 schedule_id 自动去重覆盖）
             with contextlib.suppress(Exception):
                 await self.drain_queued_schedules()
@@ -1090,7 +1146,9 @@ class SchedulerService:
             schedule = next((s for s in self._schedules if s.get("id") == sid and s.get("enabled", True)), None)
             if schedule is None:
                 continue
-            if schedule.get("overlap", "skip") == "skip" and sid in self._active_schedule_ids:
+            if schedule.get("overlap", "skip") == "skip" and (
+                sid in self._active_schedule_ids or sid in self._pending_schedule_ids
+            ):
                 continue
             self._spawn_dequeued_execution(schedule)
             launched.append(sid)
@@ -1098,21 +1156,32 @@ class SchedulerService:
         return launched
 
     def _spawn_dequeued_execution(self, schedule: dict[str, Any]) -> asyncio.Task[Any]:
+        schedule_id = schedule["id"]
+        self._pending_schedule_ids.add(schedule_id)
         if self._concurrency_sem is None:
             self._concurrency_sem = asyncio.Semaphore(max(1, int(self._max_concurrent_runs)))
         sem = self._concurrency_sem
 
         async def _guarded_run() -> None:
-            async with sem:
-                await self._execute(schedule, _bypass_admission=True)
+            try:
+                async with sem:
+                    await self._execute(schedule, _bypass_admission=True)
+            finally:
+                self._pending_schedule_ids.discard(schedule_id)
 
         task = asyncio.create_task(_guarded_run())
         self._running_tasks.add(task)
         task.add_done_callback(self._running_tasks.discard)
         return task
 
-    async def _execute(self, schedule: dict[str, Any], *, _bypass_admission: bool = False) -> None:
-        """到期执行。按 schedule_id 加锁防并发重入，受资源边界 P4 准入与队内去重保护。"""
+    async def _execute(
+        self,
+        schedule: dict[str, Any],
+        *,
+        _bypass_admission: bool = False,
+        slot_due_at: datetime | None = None,
+    ) -> None:
+        """到期执行。按 schedule_id 加锁防并发重入并在锁内复验时间槽，受资源边界 P4 准入保护。"""
         schedule_id = schedule["id"]
         lock = self._get_schedule_lock(schedule_id)
 
@@ -1125,6 +1194,21 @@ class SchedulerService:
             )
             return
 
+        # Re-check slot before admission gate in case another task already claimed this slot
+        if not _bypass_admission and slot_due_at is not None:
+            current_mem = next(
+                (s for s in self._schedules if s["id"] == schedule_id), schedule
+            )
+            mem_last = _parse_dt(current_mem.get("last_run_at"))
+            if mem_last is not None and mem_last >= slot_due_at:
+                logger.info(
+                    "[scheduler] Schedule %s: slot %s already claimed (last_run_at=%s), skipping",
+                    schedule_id,
+                    slot_due_at.isoformat(),
+                    current_mem.get("last_run_at"),
+                )
+                return
+
         # P4 resource boundary admission gate (deduped in persistent queue; timeout starts on actual run)
         admitted, adm_meta = await asyncio.to_thread(
             self._check_schedule_resource_admission,
@@ -1135,26 +1219,56 @@ class SchedulerService:
             # Advance last_run_at so next 5s tick doesn't tight-loop re-enqueue the same slot,
             # and deduplicate in queue if a later cycle fires while still queued.
             now_iso = _now_utc().isoformat()
-            await asyncio.to_thread(self._record_run_start_sync, schedule_id, now_iso, schedule)
-            await asyncio.to_thread(self._enqueue_schedule_admission_sync, schedule, adm_meta)
+            claimed = await asyncio.to_thread(
+                self._record_run_start_sync,
+                schedule_id,
+                now_iso,
+                schedule,
+                slot_due_at=slot_due_at if not _bypass_admission else None,
+            )
+            if claimed is None:
+                return
+            await asyncio.to_thread(self._enqueue_schedule_admission_sync, claimed, adm_meta)
             return
 
         self._active_schedule_ids.add(schedule_id)
         try:
             async with lock:
-                # Ensure we mutate the current dict in self._schedules even if _load() replaced the list
+                # Adopt the latest in-memory entry in self._schedules without clobbering
+                # a fresher last_run_at with a stale snapshot captured before semaphore wait.
                 for s in self._schedules:
                     if s["id"] == schedule_id:
-                        if s is not schedule:
-                            s.update(schedule)
-                            schedule = s
+                        schedule = s
                         break
 
-                # Immediately update last_run_at to prevent re-triggering on next tick
+                if not _bypass_admission and slot_due_at is not None:
+                    mem_last = _parse_dt(schedule.get("last_run_at"))
+                    if mem_last is not None and mem_last >= slot_due_at:
+                        logger.info(
+                            "[scheduler] Schedule %s: slot %s already claimed in lock (last_run_at=%s), skipping",
+                            schedule_id,
+                            slot_due_at.isoformat(),
+                            schedule.get("last_run_at"),
+                        )
+                        return
+
+                # Immediately verify & update last_run_at under file lock to prevent re-triggering
                 now_iso = _now_utc().isoformat()
-                schedule = await asyncio.to_thread(
-                    self._record_run_start_sync, schedule_id, now_iso, schedule
+                claimed = await asyncio.to_thread(
+                    self._record_run_start_sync,
+                    schedule_id,
+                    now_iso,
+                    schedule,
+                    slot_due_at=slot_due_at if not _bypass_admission else None,
                 )
+                if claimed is None:
+                    logger.info(
+                        "[scheduler] Schedule %s: slot %s already claimed on disk, skipping",
+                        schedule_id,
+                        slot_due_at.isoformat() if slot_due_at else "?",
+                    )
+                    return
+                schedule = claimed
 
                 await self._execute_native(schedule)
         finally:

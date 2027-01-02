@@ -1014,6 +1014,7 @@ _PERMISSION_ALLOW = {
     "edit": "allow",
     "bash": "allow",
     "webfetch": "allow",
+    "opencode_api": "allow",
     "external_directory": {"*": "allow"},
 }
 
@@ -1336,7 +1337,7 @@ def _read_native_model() -> str | None:
 
 
 def _list_native_models() -> list[dict[str, str]]:
-    """执行 ``opencode models``（超时 5s），空/失败时降级读取本地 ``opencode.json`` 已定义模型。"""
+    """执行 ``opencode models``（超时 5s），区分超时/非零退出/空输出记录诊断并降级读取本地 ``opencode.json``。"""
     items: list[dict[str, str]] = []
     seen: set[str] = set()
     executable = find_agent_cli("opencode") or "opencode"
@@ -1348,15 +1349,41 @@ def _list_native_models() -> list[dict[str, str]]:
             timeout=5,
             check=False,
         )
-        if proc.returncode == 0 and proc.stdout:
+        if proc.returncode != 0:
+            raw_err = " ".join((proc.stderr or "").split()).strip()
+            safe_err = raw_err[:240]
+            if safe_err:
+                try:
+                    from frago.security.redaction import redact_string
+
+                    safe_err = redact_string(safe_err)[:240]
+                except Exception:
+                    pass
+            logger.warning(
+                "opencode models exited with rc=%s (stderr=%s), falling back to local config",
+                proc.returncode,
+                safe_err or "<empty>",
+            )
+        elif not (proc.stdout or "").strip():
+            logger.info("opencode models returned empty stdout, falling back to local config")
+        else:
             for line in proc.stdout.splitlines():
                 candidate = line.strip().split()[0] if line.strip() else ""
                 if "/" in candidate and not candidate.startswith(f"{_FRAGO_PROVIDER}/"):
                     if candidate not in seen:
                         seen.add(candidate)
                         items.append({"id": candidate, "label": candidate})
+            if not items:
+                logger.info(
+                    "opencode models stdout had no selectable provider/model entries, falling back to local config"
+                )
+    except subprocess.TimeoutExpired:
+        logger.warning("opencode models timed out after 5s, falling back to local config")
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug("opencode models failed, falling back to local config: %s", exc)
+        logger.warning(
+            "opencode models failed (%s), falling back to local config",
+            type(exc).__name__,
+        )
 
     if items:
         return items
@@ -1403,7 +1430,7 @@ def _probe_readiness(_ctx: LaunchCtx) -> dict[str, Any]:
             "kind": "permission_mode_bypassed",
             "satisfied": True,
             "tier": "source_env_or_flag",
-            "detail": "会话级 OPENCODE_CONFIG_CONTENT 放行 edit/bash/webfetch/external_directory",
+            "detail": "会话级 OPENCODE_CONFIG_CONTENT 放行 edit/bash/webfetch/opencode_api/external_directory",
         },
         {
             "kind": "update_modal_suppressed",

@@ -262,6 +262,59 @@ def _handover_failed(target: str, version: str, exc: OSError) -> click.ClickExce
     )
 
 
+_PERSIST_UV_ROOT = Path("/opt/persist/uv")
+
+
+def _resolve_uv_install_env(
+    base_env: dict[str, str] | None = None,
+) -> tuple[dict[str, str], list[str], bool]:
+    """Build the environment for ``uv tool install`` while respecting persistent uv roots.
+
+    Returns ``(env, warnings, aligned_from_persist_root)``.
+    - Explicit ``UV_TOOL_DIR`` / ``UV_TOOL_BIN_DIR`` / ``UV_PYTHON_INSTALL_DIR`` are
+      always respected and passed through unchanged (with a warning if they point
+      outside ``/opt/persist/uv`` on a container where that persistent root exists).
+    - When ``/opt/persist/uv`` exists and any of the three variables is missing (e.g.
+      non-login shell), align the missing variable(s) to ``/opt/persist/uv/{tools,bin,python}``
+      and emit a clear warning so local cutovers never silently fall back to ephemeral
+      ``/opt/uv``.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    warnings: list[str] = []
+    aligned = False
+
+    if _PERSIST_UV_ROOT.is_dir():
+        defaults = (
+            ("UV_TOOL_DIR", _PERSIST_UV_ROOT / "tools"),
+            ("UV_TOOL_BIN_DIR", _PERSIST_UV_ROOT / "bin"),
+            ("UV_PYTHON_INSTALL_DIR", _PERSIST_UV_ROOT / "python"),
+        )
+        missing_filled: list[str] = []
+        outside_explicit: list[str] = []
+        for var, default_path in defaults:
+            raw = (env.get(var) or "").strip()
+            if not raw:
+                env[var] = str(default_path)
+                missing_filled.append(f"{var}={default_path}")
+                aligned = True
+            elif not _is_inside(Path(raw), _PERSIST_UV_ROOT):
+                outside_explicit.append(f"{var}={raw}")
+        if missing_filled:
+            warnings.append(
+                "[reinstall] warning: persistent uv root "
+                f"{_PERSIST_UV_ROOT} detected with unset env; aligning "
+                + ", ".join(missing_filled)
+                + " to prevent non-persistent cutover fallback"
+            )
+        if outside_explicit:
+            warnings.append(
+                "[reinstall] warning: explicit uv env points outside persistent root "
+                f"{_PERSIST_UV_ROOT}: " + ", ".join(outside_explicit)
+            )
+
+    return env, warnings, aligned
+
+
 def _reinstall_and_exec_if_source_checkout() -> None:
     """From a source checkout: build + install the repo as the system frago, then exec it.
 
@@ -290,6 +343,10 @@ def _reinstall_and_exec_if_source_checkout() -> None:
     if root is None:
         return  # already the system install — nothing to do
 
+    install_env, uv_warnings, aligned_from_persist = _resolve_uv_install_env()
+    for warning in uv_warnings:
+        click.echo(warning)
+
     new_version = _local_build_version(root)
     click.echo(f"[reinstall] source checkout detected at {root}")
     click.echo(
@@ -306,13 +363,61 @@ def _reinstall_and_exec_if_source_checkout() -> None:
             ["uv", "tool", "install", "--force", str(wheel)],
             capture_output=True,
             text=True,
+            env=install_env,
         )
         if install.returncode != 0:
             raise click.ClickException(
                 f"uv tool install failed:\n{install.stderr.strip()}"
             )
 
+    # Propagate resolved/aligned persistent uv variables so the handed-over
+    # server process inherits them consistently even from non-login shells.
+    for var in ("UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_PYTHON_INSTALL_DIR"):
+        if install_env.get(var):
+            os.environ[var] = install_env[var]
+
     system_frago = _system_frago_path(root)
+    expected_bin_raw = (install_env.get("UV_TOOL_BIN_DIR") or "").strip()
+    if expected_bin_raw:
+        expected_bin_dir = Path(expected_bin_raw)
+        exe_name = "frago.exe" if os.name == "nt" else "frago"
+        expected_frago = expected_bin_dir / exe_name
+        path_entries = [
+            e for e in os.environ.get("PATH", "").split(os.pathsep) if e
+        ]
+        expected_on_path = any(
+            os.path.normcase(str(Path(e).resolve(strict=False)))
+            == os.path.normcase(str(expected_bin_dir.resolve(strict=False)))
+            for e in path_entries
+        )
+        in_expected = (
+            system_frago is not None
+            and _is_inside(Path(system_frago), expected_bin_dir)
+        )
+        if not in_expected:
+            if (
+                expected_frago.exists()
+                and not _is_inside(expected_frago, root)
+                and (system_frago is None or expected_on_path or aligned_from_persist)
+            ):
+                if system_frago is not None:
+                    click.echo(
+                        f"[reinstall] warning: PATH resolved frago to {system_frago}, "
+                        f"switching handover to UV_TOOL_BIN_DIR binary {expected_frago}"
+                    )
+                system_frago = str(expected_frago)
+                if not expected_on_path:
+                    os.environ["PATH"] = (
+                        f"{expected_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+                        if os.environ.get("PATH")
+                        else str(expected_bin_dir)
+                    )
+            elif system_frago is not None:
+                click.echo(
+                    f"[reinstall] warning: resolved system frago ({system_frago}) "
+                    f"is outside configured UV_TOOL_BIN_DIR ({expected_bin_dir})"
+                )
+
     if system_frago is None:
         raise click.ClickException(
             "System frago not found on PATH after uv tool install. "

@@ -204,3 +204,43 @@ class TestSystemServiceIntegration:
         assert isinstance(result["cpu_percent"], (int, float))
         assert isinstance(result["memory_percent"], (int, float))
         assert isinstance(result["tasks_running"], int)
+
+
+class TestBrowserStatusDetection:
+    def test_detects_cft_and_extension_bridge_without_system_cdp_browser(self):
+        from frago.server.services import system_service
+
+        system_service._reset_browser_status_cache()
+        fake_launcher = MagicMock()
+        fake_launcher.chrome_path = None
+        fake_launcher.get_status.return_value = {"running": False}
+
+        with (
+            patch("frago.browser.cdp.launcher.ChromeLauncher", return_value=fake_launcher),
+            patch.object(system_service, "_probe_cft_available", return_value=True),
+            patch.object(system_service, "_probe_extension_bridge_connected", return_value=True),
+        ):
+            avail, conn = system_service._get_browser_status_cached()
+
+        assert avail is True
+        assert conn is True
+        system_service._reset_browser_status_cache()
+
+    def test_returns_false_when_neither_cdp_nor_cft_or_extension_present(self):
+        from frago.server.services import system_service
+
+        system_service._reset_browser_status_cache()
+        fake_launcher = MagicMock()
+        fake_launcher.chrome_path = None
+        fake_launcher.get_status.return_value = {"running": False}
+
+        with (
+            patch("frago.browser.cdp.launcher.ChromeLauncher", return_value=fake_launcher),
+            patch.object(system_service, "_probe_cft_available", return_value=False),
+            patch.object(system_service, "_probe_extension_bridge_connected", return_value=False),
+        ):
+            avail, conn = system_service._get_browser_status_cached()
+
+        assert avail is False
+        assert conn is False
+        system_service._reset_browser_status_cache()

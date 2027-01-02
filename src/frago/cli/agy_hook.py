@@ -170,6 +170,19 @@ READONLY_FAIL_CLOSED_ALLOWLIST: frozenset[str] = frozenset(
 
 _EMPLOYEE_ID_TAG_RE = re.compile(r'<frago-employee\b[^>]*\bid="([^"]+)"')
 _HOOK_ERROR_LOG_PATH = None  # resolved dynamically via Path.home() / ".frago" / "hook-errors.log"
+_HEADLESS_MANAGED_ENV_KEYS: tuple[str, ...] = (
+    "FRAGO_LAUNCH_HANDLE",
+    "FRAGO_CONV_KEY",
+    "FRAGO_AGENT_ROLE",
+    "FRAGO_SESSION_ORIGIN",
+    "FRAGO_EMPLOYEE_ID",
+    "FRAGO_PA",
+)
+
+
+def _is_headless_managed_session() -> bool:
+    """判断当前进程是否运行在 Frago 无头受管会话（tmux/worker/schedule/channel/employee）中。"""
+    return any((os.environ.get(key) or "").strip() for key in _HEADLESS_MANAGED_ENV_KEYS)
 
 
 class _EngineCallResult(dict[str, Any]):
@@ -432,6 +445,14 @@ def translate_output(event: str, engine_response: dict[str, Any]) -> dict[str, A
         if decision:
             mapped = DECISION_MAP.get(str(decision).strip().lower())
             resolved_decision = mapped if mapped in VALID_DECISIONS else "deny"
+        elif _is_headless_managed_session():
+            # 无头受管会话中，引擎仅返回 additionalContext（无显式 permissionDecision）的纯提示类
+            # PreToolUse 绝不能静默折算为 ask——agy 收到 ask 会弹出 TUI 审批菜单导致无人值守会话
+            # 僵死 30 分钟；返回 {}（由 run() 以空 stdout + exit 0 交还默认权限流程）彻底杜绝误弹。
+            logger.debug(
+                "agy-hook: 无头受管会话跳过纯提示类 PreToolUse 的 ask 折算（避免弹窗僵死）"
+            )
+            return {}
         else:
             resolved_decision = "ask"
         out: dict[str, Any] = {

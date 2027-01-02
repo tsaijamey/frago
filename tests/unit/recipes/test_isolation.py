@@ -1006,3 +1006,45 @@ class TestTheCommandNameCanBeAName:
             '    subprocess.run(argv)\n'
         )
         assert isolation.foresee(recipe, "demo") == []
+
+
+class TestBubblewrapSymlinkDeduplication:
+    def test_skips_symlink_child_already_covered_by_ro_parent(self, tmp_path):
+        """uv 0.13.x creates cpython-3.13-linux-x86_64-gnu -> cpython-3.13.18-linux-x86_64-gnu
+        under /opt. When /opt is already --ro-bind-try mounted, re-binding the symlink or
+        a path traversing it fails in Linux bwrap and must be skipped."""
+        opt_root = tmp_path / "opt"
+        real_py = opt_root / "persist" / "uv" / "python" / "cpython-3.13.18-linux-x86_64-gnu"
+        (real_py / "bin").mkdir(parents=True)
+        alias_py = opt_root / "persist" / "uv" / "python" / "cpython-3.13-linux-x86_64-gnu"
+        os.symlink(real_py.name, alias_py)
+
+        view = isolation.View(
+            readable=(
+                opt_root,
+                alias_py,
+                alias_py / "bin",
+                real_py,
+                real_py / "bin",
+            )
+        )
+        argv = isolation.Bubblewrap().wrap(["python3"], view, cwd=None)
+        triples = list(zip(argv, argv[1:], argv[2:], strict=False))
+        assert ("--ro-bind-try", str(opt_root), str(opt_root)) in triples
+        assert ("--ro-bind-try", str(alias_py), str(alias_py)) not in triples
+        assert ("--ro-bind-try", str(alias_py / "bin"), str(alias_py / "bin")) not in triples
+
+    def test_preserves_external_target_when_symlink_under_ro_parent_points_outside(self, tmp_path):
+        opt_root = tmp_path / "opt"
+        opt_root.mkdir()
+        ext_target = tmp_path / "external_py"
+        ext_target.mkdir()
+        link = opt_root / "py_alias"
+        os.symlink(ext_target, link)
+
+        view = isolation.View(readable=(opt_root, link))
+        argv = isolation.Bubblewrap().wrap(["python3"], view, cwd=None)
+        triples = list(zip(argv, argv[1:], argv[2:], strict=False))
+        assert ("--ro-bind-try", str(opt_root), str(opt_root)) in triples
+        assert ("--ro-bind-try", str(link), str(link)) not in triples
+        assert ("--ro-bind-try", str(ext_target.resolve()), str(ext_target.resolve())) in triples

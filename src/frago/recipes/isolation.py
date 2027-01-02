@@ -1000,10 +1000,63 @@ class Bubblewrap(Backend):
                     usrmerge_links.append((raw_target, str(path)))
                     usrmerge_skip.add(path)
                     usrmerge_skip.add(resolved)
-        for path in view.readable:
-            if path in view.shared or path in self.FURNISHED or path in usrmerge_skip:
+        ro_candidates = [
+            path
+            for path in view.readable
+            if path not in view.shared and path not in self.FURNISHED and path not in usrmerge_skip
+        ]
+        # 若某只读目录本身是已存在的真实目录且已纳入 --ro-bind-try，则其下任何符号链接
+        # 或途经符号链接的子路径在沙盒内已随父目录完整可见；再次对其追加 --ro-bind-try
+        # 会触发 Linux bwrap 在只读父挂载下对软链目标挂载失败（如 uv 0.13.x 次版本软链
+        # /opt/persist/uv/python/cpython-3.13-linux-x86_64-gnu 落在 /opt 之下）。
+        ro_real_dirs: list[Path] = []
+        for path in ro_candidates:
+            try:
+                if not path.is_symlink() and path.is_dir():
+                    ro_real_dirs.append(path)
+            except OSError:
                 continue
-            argv += ["--ro-bind-try", str(path), str(path)]
+
+        def _covered_symlink_under_ro_parent(target: Path) -> bool:
+            for parent in ro_real_dirs:
+                if target == parent or not target.is_relative_to(parent):
+                    continue
+                rel = target.relative_to(parent)
+                walk = parent
+                for part in rel.parts:
+                    walk = walk / part
+                    try:
+                        if walk.is_symlink():
+                            return True
+                    except OSError:
+                        break
+            return False
+
+        emitted_ro: set[Path] = set()
+        for path in ro_candidates:
+            if _covered_symlink_under_ro_parent(path):
+                try:
+                    resolved = path.resolve()
+                except OSError:
+                    resolved = None
+                if (
+                    resolved is not None
+                    and resolved not in emitted_ro
+                    and resolved not in view.shared
+                    and resolved not in self.FURNISHED
+                    and resolved not in usrmerge_skip
+                    and not _is_too_broad_dir(resolved)
+                    and not any(
+                        resolved == parent or resolved.is_relative_to(parent)
+                        for parent in ro_real_dirs
+                    )
+                ):
+                    argv += ["--ro-bind-try", str(resolved), str(resolved)]
+                    emitted_ro.add(resolved)
+                continue
+            if path not in emitted_ro:
+                argv += ["--ro-bind-try", str(path), str(path)]
+                emitted_ro.add(path)
         for raw_target, link_path in usrmerge_links:
             argv += ["--symlink", raw_target, link_path]
         writable = list(view.writable)

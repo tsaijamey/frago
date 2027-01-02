@@ -767,3 +767,46 @@ def test_employee会话跨轮次识别岗位身份并透传给下游(tmp_path):
         {"hookSpecificOutput": {"additionalContext": "【轻量 ai】普通引导"}},
     )
     assert out == {"injectSteps": [{"ephemeralMessage": "【轻量 ai】普通引导"}]}
+
+
+def test_headless_managed_pre_tool_context_only_never_converts_to_ask(monkeypatch, runner):
+    """无头受管会话中，仅含 additionalContext 无显式 permissionDecision 的 PreToolUse
+    绝不静默折算为 ask（避免 TUI 审批弹窗僵死 30 分钟），应返回空 stdout + exit 0。"""
+    monkeypatch.setenv("FRAGO_LAUNCH_HANDLE", "handle-headless-test")
+    out = agy_hook.translate_output(
+        "PreToolUse",
+        {"hookSpecificOutput": {"additionalContext": "仅提示类上下文"}},
+    )
+    assert out == {}
+
+    result, _seen = _feed(
+        runner,
+        "PreToolUse",
+        {"toolCall": {"name": "read_file", "args": {"Path": "/tmp/a.md"}}},
+        monkeypatch,
+        {"hookSpecificOutput": {"additionalContext": "仅提示类上下文"}},
+    )
+    assert result.exit_code == 0
+    assert result.output == ""
+
+
+def test_headless_managed_explicit_deny_still_enforced(monkeypatch, runner):
+    """无头受管会话中，显式 deny（如 WebSearch/WebFetch 温和拦截）必须正常返回 deny + 指引。"""
+    monkeypatch.setenv("FRAGO_LAUNCH_HANDLE", "handle-headless-test")
+    result, seen = _feed(
+        runner,
+        "PreToolUse",
+        {"toolCall": {"name": "search_web", "args": {"query": "frago"}}},
+        monkeypatch,
+        {
+            "hookSpecificOutput": {
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "请改用 frago browser",
+            }
+        },
+    )
+    assert result.exit_code == 0
+    parsed = json.loads(result.output)
+    assert parsed["decision"] == "deny"
+    assert "frago browser" in parsed["reason"]
+    assert seen["payload"]["tool_name"] == "WebSearch"
