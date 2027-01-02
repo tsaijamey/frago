@@ -300,7 +300,10 @@ def _build_card_action_event(
         if s not in selected_keys:
             selected_keys.append(s)
 
-    if raw_value.get("suggestion_text") is not None:
+    if _safe_str(raw_value.get("action")) == "cancel_auto_select":
+        action_kind = "cancel_auto_select"
+        text = ""
+    elif raw_value.get("suggestion_text") is not None:
         action_kind = "suggestion"
         text = _safe_str(raw_value.get("suggestion_text"))
     elif raw_form:
@@ -318,6 +321,7 @@ def _build_card_action_event(
         "operator": {
             "open_id": _safe_str(getattr(operator, "open_id", "")),
             "user_id": _safe_str(getattr(operator, "user_id", "")),
+            "union_id": _safe_str(getattr(operator, "union_id", "")),
         },
         "context": {
             "open_message_id": _safe_str(getattr(context, "open_message_id", "")),
@@ -380,6 +384,18 @@ def _build_frozen_card(resolved_summary: dict[str, Any] | None, status: str = "a
             ]
         },
     }
+
+
+def _unwrap_card_action_result(result: Any) -> tuple[int | None, Any]:
+    """兼容拆包 ``handle_card_action`` 返回的 ``(status_code, body)`` 二元组与直接返回 ``dict`` 的回调替身。"""
+    if (
+        isinstance(result, tuple)
+        and len(result) == 2
+        and isinstance(result[0], int)
+        and not isinstance(result[0], bool)
+    ):
+        return result[0], result[1]
+    return None, result
 
 
 def _build_card_trigger_response(
@@ -1081,11 +1097,11 @@ class FeishuChannelConnection:
         )
         try:
             if self._on_card_action is not None:
-                body = await self._on_card_action(payload)
+                raw_result = await self._on_card_action(payload)
             else:
                 from frago.server.services.channel_card_coordinator import handle_card_action
 
-                body = await handle_card_action(payload)
+                raw_result = await handle_card_action(payload)
         except Exception as exc:
             logger.warning("[feishu-pool:%s] card_action failed: %s", self.channel.name, exc)
             return _build_card_trigger_response(
@@ -1093,6 +1109,7 @@ class FeishuChannelConnection:
                 "卡片回调处理失败，请稍后重试或直接回复文字",
             )
 
+        _status_code, body = _unwrap_card_action_result(raw_result)
         if not isinstance(body, dict):
             return _build_card_trigger_response("warning", "卡片回调响应异常，请直接回复文字")
 
@@ -1103,9 +1120,30 @@ class FeishuChannelConnection:
         toast_content = (toast.get("content") if toast else None) or (
             "已提交决策" if body.get("ok") else "该决策卡暂不可用"
         )
-        status = str(body.get("status") or "answered")
-        if body.get("ok") or status in ("answered", "superseded", "expired"):
-            frozen = _build_frozen_card(body.get("resolved_summary"), status=status)
+        status = str(body.get("status") or "").strip().lower()
+        card_override = body.get("card_override")
+        updated_card = body.get("updated_card")
+        if status == "pending":
+            if isinstance(card_override, dict) and card_override:
+                return _build_card_trigger_response(toast_type, toast_content, card_override)
+            if isinstance(updated_card, dict) and updated_card:
+                return _build_card_trigger_response(toast_type, toast_content, updated_card)
+            return _build_card_trigger_response(toast_type, toast_content)
+
+        backend_frozen = body.get("frozen_card")
+        if isinstance(card_override, dict) and card_override:
+            return _build_card_trigger_response(toast_type, toast_content, card_override)
+        if isinstance(backend_frozen, dict) and backend_frozen:
+            return _build_card_trigger_response(toast_type, toast_content, backend_frozen)
+
+        if (
+            status in ("answered", "auto_selected", "superseded", "rejected", "expired")
+            or body.get("ok")
+        ):
+            frozen = _build_frozen_card(
+                body.get("resolved_summary"),
+                status=status or "answered",
+            )
             return _build_card_trigger_response(toast_type, toast_content, frozen)
         return _build_card_trigger_response(toast_type, toast_content)
 

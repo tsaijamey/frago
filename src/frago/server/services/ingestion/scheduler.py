@@ -98,7 +98,16 @@ class IngestionScheduler:
                     handle_card_action,
                 )
 
-                return await handle_card_action(payload)
+                result = await handle_card_action(payload)
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 2
+                    and isinstance(result[0], int)
+                    and not isinstance(result[0], bool)
+                ):
+                    _status_code, body = result
+                    return body
+                return result
 
             self._feishu_pool = FeishuMultiStreamManager(
                 on_message=self.ingest_message,

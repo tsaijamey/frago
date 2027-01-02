@@ -1008,6 +1008,262 @@ class TestFeishuSingleProcessPoolAndSilentEvents:
             finally:
                 await pool.stop()
 
+    @pytest.mark.asyncio
+    async def test_card_action_tuple_unpack_and_branches_e2e(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """Regression: scheduler._dispatch_card & feishu_pool._handle_card_action_event must unpack
+        (status_code, body) tuples from handle_card_action across answered / cancel_auto_select /
+        countersign / expired / forbidden / not_found branches without misreporting callback error.
+        """
+        from frago.decision_inbox.service import DecisionInboxService
+        from frago.decision_inbox.store import DecisionInboxStore
+        from frago.server.services import channel_card_coordinator
+        from frago.server.services.ingestion.scheduler import IngestionScheduler
+
+        ch = ChannelConfig(
+            name="feishu:card_tuple",
+            poll_recipe="feishu_stream_messages",
+            notify_recipe="feishu_send_message",
+            mode="stream",
+            secret_profile="card_tuple",
+        )
+
+        def _make_card_event(corr_id: str, value: dict, *, operator_open_id: str = "ou_owner_1"):
+            return SimpleNamespace(
+                event=SimpleNamespace(
+                    operator=SimpleNamespace(open_id=operator_open_id, user_id="u_owner_1", union_id="on_1"),
+                    context=SimpleNamespace(
+                        open_message_id="om_card_1",
+                        open_chat_id="oc_chat_1",
+                        chat_type="group",
+                    ),
+                    action=SimpleNamespace(value=value, form_value={}),
+                )
+            )
+
+        # 1. End-to-end with real DecisionInboxService + real channel_card_coordinator.handle_card_action
+        #    routed through IngestionScheduler._ensure_feishu_pool()._on_card_action (_dispatch_card)
+        monkeypatch.setenv("FRAGO_DECISION_INBOX_DIR", str(tmp_path / "decision-inbox"))
+        inbox_svc = DecisionInboxService(store=DecisionInboxStore(tmp_path / "decision-inbox"))
+        monkeypatch.setattr(
+            channel_card_coordinator,
+            "get_decision_inbox_service",
+            lambda: inbox_svc,
+        )
+        monkeypatch.setattr(
+            channel_card_coordinator,
+            "_dispatch_wakeup",
+            AsyncMock(return_value=True),
+        )
+
+        item_ok = inbox_svc.register_channel_card(
+            card={
+                "question": "是否推进上线？",
+                "action_type": "single-choice",
+                "options": [
+                    {"key": "A", "label": "立即推进", "effect": "执行发布", "recommended": True, "reversible": True},
+                    {"key": "B", "label": "暂缓", "effect": "保持现状", "reversible": True},
+                ],
+                "recommended": "A",
+                "auto_select_after": 120,
+            },
+            conv_key="feishu:card_tuple:group:oc_chat_1",
+            channel="feishu:card_tuple",
+            reply_context={"chat_id": "oc_chat_1", "chat_type": "group", "secret_profile": "card_tuple"},
+            turn_marker="turn:ok",
+        )
+        item_cancel = inbox_svc.register_channel_card(
+            card={
+                "question": "倒计时待取消卡",
+                "action_type": "single-choice",
+                "options": [
+                    {"key": "A", "label": "方案甲", "effect": "执行甲", "recommended": True, "reversible": True},
+                    {"key": "B", "label": "方案乙", "effect": "执行乙", "reversible": True},
+                ],
+                "recommended": "A",
+                "auto_select_after": 180,
+            },
+            conv_key="feishu:card_tuple:group:oc_chat_1",
+            channel="feishu:card_tuple",
+            reply_context={"chat_id": "oc_chat_1", "chat_type": "group", "secret_profile": "card_tuple"},
+            turn_marker="turn:cancel",
+        )
+        item_expired = inbox_svc.register_channel_card(
+            card={
+                "question": "已超时卡",
+                "action_type": "single-choice",
+                "options": [{"key": "A", "label": "甲", "effect": "执行甲"}],
+            },
+            conv_key="feishu:card_tuple:group:oc_chat_1",
+            channel="feishu:card_tuple",
+            reply_context={"chat_id": "oc_chat_1", "chat_type": "group", "secret_profile": "card_tuple"},
+            turn_marker="turn:expired",
+            ttl_hours=0.0001,
+            now=1000.0,
+        )
+        # Expire item_expired explicitly via get(now=...)
+        inbox_svc.get(item_expired["proposal_id"], now=2000.0)
+
+        scheduler = IngestionScheduler([ch])
+        pool = scheduler._ensure_feishu_pool()
+        conn = FeishuChannelConnection(
+            ch,
+            on_message=AsyncMock(return_value=True),
+            on_card_action=pool._on_card_action,
+        )
+
+        # 1a) Normal click -> real (200, body) unpacked by _dispatch_card -> success toast + frozen card
+        resp_ok = await conn._handle_card_action_event(
+            _make_card_event(item_ok["proposal_id"], {"correlation_id": item_ok["proposal_id"], "key": "A"})
+        )
+        assert resp_ok.toast.type == "success"
+        assert "卡片回调响应异常" not in resp_ok.toast.content
+        assert resp_ok.card is not None
+        assert resp_ok.card.type == "raw"
+        assert resp_ok.card.data["schema"] == "2.0"
+        assert resp_ok.card.data["header"]["template"] == "green"
+
+        # 1b) Cancel auto-select countdown -> real (200, body) with status="pending" + active card_override (NOT frozen!)
+        resp_cancel = await conn._handle_card_action_event(
+            _make_card_event(
+                item_cancel["proposal_id"],
+                {"correlation_id": item_cancel["proposal_id"], "action": "cancel_auto_select"},
+            )
+        )
+        assert resp_cancel.toast.type == "info"
+        assert "取消自动选择" in resp_cancel.toast.content
+        assert resp_cancel.card is not None
+        assert resp_cancel.card.data["schema"] == "2.0"
+        # Active card must NOT be frozen as green/grey "已提交决策" / "决策卡已失效"
+        assert resp_cancel.card.data["header"]["title"]["content"] != "已提交决策"
+        assert resp_cancel.card.data["header"]["title"]["content"] != "决策卡已失效"
+        assert inbox_svc.get(item_cancel["proposal_id"])["status"] == "pending"
+
+        # 1c) Expired card -> real (409, body) -> warning toast + frozen expired card
+        resp_exp = await conn._handle_card_action_event(
+            _make_card_event(item_expired["proposal_id"], {"correlation_id": item_expired["proposal_id"], "key": "A"})
+        )
+        assert resp_exp.toast.type == "warning"
+        assert "超时" in resp_exp.toast.content or "失效" in resp_exp.toast.content
+        assert resp_exp.card is not None
+        assert resp_exp.card.data["schema"] == "2.0"
+
+        # 1d) Non-existent card -> real (404, body) -> warning toast, NO card freeze
+        resp_404 = await conn._handle_card_action_event(
+            _make_card_event("dec_nonexistent_404", {"correlation_id": "dec_nonexistent_404", "key": "A"})
+        )
+        assert resp_404.toast.type == "warning"
+        assert "不存在" in resp_404.toast.content
+        assert getattr(resp_404, "card", None) is None
+
+        # 2. Direct fallback in FeishuChannelConnection when on_card_action=None (calls handle_card_action directly)
+        item_direct = inbox_svc.register_channel_card(
+            card={
+                "question": "直连兜底卡",
+                "action_type": "single-choice",
+                "options": [{"key": "A", "label": "确认", "effect": "执行"}],
+            },
+            conv_key="feishu:card_tuple:group:oc_chat_1",
+            channel="feishu:card_tuple",
+            reply_context={"chat_id": "oc_chat_1", "chat_type": "group", "secret_profile": "card_tuple"},
+            turn_marker="turn:direct",
+        )
+        conn_direct = FeishuChannelConnection(
+            ch,
+            on_message=AsyncMock(return_value=True),
+            on_card_action=None,
+        )
+        resp_direct = await conn_direct._handle_card_action_event(
+            _make_card_event(item_direct["proposal_id"], {"correlation_id": item_direct["proposal_id"], "key": "A"})
+        )
+        assert resp_direct.toast.type == "success"
+        assert "卡片回调响应异常" not in resp_direct.toast.content
+        assert resp_direct.card is not None
+        assert resp_direct.card.data["header"]["template"] == "green"
+
+        # 2b) Full WebSocket frame roundtrip with real _dispatch_card + real handle_card_action
+        item_ws = inbox_svc.register_channel_card(
+            card={
+                "question": "WS 端到端实测卡",
+                "action_type": "single-choice",
+                "options": [{"key": "A", "label": "批准", "effect": "立即执行"}],
+            },
+            conv_key="feishu:card_tuple:group:oc_chat_1",
+            channel="feishu:card_tuple",
+            reply_context={"chat_id": "oc_chat_1", "chat_type": "group", "secret_profile": "card_tuple"},
+            turn_marker="turn:ws",
+        )
+        ws_acks: list[dict] = []
+        ws_done = asyncio.Event()
+
+        async def _ws_card_server(websocket):
+            await websocket.send(
+                _make_feishu_data_frame(
+                    _p2_card_action_payload(item_ws["proposal_id"]),
+                    msg_id="ws_card_real_1",
+                )
+            )
+            ws_acks.append(_parse_ws_ack(await websocket.recv()))
+            ws_done.set()
+            await websocket.wait_closed()
+
+        async with websockets.serve(_ws_card_server, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            ws_pool = FeishuMultiStreamManager(
+                on_message=AsyncMock(return_value=True),
+                on_card_action=pool._on_card_action,
+                connection_factory=lambda c: FeishuChannelConnection(
+                    c,
+                    on_message=AsyncMock(return_value=True),
+                    on_card_action=pool._on_card_action,
+                    credentials_loader=lambda _ch: ("app_ws", "sec_ws"),
+                    bot_open_id_fetcher=AsyncMock(return_value="ou_bot_ws"),
+                    endpoint_fetcher=AsyncMock(
+                        return_value=(f"ws://127.0.0.1:{port}/ws_card?device_id=d&service_id=1", {"PingInterval": 60})
+                    ),
+                    policy_loader=lambda: ({"enabled": True, "require_keyword": False, "whitelist_mode": "open", "whitelist_open_ids": []}, {}),
+                    api_client_factory=lambda _a, _s: None,
+                    initial_backoff=0.05,
+                    max_backoff=0.1,
+                    startup_delay=0.0,
+                    enable_directory_write=False,
+                    enable_reaction=False,
+                ),
+            )
+            await ws_pool.start([ch])
+            try:
+                await asyncio.wait_for(ws_done.wait(), timeout=5.0)
+                assert ws_acks[0]["code"] == 200
+                ws_decoded = json.loads(base64.b64decode(ws_acks[0]["data"]).decode("utf-8"))
+                assert ws_decoded["toast"]["type"] == "success"
+                assert "卡片回调响应异常" not in ws_decoded["toast"]["content"]
+                assert ws_decoded["card"]["data"]["schema"] == "2.0"
+                assert ws_decoded["card"]["data"]["header"]["template"] == "green"
+                assert inbox_svc.get(item_ws["proposal_id"])["status"] == "resolved"
+            finally:
+                await ws_pool.stop()
+
+        # 3. Direct tuple-returning custom callback (e.g. countersign pending updated_card & 403 forbidden)
+        live_card = {"schema": "2.0", "header": {"title": {"tag": "plain_text", "content": "会签进度 1/2"}, "template": "blue"}, "body": {"elements": []}}
+        conn_tuple = FeishuChannelConnection(
+            ch,
+            on_message=AsyncMock(return_value=True),
+            on_card_action=AsyncMock(
+                side_effect=[
+                    (200, {"ok": True, "status": "pending", "toast": {"type": "success", "content": "已记录你的确认（1/2）"}, "updated_card": live_card}),
+                    (403, {"ok": False, "status": "pending", "toast": {"type": "error", "content": "无权操作该决策卡"}}),
+                ]
+            ),
+        )
+        resp_cs = await conn_tuple._handle_card_action_event(_make_card_event("dec_cs", {"correlation_id": "dec_cs", "key": "A"}))
+        assert resp_cs.toast.type == "success"
+        assert resp_cs.card is not None
+        assert resp_cs.card.data["header"]["title"]["content"] == "会签进度 1/2"
+
+        resp_403 = await conn_tuple._handle_card_action_event(_make_card_event("dec_cs", {"correlation_id": "dec_cs", "key": "A"}))
+        assert resp_403.toast.type == "error"
+        assert "无权" in resp_403.toast.content
+        assert getattr(resp_403, "card", None) is None
+
     def test_standalone_recipe_silent_dispatcher_ignores_unsubscribed_events(self):
         """Standalone feishu_stream_messages/recipe.py wrapper also silently ignores unsubscribed events."""
         import lark_oapi as lark
