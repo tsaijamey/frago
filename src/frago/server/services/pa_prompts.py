@@ -300,14 +300,39 @@ def build_pa_queue_feishu_reply_guide(
 
 
 # --------------------------------------------------------------------------
-# [给 PA] [user_message 投递时, 飞书群聊场景] [本群信息 + 按需获取本群最近上下文方法]
-# 每条飞书群消息都会带上本群标识（群名与 chat_id）以及只拉取本群最近部分消息的现成命令，
-# 防止用户发完多条文字后单独一条 @机器人 时 Agent 缺少上文或误拉全量历史。
+# [给 PA] [_format_queue_messages 装配时, 含飞书群聊 user_message 批次] [批次顶部去重本群成员名录]
+# 放在 <msg> 外层按 chat_id 去重注入一次（不随同批多条群消息重复膨胀），由本体
+# ChannelDeliveryFormatPolicy.group_context_policy 治理。
+# --------------------------------------------------------------------------
+PA_QUEUE_FEISHU_GROUP_ROSTER_HEADER_TEMPLATE = "[本群成员] {chat_name}（{summary}）：{members_text}"
+PA_QUEUE_FEISHU_GROUP_ROSTER_FALLBACK_TEMPLATE = (
+    "[本群成员] {chat_name}（暂未获取到成员名单，可直接使用每条消息的当前说话人 open_id）"
+)
+
+
+# --------------------------------------------------------------------------
+# [给 PA] [user_message 投递时, 飞书群聊场景] [本群信息 + 当前说话人 + 群聊回复硬规则 + 上下文命令]
+# 每条飞书群消息带上本群标识、当前说话人身份、强制原生 @ 当前说话人硬规则，以及只拉取本群最近消息的命令。
 # --------------------------------------------------------------------------
 PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE = (
     "<group_name>{chat_name}</group_name>\n"
     "[本群信息] 群名: {chat_name} | chat_id: {chat_id}{profile_part}\n"
+    "{sender_line}"
+    "{group_at_rule_line}"
     "[获取本群上下文] frago recipe run feishu_stream_messages --params '{fetch_params_json}'\n"
+)
+
+PA_QUEUE_FEISHU_GROUP_AT_RULE_WITH_SENDER_TEMPLATE = (
+    "[群聊回复硬规则] 在群聊中回应、同步进度或解决本条消息时，每条回复开头都必须使用飞书原生提及标签 "
+    "<at user_id=\"{sender_open_id}\">{sender_label}</at> 明确 @ 当前说话人；"
+    "点名群内其他成员或机器人时，同样从上方 [本群成员] 取真实 open_id 写成 <at user_id=\"...\">姓名</at>"
+    "（系统会按纯文本/卡片/富文本自动编译），严禁输出纯文本「@姓名」。\n"
+)
+
+PA_QUEUE_FEISHU_GROUP_AT_RULE_GENERIC_TEMPLATE = (
+    "[群聊回复硬规则] 在群聊中回应、同步进度或解决本条消息时，每条回复开头都必须从上方 [本群成员] "
+    "取真实 open_id 使用飞书原生提及标签 <at user_id=\"...\">姓名</at> 明确 @ 当前说话人"
+    "（系统会按纯文本/卡片/富文本自动编译），严禁输出纯文本「@姓名」。\n"
 )
 
 

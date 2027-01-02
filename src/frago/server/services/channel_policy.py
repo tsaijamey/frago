@@ -205,6 +205,22 @@ class ChannelDeliveryFormatPolicySpec:
         "L2_readonly_chat_reply",
         "L3_attachment_fallback",
     )
+    group_context_enabled_channels: tuple[str, ...] = ("feishu",)
+    group_inject_sender_identity: bool = True
+    group_inject_roster: bool = True
+    group_roster_placement: str = "batch_top_dedup_by_chat"
+    group_roster_max_entries: int = 50
+    group_roster_cache_ttl_seconds: float = 600.0
+    group_roster_miss_ttl_seconds: float = 300.0
+    group_roster_max_pages: int = 5
+    group_require_at_sender: bool = True
+    p2p_require_at_sender: bool = False
+    group_degrade_without_permission: str = "id_only"
+    group_ignore_app_sender_inbound: bool = True
+
+    def group_context_enabled_for(self, channel: str | None) -> bool:
+        """Return True iff group speaker/roster injection is enabled for ``channel``."""
+        return normalize_channel_family(channel) in self.group_context_enabled_channels
 
 
 @dataclass(frozen=True)
@@ -319,6 +335,7 @@ def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicy
     trailing = collapse.get("trailing_interaction_guard") or {}
     multi_doc = pol_cls.get("multi_item_decision_doc_policy") or {}
     style_pol = pol_cls.get("reply_style_policy") or {}
+    group_ctx = pol_cls.get("group_context_policy") or {}
     return ChannelDeliveryFormatPolicySpec(
         render_mode_enum=tuple(str(x) for x in (pol_cls.get("render_mode_enum") or RENDER_MODE_VALUES)),
         actual_render_format_enum=tuple(
@@ -401,6 +418,41 @@ def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicy
                     "L3_attachment_fallback",
                 )
             )
+        ),
+        group_context_enabled_channels=tuple(
+            normalize_channel_family(str(x))
+            for x in (group_ctx.get("enabled_channels") or ("feishu",))
+        ),
+        group_inject_sender_identity=bool(
+            group_ctx.get("inject_sender_identity", True)
+        ),
+        group_inject_roster=bool(group_ctx.get("inject_group_roster", True)),
+        group_roster_placement=str(
+            group_ctx.get("roster_placement") or "batch_top_dedup_by_chat"
+        ),
+        group_roster_max_entries=max(
+            1, int(group_ctx.get("group_roster_max_entries", 50))
+        ),
+        group_roster_cache_ttl_seconds=max(
+            1.0, float(group_ctx.get("group_roster_cache_ttl_seconds", 600.0))
+        ),
+        group_roster_miss_ttl_seconds=max(
+            1.0, float(group_ctx.get("group_roster_miss_ttl_seconds", 300.0))
+        ),
+        group_roster_max_pages=max(
+            1, int(group_ctx.get("group_roster_max_pages", 5))
+        ),
+        group_require_at_sender=bool(
+            group_ctx.get("require_at_sender_in_group", True)
+        ),
+        p2p_require_at_sender=bool(
+            group_ctx.get("p2p_require_at_sender", False)
+        ),
+        group_degrade_without_permission=str(
+            group_ctx.get("degrade_without_permission") or "id_only"
+        ),
+        group_ignore_app_sender_inbound=bool(
+            group_ctx.get("ignore_app_sender_inbound", True)
         ),
     )
 

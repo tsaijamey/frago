@@ -42,6 +42,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from frago.channels.feishu_at import (
+    compile_feishu_at_tags,
+    feishu_visual_text_len,
+    protect_feishu_at_tags,
+    restore_feishu_at_tags,
+)
 from frago.recipes.attachment_security import outbox_staging_root
 from frago.server.services.channel_policy import (
     DEFAULT_COLLAPSIBLE_DETAIL_HEADING_KEYWORDS,
@@ -1028,13 +1034,18 @@ def _parse_chat_blocks(text: str) -> list[tuple[str, str]]:
 
 
 def _split_long_paragraph_by_sentences(para: str, max_chars: int) -> list[str]:
-    """Deterministically split an oversized single paragraph along sentence boundaries."""
-    if len(para) <= max_chars:
+    """Deterministically split an oversized single paragraph along sentence boundaries.
+
+    Protects native Feishu ``<at ...>...</at>`` tags as atomic tokens so sentence
+    splitting never tears a mention tag in half or strands it as an empty chunk.
+    """
+    if feishu_visual_text_len(para) <= max_chars:
         return [para]
-    sentences = [s.strip() for s in _CHAT_SENTENCE_SPLIT_RE.split(para) if s.strip()]
+    protected, at_map = protect_feishu_at_tags(para)
+    sentences = [s.strip() for s in _CHAT_SENTENCE_SPLIT_RE.split(protected) if s.strip()]
     if len(sentences) <= 1:
         # Try single newlines if no punctuation split worked
-        sub_lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        sub_lines = [ln.strip() for ln in protected.splitlines() if ln.strip()]
         if len(sub_lines) <= 1:
             return [para]
         sentences = sub_lines
@@ -1044,13 +1055,14 @@ def _split_long_paragraph_by_sentences(para: str, max_chars: int) -> list[str]:
     for sent in sentences:
         sep = "" if (not buf or buf[-1] in "。！？!?；;") else " "
         cand = f"{buf}{sep}{sent}" if buf else sent
-        if buf and len(cand) > max_chars:
-            out.append(buf.strip())
+        cand_vis = feishu_visual_text_len(restore_feishu_at_tags(cand, at_map))
+        if buf and cand_vis > max_chars:
+            out.append(restore_feishu_at_tags(buf.strip(), at_map))
             buf = sent
         else:
             buf = cand
     if buf.strip():
-        out.append(buf.strip())
+        out.append(restore_feishu_at_tags(buf.strip(), at_map))
     return out or [para]
 
 
@@ -1072,20 +1084,20 @@ def _split_prose_into_chat_bubbles(
         return []
 
     # Short single-paragraph confirmations stay as 1 natural bubble (no artificial chopping)
-    if len(raw_paras) == 1 and len(cleaned) <= short_single_max_chars:
+    if len(raw_paras) == 1 and feishu_visual_text_len(cleaned) <= short_single_max_chars:
         return [cleaned]
 
     # Expand any oversized single paragraph along sentence boundaries
     units: list[str] = []
     for para in raw_paras:
-        if len(para) > target_max_chars:
+        if feishu_visual_text_len(para) > target_max_chars:
             units.extend(_split_long_paragraph_by_sentences(para, target_max_chars))
         else:
             units.append(para)
 
     # Single medium paragraph with multiple sentences (> short_single_max_chars): encourage natural 2-way split
-    if len(units) == 1 and len(units[0]) > short_single_max_chars:
-        half_target = max(80, len(units[0]) // 2 + 20)
+    if len(units) == 1 and feishu_visual_text_len(units[0]) > short_single_max_chars:
+        half_target = max(80, feishu_visual_text_len(units[0]) // 2 + 20)
         units = _split_long_paragraph_by_sentences(units[0], half_target)
 
     if len(units) <= 1:
@@ -1354,8 +1366,9 @@ class OverflowRouter:
 
             segments: list[dict[str, Any]] = []
             if overflow_mode == "pinned_doc" and links:
+                card_summary = compile_feishu_at_tags(summary, "card_v2")
                 card_seg: dict[str, Any] = {
-                    "text": summary,
+                    "text": card_summary,
                     "render_mode": "card",
                     "action_links": links,
                     "clean_local_paths": False,
@@ -1378,14 +1391,18 @@ class OverflowRouter:
                 )
                 for idx, chunk in enumerate(sum_bubbles):
                     seg: dict[str, Any] = {
-                        "text": chunk,
+                        "text": compile_feishu_at_tags(chunk, "plain_text"),
                         "render_mode": "text",
                         "clean_local_paths": False,
                     }
                     if idx == 0 and reply_to_message_id:
                         seg["reply_to_message_id"] = reply_to_message_id
                     segments.append(seg)
-                primary_params = {"text": summary, "render_mode": "text", "clean_local_paths": False}
+                primary_params = {
+                    "text": compile_feishu_at_tags(summary, "plain_text"),
+                    "render_mode": "text",
+                    "clean_local_paths": False,
+                }
                 req_fmt = "plain_text"
 
             if decision_card is not None:
@@ -1438,7 +1455,7 @@ class OverflowRouter:
                 for chunk in bubbles:
                     segments.append(
                         {
-                            "text": chunk,
+                            "text": compile_feishu_at_tags(chunk, "plain_text"),
                             "render_mode": "text",
                             "clean_local_paths": False,
                         }
@@ -1447,7 +1464,7 @@ class OverflowRouter:
                 # table | mermaid | long_code -> keep 100% whole as a clean card bubble
                 segments.append(
                     {
-                        "text": content,
+                        "text": compile_feishu_at_tags(content, "card_v2"),
                         "render_mode": "card",
                         "clean_local_paths": False,
                         "_structured_kind": kind,
@@ -1455,9 +1472,10 @@ class OverflowRouter:
                 )
 
         if not segments and clean_text:
+            fallback_chat_text = _strip_heading_hashes_for_chat_text(clean_text) or clean_text
             segments.append(
                 {
-                    "text": _strip_heading_hashes_for_chat_text(clean_text) or clean_text,
+                    "text": compile_feishu_at_tags(fallback_chat_text, "plain_text"),
                     "render_mode": "text",
                     "clean_local_paths": False,
                 }
@@ -1620,7 +1638,7 @@ class OverflowRouter:
         # Scenario B: Tier 0 — Lightweight plain text (ALL 4 C2 conditions must hold)
         non_empty_lines = [ln for ln in clean_text.splitlines() if ln.strip()]
         is_tier0_plain = (
-            len(clean_text) <= cap.short_text_max_chars
+            feishu_visual_text_len(clean_text) <= cap.short_text_max_chars
             and len(non_empty_lines) <= cap.short_text_max_lines
             and not has_markdown_structure(clean_text)
             and not card_title.strip()
@@ -1630,7 +1648,7 @@ class OverflowRouter:
         )
         if is_tier0_plain:
             params = {
-                "text": clean_text,
+                "text": compile_feishu_at_tags(clean_text, "plain_text"),
                 "render_mode": "text",
                 "clean_local_paths": False,
             }
@@ -1771,7 +1789,7 @@ class OverflowRouter:
                 summary = f"{summary}\n\n（兜底会话受安全边界限制，已输出精炼摘要）"
 
             params = {
-                "text": summary,
+                "text": compile_feishu_at_tags(summary, "card_v2"),
                 "render_mode": "card",
                 "clean_local_paths": False,
             }
@@ -1796,8 +1814,15 @@ class OverflowRouter:
             )
 
         # Scenario C: Tier 1 — Card JSON 2.0 Reading Card
+        compiled_collapsible: list[dict[str, Any]] = []
+        for sec in all_collapsible:
+            sec_copy = dict(sec)
+            if isinstance(sec_copy.get("content"), str):
+                sec_copy["content"] = compile_feishu_at_tags(sec_copy["content"], "card_v2")
+            compiled_collapsible.append(sec_copy)
+
         params = {
-            "text": card_body or clean_text,
+            "text": compile_feishu_at_tags(card_body or clean_text, "card_v2"),
             "render_mode": "card",
             "clean_local_paths": False,
         }
@@ -1806,8 +1831,8 @@ class OverflowRouter:
             params["card_theme"] = effective_theme or cap.default_card_theme
         if links_list:
             params["action_links"] = links_list
-        if all_collapsible:
-            params["collapsible_sections"] = all_collapsible
+        if compiled_collapsible:
+            params["collapsible_sections"] = compiled_collapsible
         if reply_to_message_id:
             params["reply_to_message_id"] = reply_to_message_id
 

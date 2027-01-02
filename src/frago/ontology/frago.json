@@ -2877,12 +2877,37 @@
           "submit_signal_mode": "explicit_chat_confirmation",
           "forbid_destructive_clear_after_create": true
         },
+        "group_context_policy": {
+          "enabled_channels": [
+            "feishu"
+          ],
+          "inject_sender_identity": true,
+          "inject_group_roster": true,
+          "roster_placement": "batch_top_dedup_by_chat",
+          "group_roster_max_entries": 50,
+          "group_roster_cache_ttl_seconds": 600,
+          "group_roster_miss_ttl_seconds": 300,
+          "group_roster_max_pages": 5,
+          "require_at_sender_in_group": true,
+          "p2p_require_at_sender": false,
+          "degrade_without_permission": "id_only",
+          "ignore_app_sender_inbound": true,
+          "at_syntax_compilation": {
+            "plain_text": "<at user_id=\"{id}\">{name}</at>",
+            "card_v2": "<at id={id}></at>",
+            "rich_post": "<at id={id}></at>"
+          }
+        },
         "current_code_locations": [
           "src/frago/server/services/channel_policy.py",
           "src/frago/server/services/primary/outbound_formatter.py",
+          "src/frago/server/services/primary/rendering.py",
           "src/frago/server/services/pa_prompts.py",
           "src/frago/server/services/task_lifecycle.py",
-          "src/frago/resources/recipes/atomic/system/feishu_console/recipe.py"
+          "src/frago/channels/feishu_at.py",
+          "src/frago/resources/recipes/atomic/system/feishu_console/recipe.py",
+          "src/frago/resources/recipes/atomic/system/feishu_send_message/recipe.py",
+          "src/frago/resources/recipes/atomic/system/feishu_stream_messages/recipe.py"
         ],
         "description": "外部消息渠道投递格式与阅读体验治理策略：冻结 render_mode（auto|card|post|text）、reply_style（card 结构化卡片 | chat 对话气泡）与 actual_render_format（card_v2|rich_post|plain_text|decision_card|file|image）枚举，声明按受众差异化默认预设（外部客户默认 chat、自有内部默认 card、未分类且非外部客户员工默认 card，单通道显式覆盖优先）、chat 模式下服务端确定性 2–4 条自然段气泡拆发（表格/Mermaid/长代码/交互决策卡保结构不撕碎、超长仍走固定群云文档或 PDF 溢流、附件随末条投递、决策卡压轴发在最后）、L1 card_v2 → L2 rich_post → L3 plain_text 三级平滑降级链、本地 file:// 路径清洗与隐私脱敏规则、白名单自动折叠与尾段交互防吞护栏（PM-RELEASE-20261227-FEISHU-COLLAPSE-FIX），以及 external_channel 交互面与 FRAGO_REPLY_STYLE 对 Hook 规则的分流隔离门控。"
       },

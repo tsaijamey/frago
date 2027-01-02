@@ -335,6 +335,63 @@ def has_markdown_syntax(text: str) -> bool:
     return _has_markdown_table(s)
 
 
+_FEISHU_AT_TAG_RE = re.compile(
+    r"""<at\s+(?:user_id|id)\s*=\s*(?:"([^"\s<>]+)"|'([^'\s<>]+)'|([^\s>"']+))\s*>(.*?)</at>""",
+    re.IGNORECASE | re.DOTALL,
+)
+_VALID_FEISHU_AT_ID_RE = re.compile(r"^(?:all|[A-Za-z0-9][A-Za-z0-9_-]{2,80})$")
+_AT_CODE_SEGMENT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+
+
+def compile_feishu_at_tags(text: str, target_format: str) -> str:
+    """按飞书目标消息形态确定性编译原生 <at> 标签（不改代码块/行内代码中的示例）。
+
+    - plain_text / text -> <at user_id="ou_xxx">姓名</at>
+    - card_v2 / card / rich_post / post -> <at id=ou_xxx></at>
+    """
+    src = str(text or "")
+    if not src or "<at" not in src.lower():
+        return src
+    fmt = str(target_format or "").strip().lower()
+    if fmt in {"plain_text", "text"}:
+        mode = "plain_text"
+    elif fmt in {"card_v2", "card", "rich_post", "post"}:
+        mode = "card_or_post"
+    else:
+        return src
+
+    def _replace(m: re.Match) -> str:
+        uid = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        label = (m.group(4) or "").strip()
+        if not uid or not _VALID_FEISHU_AT_ID_RE.match(uid):
+            return m.group(0)
+        if mode == "plain_text":
+            eff_label = label or ("所有人" if uid.lower() == "all" else "")
+            return f'<at user_id="{uid}">{eff_label}</at>'
+        return f"<at id={uid}></at>"
+
+    parts = _AT_CODE_SEGMENT_RE.split(src)
+    for idx in range(0, len(parts), 2):
+        if parts[idx] and "<at" in parts[idx].lower():
+            parts[idx] = _FEISHU_AT_TAG_RE.sub(_replace, parts[idx])
+    return "".join(parts)
+
+
+def _feishu_visual_text_len(text: str) -> int:
+    src = str(text or "")
+    if "<at" not in src.lower():
+        return len(src)
+
+    def _vis(m: re.Match) -> str:
+        uid = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        label = (m.group(4) or "").strip()
+        if not uid or not _VALID_FEISHU_AT_ID_RE.match(uid):
+            return m.group(0)
+        return f"@{label or '对方'}"
+
+    return len(_FEISHU_AT_TAG_RE.sub(_vis, src))
+
+
 def is_lightweight_plain_text(
     cleaned_text: str,
     *,
@@ -348,7 +405,7 @@ def is_lightweight_plain_text(
     if card_title or inline_images or action_links or collapsible_sections or decision_card:
         return False
     stripped = str(cleaned_text or "").strip()
-    if len(stripped) > TIER0_MAX_CHARS:
+    if _feishu_visual_text_len(stripped) > TIER0_MAX_CHARS:
         return False
     nonempty_lines = [ln for ln in stripped.splitlines() if ln.strip()]
     if len(nonempty_lines) > TIER0_MAX_NONEMPTY_LINES:
@@ -3281,6 +3338,7 @@ class FeishuSendMessage(Recipe):
             )
             mermaid_elements.update(body_m_els)
 
+            card_body_text = compile_feishu_at_tags(card_body_text, "card_v2")
             prepared_collapsible: list[dict] = []
             for sec in collapsible_sections or []:
                 if not isinstance(sec, dict):
@@ -3291,8 +3349,10 @@ class FeishuSendMessage(Recipe):
                     rep_content, sec_m_els = self._prepare_mermaid_for_card(
                         client, sec_content, counter=mermaid_counter, stats=mermaid_stats
                     )
-                    sec_copy["content"] = rep_content
+                    sec_copy["content"] = compile_feishu_at_tags(rep_content, "card_v2")
                     mermaid_elements.update(sec_m_els)
+                elif sec_content:
+                    sec_copy["content"] = compile_feishu_at_tags(sec_content, "card_v2")
                 prepared_collapsible.append(sec_copy)
 
             card_payload = build_reading_card_2_0(
@@ -3342,7 +3402,7 @@ class FeishuSendMessage(Recipe):
 
         if target_level == "rich_post":
             post_payload = build_rich_post(
-                visual_fallback_text,
+                compile_feishu_at_tags(visual_fallback_text, "rich_post"),
                 title=card_title,
                 uploaded_images=uploaded_images,
                 action_links=action_links,
@@ -3378,6 +3438,7 @@ class FeishuSendMessage(Recipe):
             if degraded
             else visual_fallback_text
         )
+        final_plain = compile_feishu_at_tags(final_plain, "plain_text")
         self.progress("发送纯文本消息", step=1, of=1)
         message_id = self._deliver_message(
             client,

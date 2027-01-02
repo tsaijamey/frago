@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from frago.server.services.channel_policy import (
+    get_channel_policy,
     resolve_active_decision_doc_binding,
     resolve_channel_reply_style,
     resolve_pinned_doc_binding,
@@ -22,6 +23,10 @@ from frago.server.services.pa_prompts import (
     PA_MERGED_MESSAGES_TEMPLATE,
     PA_MESSAGE_TEMPLATE,
     PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE,
+    PA_QUEUE_FEISHU_GROUP_AT_RULE_GENERIC_TEMPLATE,
+    PA_QUEUE_FEISHU_GROUP_AT_RULE_WITH_SENDER_TEMPLATE,
+    PA_QUEUE_FEISHU_GROUP_ROSTER_FALLBACK_TEMPLATE,
+    PA_QUEUE_FEISHU_GROUP_ROSTER_HEADER_TEMPLATE,
     PA_QUEUE_FEISHU_P2P_CONTEXT_TEMPLATE,
     PA_QUEUE_GROUP_LINE_TEMPLATE,
     PA_QUEUE_LAST_STATUS_LINE_TEMPLATE,
@@ -37,6 +42,120 @@ from frago.server.services.pa_prompts import (
     PA_SCHEDULED_TASK_TEMPLATE,
     build_pa_queue_feishu_reply_guide,
 )
+
+_RAW_FEISHU_ID_PREFIXES = ("ou_", "on_", "oc_", "om_", "cli_")
+
+
+def _clean_feishu_display_name(raw_name: Any) -> str:
+    """Return human-readable Feishu name or empty string (never leak raw ID as name)."""
+    name = str(raw_name or "").strip()
+    if not name or any(name.startswith(p) for p in _RAW_FEISHU_ID_PREFIXES):
+        return ""
+    return name
+
+
+def _format_feishu_group_roster_lines(
+    feishu_user_msgs: list[dict[str, Any]],
+    *,
+    max_entries: int = 50,
+) -> list[str]:
+    """Build batch-top deduplicated ``[本群成员]`` header lines (one per unique group chat_id)."""
+    by_chat: dict[str, dict[str, Any]] = {}
+    chat_order: list[str] = []
+
+    for msg in feishu_user_msgs:
+        rc = msg.get("reply_context") or {}
+        chat_id = str(rc.get("chat_id") or "").strip()
+        chat_type = str(rc.get("chat_type") or "").strip().lower()
+        if not chat_id or chat_type == "p2p":
+            continue
+        chat_name = str(rc.get("chat_name") or "").strip() or chat_id
+        if chat_id not in by_chat:
+            by_chat[chat_id] = {
+                "chat_name": chat_name,
+                "members": {},
+                "order": [],
+                "total": 0,
+            }
+            chat_order.append(chat_id)
+        bucket = by_chat[chat_id]
+        if chat_name and bucket["chat_name"] == chat_id:
+            bucket["chat_name"] = chat_name
+        raw_total = rc.get("chat_member_total")
+        if isinstance(raw_total, int) and raw_total > bucket["total"]:
+            bucket["total"] = raw_total
+
+        raw_members = rc.get("chat_members")
+        if isinstance(raw_members, list):
+            for entry in raw_members:
+                if not isinstance(entry, dict):
+                    continue
+                oid = str(entry.get("open_id") or entry.get("member_id") or "").strip()
+                if not oid:
+                    continue
+                mname = _clean_feishu_display_name(entry.get("name"))
+                role = str(entry.get("role") or "member").strip().lower()
+                if role not in ("member", "bot"):
+                    role = "member"
+                existing = bucket["members"].get(oid)
+                if existing is None:
+                    bucket["members"][oid] = {"open_id": oid, "name": mname, "role": role}
+                    bucket["order"].append(oid)
+                else:
+                    if mname and not existing["name"]:
+                        existing["name"] = mname
+                    if role == "bot":
+                        existing["role"] = "bot"
+
+        # Ensure current message sender is always visible in the batch roster even if API degraded
+        sender_oid = str(rc.get("open_id") or rc.get("sender_id") or "").strip()
+        sender_name = _clean_feishu_display_name(rc.get("sender_name"))
+        if sender_oid:
+            existing = bucket["members"].get(sender_oid)
+            if existing is None:
+                bucket["members"][sender_oid] = {
+                    "open_id": sender_oid,
+                    "name": sender_name,
+                    "role": "member",
+                }
+                bucket["order"].append(sender_oid)
+            elif sender_name and not existing["name"]:
+                existing["name"] = sender_name
+
+    lines: list[str] = []
+    cap = max(1, int(max_entries))
+    for cid in chat_order:
+        bucket = by_chat[cid]
+        members_list = [bucket["members"][oid] for oid in bucket["order"]]
+        if not members_list:
+            lines.append(
+                PA_QUEUE_FEISHU_GROUP_ROSTER_FALLBACK_TEMPLATE.format(
+                    chat_name=bucket["chat_name"],
+                )
+            )
+            continue
+
+        total = max(int(bucket["total"] or 0), len(members_list))
+        shown = members_list[:cap]
+        formatted_items: list[str] = []
+        for item in shown:
+            label = item["name"] or "未获取姓名"
+            role_tag = " [机器人]" if item["role"] == "bot" else ""
+            formatted_items.append(f"{label}{role_tag} (open_id: {item['open_id']})")
+        members_text = "、".join(formatted_items)
+        if total > len(shown):
+            summary = f"展示前 {len(shown)} 位，共 {total} 人"
+            members_text = f"{members_text} 等"
+        else:
+            summary = f"共 {total} 人"
+        lines.append(
+            PA_QUEUE_FEISHU_GROUP_ROSTER_HEADER_TEMPLATE.format(
+                chat_name=bucket["chat_name"],
+                summary=summary,
+                members_text=members_text,
+            )
+        )
+    return lines
 
 
 def format_logs_section(recent_logs: list[str]) -> str:
@@ -111,6 +230,14 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
                 reply_style=eff_style,
             )
         )
+        feishu_pol = get_channel_policy(first_ch_name).format_policy
+        if feishu_pol.group_context_enabled_for(first_ch_name) and feishu_pol.group_inject_roster:
+            roster_lines = _format_feishu_group_roster_lines(
+                feishu_user_msgs,
+                max_entries=feishu_pol.group_roster_max_entries,
+            )
+            if roster_lines:
+                msg_parts.append("\n".join(roster_lines))
 
     for msg in messages:
         msg_type = msg.get("type", "unknown")
@@ -151,10 +278,32 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
                         fetch_params_json=json.dumps(fetch_params, ensure_ascii=False, separators=(",", ":")),
                     )
                 else:
+                    msg_pol = get_channel_policy(channel_name).format_policy
+                    group_ctx_on = msg_pol.group_context_enabled_for(channel_name)
+                    sender_name = _clean_feishu_display_name(reply_ctx.get("sender_name"))
+                    sender_line = ""
+                    if group_ctx_on and msg_pol.group_inject_sender_identity:
+                        if sender_name and sender_open_id:
+                            sender_line = f"[当前说话人] {sender_name} (open_id: {sender_open_id})\n"
+                        elif sender_open_id:
+                            sender_line = f"[当前说话人] 未获取姓名 (open_id: {sender_open_id})\n"
+                        else:
+                            sender_line = "[当前说话人] 未知说话人\n"
+                    group_at_rule_line = ""
+                    if group_ctx_on and msg_pol.group_require_at_sender:
+                        if sender_open_id:
+                            group_at_rule_line = PA_QUEUE_FEISHU_GROUP_AT_RULE_WITH_SENDER_TEMPLATE.format(
+                                sender_open_id=sender_open_id,
+                                sender_label=sender_name or "对方",
+                            )
+                        else:
+                            group_at_rule_line = PA_QUEUE_FEISHU_GROUP_AT_RULE_GENERIC_TEMPLATE
                     group_line = PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE.format(
                         chat_name=display_name,
                         chat_id=chat_id,
                         profile_part=profile_part,
+                        sender_line=sender_line,
+                        group_at_rule_line=group_at_rule_line,
                         fetch_params_json=json.dumps(fetch_params, ensure_ascii=False, separators=(",", ":")),
                     )
             else:

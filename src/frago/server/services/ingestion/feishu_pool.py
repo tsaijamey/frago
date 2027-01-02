@@ -597,7 +597,12 @@ def _default_load_console_policy() -> tuple[dict[str, Any], dict[str, Any]]:
     return policy, bindings
 
 
-def _fetch_bot_open_id_sync(app_id: str, app_secret: str) -> str:
+def _is_raw_feishu_id(value: str) -> bool:
+    raw = str(value or "").strip()
+    return not raw or raw.startswith(("ou_", "on_", "oc_", "om_", "cli_"))
+
+
+def _fetch_bot_info_sync(app_id: str, app_secret: str) -> tuple[str, str]:
     sess = _make_direct_http_session()
     try:
         r1 = sess.post(
@@ -616,12 +621,19 @@ def _fetch_bot_open_id_sync(app_id: str, app_secret: str) -> str:
         )
         r2.raise_for_status()
         info = r2.json() or {}
-        open_id = str(((info.get("bot") or {}).get("open_id")) or "").strip()
+        bot = info.get("bot") or {}
+        open_id = str(bot.get("open_id") or "").strip()
+        app_name = str(bot.get("app_name") or "").strip()
         if not open_id:
             raise RuntimeError("Feishu bot/v3/info returned empty open_id")
-        return open_id
+        return open_id, app_name
     finally:
         sess.close()
+
+
+def _fetch_bot_open_id_sync(app_id: str, app_secret: str) -> str:
+    open_id, _ = _fetch_bot_info_sync(app_id, app_secret)
+    return open_id
 
 
 def _fetch_ws_endpoint_sync(app_id: str, app_secret: str) -> tuple[str, dict[str, Any]]:
@@ -718,12 +730,18 @@ class FeishuChannelConnection:
 
         self._app_id: str = ""
         self._bot_open_id: str = ""
+        self._bot_name: str = ""
         self._api: Any = None
         self._p2p_policy: dict[str, Any] = dict(DEFAULT_P2P_POLICY)
         self._chat_bindings: dict[str, Any] = {}
         self._policy_loaded_at: float = 0.0
         self._chat_name_cache: dict[str, tuple[float, str]] = {}
         self._chat_name_cache_ttl: float = 300.0
+        # Speaker name & group roster caches (governed by ChannelDeliveryFormatPolicy.group_context_policy)
+        self._user_name_cache: dict[str, tuple[float, str]] = {}
+        self._chat_members_cache: dict[str, tuple[float, list[dict[str, str]], int]] = {}
+        self._chat_members_refresh_at: dict[str, float] = {}
+        self._chat_bots_cache: dict[str, dict[str, dict[str, str]]] = {}
 
         # Multi-part frame reassembly: msg_id -> (created_monotonic, list[bytes])
         self._frame_chunks: dict[str, tuple[float, list[bytes]]] = {}
@@ -835,8 +853,8 @@ class FeishuChannelConnection:
                 if self._bot_open_id_fetcher is not None:
                     self._bot_open_id = await self._bot_open_id_fetcher(app_id, app_secret)
                 else:
-                    self._bot_open_id = await asyncio.to_thread(
-                        _fetch_bot_open_id_sync, app_id, app_secret
+                    self._bot_open_id, self._bot_name = await asyncio.to_thread(
+                        _fetch_bot_info_sync, app_id, app_secret
                     )
 
                 self._api = self._build_api_client(app_id, app_secret)
@@ -1377,6 +1395,252 @@ class FeishuChannelConnection:
             pass
         return chat_id
 
+    def _group_context_policy(self) -> Any:
+        from frago.server.services.channel_policy import get_channel_policy
+
+        return get_channel_policy(self.channel.name).format_policy
+
+    def _cache_user_name(self, open_id: str, name: str, *, now: float | None = None) -> None:
+        oid = _safe_str(open_id)
+        clean = _safe_str(name)
+        if not oid or _is_raw_feishu_id(clean):
+            return
+        ts = time.monotonic() if now is None else now
+        if len(self._user_name_cache) >= 2048:
+            self._user_name_cache.clear()
+        self._user_name_cache[oid] = (ts, clean)
+
+    def _fetch_chat_members_sync(
+        self,
+        chat_id: str,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[list[dict[str, str]], int]:
+        """Paginated fetch of Feishu group members with TTL cache and graceful degradation."""
+        clean_chat = _safe_str(chat_id)
+        if not clean_chat:
+            return [], 0
+        pol = self._group_context_policy()
+        hit_ttl = float(getattr(pol, "group_roster_cache_ttl_seconds", 600.0))
+        miss_ttl = float(getattr(pol, "group_roster_miss_ttl_seconds", 300.0))
+        max_pages = max(1, int(getattr(pol, "group_roster_max_pages", 5)))
+
+        now = time.monotonic()
+        if not force_refresh:
+            cached = self._chat_members_cache.get(clean_chat)
+            if cached is not None:
+                ts, items, total = cached
+                ttl = hit_ttl if items else miss_ttl
+                if (now - ts) < ttl:
+                    return list(items), int(total)
+
+        if self._api is None:
+            return [], 0
+
+        self._chat_members_refresh_at[clean_chat] = now
+        members: list[dict[str, str]] = []
+        seen: set[str] = set()
+        reported_total = 0
+        page_token = ""
+        api_ok = False
+        try:
+            from lark_oapi.api.im.v1 import GetChatMembersRequest
+
+            for _ in range(max_pages):
+                builder = (
+                    GetChatMembersRequest.builder()
+                    .chat_id(clean_chat)
+                    .member_id_type("open_id")
+                    .page_size(100)
+                )
+                if page_token:
+                    builder = builder.page_token(page_token)
+                resp = self._api.im.v1.chat_members.get(builder.build())
+                if not resp.success() or not resp.data:
+                    break
+                api_ok = True
+                raw_total = getattr(resp.data, "member_total", None)
+                if isinstance(raw_total, int) and raw_total > reported_total:
+                    reported_total = raw_total
+                for member in getattr(resp.data, "items", None) or []:
+                    mid = _safe_str(getattr(member, "member_id", ""))
+                    if not mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    mname = _safe_str(getattr(member, "name", ""))
+                    if _is_raw_feishu_id(mname):
+                        mname = ""
+                    if mname:
+                        self._cache_user_name(mid, mname, now=now)
+                    members.append({"open_id": mid, "name": mname, "role": "member"})
+                has_more = bool(getattr(resp.data, "has_more", False))
+                next_token = _safe_str(getattr(resp.data, "page_token", ""))
+                if not has_more or not next_token:
+                    break
+                page_token = next_token
+        except Exception as exc:
+            logger.debug("[feishu-pool:%s] chat_members fetch failed: %s", self.channel.name, exc)
+
+        total = max(reported_total, len(members))
+        if len(self._chat_members_cache) >= 512:
+            self._chat_members_cache.clear()
+        self._chat_members_cache[clean_chat] = (now, list(members), total if api_ok else 0)
+        return members, (total if api_ok else 0)
+
+    def _resolve_user_name_sync(self, open_id: str, *, chat_id: str = "") -> str:
+        """Resolve Feishu user real name: cache -> chat_members -> contact.v3 -> debounced refresh."""
+        oid = _safe_str(open_id)
+        if not oid:
+            return ""
+        pol = self._group_context_policy()
+        hit_ttl = float(getattr(pol, "group_roster_cache_ttl_seconds", 600.0))
+        miss_ttl = float(getattr(pol, "group_roster_miss_ttl_seconds", 300.0))
+
+        now = time.monotonic()
+        hit = self._user_name_cache.get(oid)
+        if hit is not None:
+            ts, cached_name = hit
+            if (now - ts) < (hit_ttl if cached_name else miss_ttl):
+                return cached_name
+
+        if self._api is None:
+            return ""
+
+        clean_chat = _safe_str(chat_id)
+        if clean_chat:
+            self._fetch_chat_members_sync(clean_chat, force_refresh=False)
+            found = self._user_name_cache.get(oid)
+            if found is not None and found[1]:
+                return found[1]
+
+        # Fallback 1: single-user contact lookup (works when contact:user.base:readonly is granted)
+        try:
+            from lark_oapi.api.contact.v3 import GetUserRequest
+
+            req = (
+                GetUserRequest.builder()
+                .user_id(oid)
+                .user_id_type("open_id")
+                .build()
+            )
+            resp = self._api.contact.v3.user.get(req)
+            user_obj = getattr(resp.data, "user", None) if resp.success() and resp.data else None
+            uname = _safe_str(getattr(user_obj, "name", "") if user_obj else "")
+            if uname and not _is_raw_feishu_id(uname):
+                self._cache_user_name(oid, uname, now=now)
+                return uname
+        except Exception:
+            pass
+
+        # Fallback 2: debounced forced refresh of chat_members for newly joined members inside 600s TTL
+        if clean_chat and (now - self._chat_members_refresh_at.get(clean_chat, 0.0)) >= 15.0:
+            self._fetch_chat_members_sync(clean_chat, force_refresh=True)
+            found = self._user_name_cache.get(oid)
+            if found is not None and found[1]:
+                return found[1]
+
+        if len(self._user_name_cache) >= 2048:
+            self._user_name_cache.clear()
+        self._user_name_cache[oid] = (now, "")
+        return ""
+
+    def _collect_group_roster_sync(
+        self,
+        chat_id: str,
+        *,
+        sender_id: str,
+        sender_name: str,
+        mentions: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, str]], int]:
+        """Collect merged group roster (human members + observed bots), prioritized and capped."""
+        clean_chat = _safe_str(chat_id)
+        if not clean_chat:
+            return [], 0
+
+        pol = self._group_context_policy()
+        max_entries = max(1, int(getattr(pol, "group_roster_max_entries", 50)))
+
+        human_members, human_total = self._fetch_chat_members_sync(clean_chat, force_refresh=False)
+        human_ids = {m["open_id"] for m in human_members if m.get("open_id")}
+
+        # Track observed bots for this chat from self bot info + message mentions
+        bots_map = self._chat_bots_cache.setdefault(clean_chat, {})
+        if len(self._chat_bots_cache) >= 512 and clean_chat not in self._chat_bots_cache:
+            self._chat_bots_cache.clear()
+            bots_map = self._chat_bots_cache.setdefault(clean_chat, {})
+        if self._bot_open_id and self._bot_open_id not in human_ids:
+            bot_label = self._bot_name if not _is_raw_feishu_id(self._bot_name) else ""
+            existing_self = bots_map.get(self._bot_open_id)
+            if existing_self is None:
+                bots_map[self._bot_open_id] = {
+                    "open_id": self._bot_open_id,
+                    "name": bot_label,
+                    "role": "bot",
+                }
+            elif bot_label and not existing_self.get("name"):
+                existing_self["name"] = bot_label
+
+        for m in mentions or []:
+            if not isinstance(m, dict):
+                continue
+            mid_obj = m.get("id")
+            oid = (
+                _safe_str(mid_obj.get("open_id"))
+                if isinstance(mid_obj, dict)
+                else _safe_str(mid_obj)
+            )
+            mname = _safe_str(m.get("name"))
+            if _is_raw_feishu_id(mname):
+                mname = ""
+            if not oid or oid == "all":
+                continue
+            if oid in human_ids:
+                if mname:
+                    self._cache_user_name(oid, mname)
+                continue
+            # Mentioned member not in human chat_members -> bot (or newly joined user; bot if known)
+            if oid == self._bot_open_id or oid not in human_ids:
+                prev = bots_map.get(oid)
+                if prev is None:
+                    bots_map[oid] = {"open_id": oid, "name": mname, "role": "bot"}
+                elif mname and not prev.get("name"):
+                    prev["name"] = mname
+
+        # Merge and prioritize: current sender -> observed bots -> other human members
+        ordered: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        if sender_id:
+            clean_sender_name = sender_name if not _is_raw_feishu_id(sender_name) else ""
+            if not clean_sender_name:
+                cached = self._user_name_cache.get(sender_id)
+                if cached and cached[1]:
+                    clean_sender_name = cached[1]
+            ordered.append(
+                {
+                    "open_id": sender_id,
+                    "name": clean_sender_name,
+                    "role": "member",
+                }
+            )
+            seen.add(sender_id)
+
+        for oid, binfo in bots_map.items():
+            if oid in seen:
+                continue
+            seen.add(oid)
+            ordered.append(dict(binfo))
+
+        for hm in human_members:
+            oid = hm.get("open_id", "")
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            ordered.append(dict(hm))
+
+        total = max(human_total + len(bots_map), len(ordered))
+        return ordered[:max_entries], total
+
     def _download_image_sync(self, image_key: str, message_id: str) -> str | None:
         if self._api is None:
             return None
@@ -1650,6 +1914,7 @@ class FeishuChannelConnection:
             "message_id": msg_id,
             "parent_message_id": parent_id,
             "sender_id": sender_id,
+            "sender_type": sender_type or "user",
             "create_time": _safe_str(create_time),
             "event_id": event_id,
             "msg_type": msg_type,
@@ -1667,6 +1932,26 @@ class FeishuChannelConnection:
             reply_context["bare_mention"] = True
         if chat_type == "p2p" and sender_id:
             reply_context["open_id"] = sender_id
+        sender_name = ""
+        if sender_id:
+            sender_name = await asyncio.to_thread(
+                self._resolve_user_name_sync, sender_id, chat_id=chat_id
+            )
+            if sender_name and not _is_raw_feishu_id(sender_name):
+                reply_context["sender_name"] = sender_name
+        if chat_type != "p2p" and chat_id:
+            pol = self._group_context_policy()
+            if pol.group_context_enabled_for(self.channel.name) and pol.group_inject_roster:
+                chat_members, chat_member_total = await asyncio.to_thread(
+                    self._collect_group_roster_sync,
+                    chat_id,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    mentions=mentions,
+                )
+                if chat_members:
+                    reply_context["chat_members"] = chat_members
+                    reply_context["chat_member_total"] = chat_member_total
         if attachments:
             reply_context["attachments"] = attachments
 
