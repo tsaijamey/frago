@@ -455,8 +455,9 @@ def _launch_broker(cfg: dict) -> None:
 
 
 def _port_alive(port) -> bool:
+    # 回环探活只问本机 broker，不能让系统代理把它误判为离线。
     try:
-        urllib.request.urlopen(
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
             f"http://127.0.0.1:{port}/status", timeout=1
         ).read()
         return True
@@ -467,7 +468,7 @@ def _port_alive(port) -> bool:
 def _fetch_status(port):
     """取 broker /status。不可达返回 None，由自检标 unavailable。"""
     try:
-        with urllib.request.urlopen(
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
             f"http://127.0.0.1:{port}/status", timeout=2
         ) as resp:
             return json.loads(resp.read())

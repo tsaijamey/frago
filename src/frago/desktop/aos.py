@@ -220,7 +220,9 @@ def _timeout_payload(rec: dict, stopping: bool, waited: float,
 def get_status(rec: dict, timeout: float = 10.0) -> dict:
     url = f"http://127.0.0.1:{rec['port']}/status"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            url, timeout=timeout
+        ) as resp:
             return json.loads(resp.read())
     except Exception as exc:
         raise die(f"读不到 broker 状态（{url}）: {exc}") from None
@@ -1720,8 +1722,9 @@ def cmd_down(rec: dict) -> dict:
 
 def _cdp_answering(port: int) -> bool:
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version",
-                               timeout=1).read()
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            f"http://127.0.0.1:{port}/json/version", timeout=1
+        ).read()
         return True
     except Exception:
         return False
