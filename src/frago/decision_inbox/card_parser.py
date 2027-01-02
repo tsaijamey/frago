@@ -502,6 +502,7 @@ _FRAGO_ASK_READONLY_INSPECT_RE = re.compile(
     r"^\s*(?:cat|grep|rg|ag|sed|awk|head|tail|less|more|echo|printf|python\d*\s+-c)\b",
     re.IGNORECASE,
 )
+_ASK_TOOL_NAME_RE = re.compile(r"(?:^|[._:/-])ask(?:$|[._:/-])", re.IGNORECASE)
 
 
 def _extract_command_string(args_or_cmd: Any) -> str:
@@ -550,8 +551,8 @@ def is_frago_ask_command(tool_name: str, args_or_cmd: Any) -> bool:
             if _FRAGO_ASK_SEGMENT_RE.search(s) and not _FRAGO_ASK_HELP_RE.search(s):
                 return True
         return False
-    # 专用 MCP/内置 ask 工具允许通过名称匹配（但排除只读查询/帮助）
-    return bool("ask" in tname and not _FRAGO_ASK_HELP_RE.search(cmd))
+    # 专用 MCP/内置 ask 工具允许通过词边界名称匹配（排除 manage_task 等含 task 子串的工具与帮助命令）
+    return bool(_ASK_TOOL_NAME_RE.search(tname) and not _FRAGO_ASK_HELP_RE.search(cmd))
 
 
 def _is_standalone_decision_card_json(text: str) -> bool:

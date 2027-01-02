@@ -1293,8 +1293,31 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         is_frago_ask_command,
     )
 
+    _cmd_tool_names = frozenset(
+        {
+            "bash",
+            "run_command",
+            "terminal",
+            "shell",
+            "command",
+            "exec_command",
+            "shell_command",
+            "local_shell",
+        }
+    )
+    _ask_tool_name_re = re.compile(r"(?:^|[._:/-])ask(?:$|[._:/-])", re.IGNORECASE)
+    _cmd_exit_line_re = re.compile(r"(?m)^Command exited with code (\d+)\.\s*$")
+
+    def _is_cmd_or_ask_tool(name: str) -> bool:
+        norm = str(name or "").strip().lower()
+        if ":" in norm:
+            norm = norm.rsplit(":", 1)[-1]
+        return bool(norm in _cmd_tool_names or _ask_tool_name_re.search(norm))
+
     turn_tool_calls_by_id: dict[str, tuple[str, Any]] = {}
-    turn_cmd_call_queue: list[tuple[str, Any]] = []
+    # 按当前 PLANNER_RESPONSE 批记录完整调用队列 [(tc_id, tc_name, tc_args)]，
+    # 既支持按顺序配对无 call_id 的 TOOL_RESULT/GENERIC，也支持命令步并发乱序时精确找回 shell 调用。
+    pending_batch_calls: list[tuple[str, str, Any]] = []
     turn_tool_cards: list[dict[str, Any]] = []
     for record in records[last_user_pos + 1 :]:
         record_type = record.get("type")
@@ -1305,6 +1328,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             pending_cmd_daemon_flags = []
             pending_cmd_collab_flags = []
             planner_timer_durations = []
+            pending_batch_calls = []
             has_non_poll_tool = False
             for tc in record["tool_calls"]:
                 if not isinstance(tc, dict):
@@ -1324,8 +1348,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                     tc_args = tc.get("input")
                 if tc_id:
                     turn_tool_calls_by_id[tc_id] = (tc_name, tc_args)
-                if "run_command" in tc_name or "bash" in tc_name or "ask" in tc_name:
-                    turn_cmd_call_queue.append((tc_name, tc_args))
+                pending_batch_calls.append((tc_id, tc_name, tc_args))
                 if tc_name and tc_name not in _BG_POLL_ONLY_TOOLS:
                     has_non_poll_tool = True
                 if (
@@ -1342,6 +1365,24 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             if pending_bg_tasks and has_non_poll_tool:
                 post_bg_tool_calls = True
         elif record.get("status") == "RUNNING" and isinstance(record.get("content"), str):
+            # 命令/调度转入后台产生 RUNNING 步时，同步消费本批对应的待配调用，防止同批后续同步步错位
+            running_call_id = str(
+                record.get("tool_call_id") or record.get("call_id") or ""
+            ).strip()
+            if running_call_id:
+                for idx_b, (b_id, _b_name, _b_args) in enumerate(pending_batch_calls):
+                    if b_id == running_call_id:
+                        pending_batch_calls.pop(idx_b)
+                        break
+            elif pending_batch_calls:
+                popped_running = False
+                for idx_b, (_b_id, b_name, _b_args) in enumerate(pending_batch_calls):
+                    if _is_cmd_or_ask_tool(b_name) or "schedule" in b_name:
+                        pending_batch_calls.pop(idx_b)
+                        popped_running = True
+                        break
+                if not popped_running:
+                    pending_batch_calls.pop(0)
             if _BG_TASK_START_RE.search(record["content"]):
                 is_daemon_hint = _is_daemon_from_planner_context(
                     record,
@@ -1367,29 +1408,65 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_cmd_daemon_flags.pop(0)
             if pending_cmd_collab_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
                 pending_cmd_collab_flags.pop(0)
-            if pending_bg_tasks and str(record_type or "").strip().upper() not in _BG_POLL_ONLY_RECORD_TYPES:
+            rec_type_upper = str(record_type or "").strip().upper()
+            if pending_bg_tasks and rec_type_upper not in _BG_POLL_ONLY_RECORD_TYPES:
                 post_bg_tool_calls = True
-            # 提取本轮通过 frago (app )?ask 产出的结构化决策卡（支持 truncated_fields 回读 full 转录）
+            # 提取本轮通过 frago (app )?ask 产出的结构化决策卡（兼容 RUN_COMMAND / TOOL_RESULT / GENERIC 与 truncated_fields 回读）
             rec_call_id = str(
                 record.get("tool_call_id") or record.get("call_id") or ""
             ).strip()
+            raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
+            rec_tool_name = str(
+                record.get("tool_name") or record.get("name") or ""
+            ).strip().lower()
+            has_cmd_signature = (
+                rec_type_upper == "RUN_COMMAND"
+                or record.get("exit_code") is not None
+                or bool(_cmd_exit_line_re.search(raw_content))
+            )
             paired_call: tuple[str, Any] | None = None
             if rec_call_id and rec_call_id in turn_tool_calls_by_id:
                 paired_call = turn_tool_calls_by_id[rec_call_id]
-                if record_type == "RUN_COMMAND" and turn_cmd_call_queue:
-                    turn_cmd_call_queue.pop(0)
-            elif record_type == "RUN_COMMAND" and turn_cmd_call_queue:
-                paired_call = turn_cmd_call_queue.pop(0)
-            elif record_type == "RUN_COMMAND" and isinstance(record.get("command"), str):
-                paired_call = ("run_command", record.get("command"))
+                for idx_b, (b_id, _b_name, _b_args) in enumerate(pending_batch_calls):
+                    if b_id == rec_call_id:
+                        pending_batch_calls.pop(idx_b)
+                        break
+            elif rec_type_upper in ("RUN_COMMAND", "TOOL_RESULT", "GENERIC"):
+                if rec_tool_name:
+                    for idx_b, (_b_id, b_name, b_args) in enumerate(pending_batch_calls):
+                        if b_name == rec_tool_name:
+                            pending_batch_calls.pop(idx_b)
+                            paired_call = (b_name, b_args)
+                            break
+                    if paired_call is None and isinstance(record.get("command"), str):
+                        paired_call = (rec_tool_name, record.get("command"))
+                if paired_call is None and has_cmd_signature:
+                    for idx_b, (_b_id, b_name, b_args) in enumerate(pending_batch_calls):
+                        if _is_cmd_or_ask_tool(b_name):
+                            pending_batch_calls.pop(idx_b)
+                            paired_call = (b_name, b_args)
+                            break
+                if paired_call is None and pending_batch_calls and rec_type_upper in ("TOOL_RESULT", "GENERIC"):
+                    _b_id, b_name, b_args = pending_batch_calls.pop(0)
+                    paired_call = (b_name, b_args)
+                if paired_call is None and isinstance(record.get("command"), str):
+                    paired_call = (rec_tool_name or "run_command", record.get("command"))
             if paired_call is not None:
                 p_name, p_args = paired_call
                 rec_st_upper = str(record.get("status") or "").strip().upper()
-                step_is_err = rec_st_upper in (STATUS_ERROR, "FAILED", "CANCELED") or bool(
-                    record.get("is_error")
+                rec_exit_code = record.get("exit_code")
+                exit_code_err = (
+                    isinstance(rec_exit_code, int)
+                    and not isinstance(rec_exit_code, bool)
+                    and rec_exit_code != 0
+                )
+                step_is_err = (
+                    rec_st_upper in (STATUS_ERROR, "FAILED", "CANCELED", "CANCELLED")
+                    or bool(record.get("is_error"))
+                    or exit_code_err
                 )
                 if not step_is_err and is_frago_ask_command(p_name, p_args):
-                    raw_out = record.get("content") if isinstance(record.get("content"), str) else ""
+                    raw_out = raw_content
                     trunc = record.get("truncated_fields")
                     is_trunc = isinstance(trunc, list) and "content" in trunc
                     if is_trunc:
@@ -1398,11 +1475,13 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                         )
                         if full_out:
                             raw_out = full_out
-                    card_detail = extract_tool_decision_card_if_valid(
-                        p_name, p_args, raw_out, is_error=False
-                    )
-                    if card_detail is not None:
-                        turn_tool_cards.append(card_detail)
+                    exit_m = _cmd_exit_line_re.search(raw_out)
+                    if not (exit_m and int(exit_m.group(1)) != 0):
+                        card_detail = extract_tool_decision_card_if_valid(
+                            p_name, p_args, raw_out, is_error=False
+                        )
+                        if card_detail is not None:
+                            turn_tool_cards.append(card_detail)
 
         before_pending = set(pending_bg_tasks)
         before_timers = set(pending_timers)

@@ -405,6 +405,186 @@ class TestGap1FiveKernelToolDecisionCardExtraction:
         assert len(verdict.tool_decision_cards) == 1
         assert verdict.tool_decision_cards[0]["question"] == "Agy 直出卡"
 
+    def test_agy_new_tool_result_and_generic_without_call_id_and_anti_false_positive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from frago.session import agy_store
+
+        monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path))
+        agy_store.clear_poll_caches()
+
+        # 确认 manage_task 不会被子串 "ask" 误判为 ask 工具
+        assert is_frago_ask_command("manage_task", {"Action": "status", "TaskId": "t-1"}) is False
+        assert is_frago_ask_command("frago_ask", {"question": "选A还是B"}) is True
+
+        # Case 1: 新版 agy 将命令结果步记为 TOOL_RESULT 且无 tool_call_id / call_id
+        sid_tr = "agy-conv-tool-result-no-id"
+        logs_tr = tmp_path / "brain" / sid_tr / ".system_generated" / "logs"
+        logs_tr.mkdir(parents=True)
+        (logs_tr / "transcript_full.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "请发决策卡"}, ensure_ascii=False),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [
+                                {"name": "read_file", "args": {"Path": "/repo/card_parser.py"}},
+                                {"name": "run_command", "args": {"CommandLine": "frago app ask single-choice -q '新版TOOL_RESULT卡'"}},
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 3,
+                            "type": "TOOL_RESULT",
+                            "status": "DONE",
+                            "content": f"源码示例不应误抽: {_make_ask_json('源码示例误报')}",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 4,
+                            "type": "TOOL_RESULT",
+                            "status": "DONE",
+                            "content": _make_ask_json("新版TOOL_RESULT卡"),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "请拍板。"},
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        t_tr = agy_latest_turn(sid_tr)
+        assert t_tr is not None
+        assert len(t_tr.tool_decision_cards) == 1
+        assert t_tr.tool_decision_cards[0]["question"] == "新版TOOL_RESULT卡"
+
+        # Case 2: 真实新版 agy GENERIC 并发乱序 + manage_task 混排 + 非零退出码拦截 + 截断回读
+        sid_gen = "agy-conv-generic-parallel"
+        logs_gen = tmp_path / "brain" / sid_gen / ".system_generated" / "logs"
+        logs_gen.mkdir(parents=True)
+        # 2a) 报错退出 (exit_code=1 与 Command exited with code 1.) + 非 ask cat 命令均不得误抽
+        # 2b) [read_file, manage_task, run_command(ask)] 并发乱序：run_command 先完成带 exit_code=0
+        compact_gen = [
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "并发多工具请示"}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "cat sample_card.json"}},
+                        {"name": "run_command", "args": {"CommandLine": "frago app ask single-choice --bad-flag"}},
+                        {"name": "run_command", "args": {"CommandLine": "frago app ask single-choice --bad-flag-2"}},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "exit_code": 0,
+                    "content": f"Command exited with code 0.\n\nCommand output:\n{_make_ask_json('cat误报')}",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "exit_code": 1,
+                    "content": f"Command exited with code 1.\n\nCommand output:\n{_make_ask_json('exit1误报')}",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Created At: 2027-01-02\nCommand exited with code 2.\n\nCommand output:\n{_make_ask_json('textExit2误报')}",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "step_index": 6,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": "/repo/src/card_parser.py"}},
+                        {"name": "manage_task", "args": {"Action": "status", "TaskId": "t-1"}},
+                        {"name": "run_command", "args": {"CommandLine": "frago app ask single-choice -q 'GENERIC乱序回读卡'"}},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            # run_command 乱序先结束，且在 compact transcript.jsonl 中被截断
+            json.dumps(
+                {
+                    "step_index": 7,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "exit_code": 0,
+                    "content": 'Command exited with code 0.\n\nCommand output:\n{"frago_ui_component": "decision-card", "trunc...',
+                    "truncated_fields": ["content"],
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "step_index": 8,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Showing lines 1-50\n{_make_ask_json('读源码误报')}",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "step_index": 9,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Task: t-1\nStatus: DONE",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps({"step_index": 10, "type": "PLANNER_RESPONSE", "content": "请确认方案。"}, ensure_ascii=False),
+        ]
+        full_gen = list(compact_gen)
+        full_gen[6] = json.dumps(
+            {
+                "step_index": 7,
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 0,
+                "content": f"Command exited with code 0.\n\nCommand output:\n{_make_ask_json('GENERIC乱序回读卡')}",
+            },
+            ensure_ascii=False,
+        )
+        (logs_gen / "transcript.jsonl").write_text("\n".join(compact_gen) + "\n", encoding="utf-8")
+        (logs_gen / "transcript_full.jsonl").write_text("\n".join(full_gen) + "\n", encoding="utf-8")
+
+        t_gen = agy_latest_turn(sid_gen)
+        assert t_gen is not None
+        assert [c["question"] for c in t_gen.tool_decision_cards] == ["GENERIC乱序回读卡"]
+
+        # 仅保留 transcript.jsonl 时（仍走 truncated_fields 回读 full）也正常提取
+        agy_store.clear_poll_caches()
+        t_gen_compact = agy_latest_turn(sid_gen)
+        assert t_gen_compact is not None
+        assert [c["question"] for c in t_gen_compact.tool_decision_cards] == ["GENERIC乱序回读卡"]
+
     def test_codex_store_and_adapter_extract_tool_decision_cards(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
