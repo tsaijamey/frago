@@ -85,6 +85,51 @@ async def test_on_failure_restarts_after_nonzero_exit():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reset_code,reset_duration,policy",
+    [(1, 8, "on-failure"), (0, 1, "always"), (-15, 1, "always"), (-2, 1, "always")],
+)
+async def test_crash_backoff_grows_until_a_stable_or_clean_run(
+    monkeypatch, reset_code, reset_duration, policy
+):
+    from types import SimpleNamespace
+
+    from frago.server.services import recipe_supervisor
+
+    spec = SupervisedRecipe(
+        recipe="x", restart_policy=policy,
+        initial_backoff=2, max_backoff=8, startup_delay=0,
+    )
+    procs = [_FakeProc(1) for _ in range(4)]
+    procs.extend([_FakeProc(reset_code), _FakeProc(1), _FakeProc(0)])
+    sup = _supervisor(spec, procs)
+    durations = iter([1, 1, 1, 1, reset_duration, 1, 0])
+    delays = []
+    clock = 0.0
+
+    async def fake_pump(proc):
+        nonlocal clock
+        clock += next(durations)
+        if policy == "always" and len(sup._spawn_calls) == 7:
+            sup._stop_event.set()
+
+    async def expire(awaitable, timeout):
+        awaitable.close()
+        delays.append(timeout)
+        raise TimeoutError
+
+    monkeypatch.setattr(sup, "_pump", fake_pump)
+    monkeypatch.setattr(recipe_supervisor, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(recipe_supervisor.asyncio, "wait_for", expire)
+
+    await sup.run()
+
+    # Four short crashes grow to the cap; a stable or clean run resets it.
+    assert delays == [2, 4, 8, 8, 2, 4]
+    assert len(sup._spawn_calls) == 7
+
+
+@pytest.mark.asyncio
 async def test_on_failure_stops_after_clean_exit():
     """on-failure: a clean exit (0) on the first run means no restart."""
     spec = SupervisedRecipe(
