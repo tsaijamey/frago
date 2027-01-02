@@ -154,6 +154,11 @@ _AUTOCOMPLETE_POPUP_RE = re.compile(
     r"(?m)^\s*↑/↓\s+Navigate\s*·\s*enter\s+Select\s*·\s*tab\s+Complete\b"
 )
 _POPUP_DISMISS_SETTLE_DELAY_S = 0.2
+_SURVEY_DISMISS_POLLS = 6
+_OPTIONAL_SURVEY_RE = re.compile(
+    r"(?im)^[ \t]*How['’]s the CLI experience so far\?[ \t]*Help us improve:[ \t]*\n"
+    r"[ \t]*\[1\]\s+Good\s+\[2\]\s+Fine\s+\[3\]\s+Bad\s+\[0\]\s+Skip[ \t]*$"
+)
 
 # 非目标单栏对话视图标识（PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1）：
 # 1. Agent View 分栏标识严格收敛至顶部标题区（前 4 非空行）与底部状态栏（后 6 非空行），
@@ -228,6 +233,7 @@ class _AgyReady:
     只看输入框的话，忙碌中那一拍同样命中（输入框本来就空着），提示词会在模型还在
     干活时被投进去。状态栏那一句才是三态真正的分界；同时必须排除明确的分栏视图，
     但不拦截 ``◆ New conversation``，确保全新裸起会话冷启动零回归。
+    可跳过的满意度调研也会显示就绪栏；由 _submit 前置确认实际输入框后才投喂。
     """
 
     name = "agy-ready"
@@ -1155,6 +1161,50 @@ def _has_autocomplete_popup(pane: str) -> bool:
     return bool(_AUTOCOMPLETE_POPUP_RE.search(tail) and _ESC_CANCEL.search(tail))
 
 
+def _has_optional_survey(pane: str) -> bool:
+    """Only recognize the exact, dismissible survey in the idle controls, not quoted text."""
+    tail = _control_tail(pane)
+    return bool(
+        tail
+        and _FOOTER_READY.matches(tail)
+        and not _has_idle_input_box(tail)
+        and not _has_live_spinner(pane)
+        and not is_agent_view_split(pane)
+        and _OPTIONAL_SURVEY_RE.search(tail)
+    )
+
+
+def _dismiss_optional_survey(
+    session: TmuxAgentSession, *, had_baseline: bool = False
+) -> str | None:
+    """Skip once, and require a fresh, idle input box before any prompt is sent."""
+    pane = _capture_pane_safe(session)
+    if is_view_drifted(pane, had_baseline=had_baseline) or _has_live_spinner(pane):
+        return None
+    if _has_optional_survey(pane):
+        # A model can quote the exact survey. Only send Skip when its
+        # lines are outside assistant/tool output blocks.
+        dialog = "\n".join(_filter_dialog_tail_lines(pane))
+        if not _OPTIONAL_SURVEY_RE.search(dialog):
+            return None
+        session.send_keys("0")
+        for _ in range(_SURVEY_DISMISS_POLLS):
+            session._sleep(_POPUP_DISMISS_SETTLE_DELAY_S)
+            pane = _capture_pane_safe(session)
+            if is_view_drifted(pane, had_baseline=had_baseline) or _has_live_spinner(pane):
+                return None
+            if _READY.matches(pane) and _has_idle_input_box(_control_tail(pane)):
+                return pane
+        return None
+    if (
+        not is_view_drifted(pane, had_baseline=had_baseline)
+        and _READY.matches(pane)
+        and _has_idle_input_box(_control_tail(pane))
+    ):
+        return pane
+    return None
+
+
 _BG_FOOTER_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _BG_FOOTER_TASKS_RE = re.compile(r"\b[1-9]\d*\s+tasks?\s*[·•]\s*/tasks\b", re.IGNORECASE)
 _BG_FOOTER_RUNNING_RE = re.compile(
@@ -1258,6 +1308,10 @@ def _clear_input(session: TmuxAgentSession) -> bool:
     """清空 agy 输入框残留并经探针字符重绘确认缓冲区已空。"""
     for _ in range(_CLEAR_RETRIES):
         pane_before = _capture_pane_safe(session)
+        if _has_optional_survey(pane_before):
+            return _dismiss_optional_survey(
+                session, had_baseline=bool(getattr(session, "native_session_id", False))
+            ) is not None
         if pane_before and _AUTOCOMPLETE_POPUP_RE.search(_control_tail(pane_before, lines=10)):
             with contextlib.suppress(Exception):
                 session.send_keys("Escape")
@@ -1429,6 +1483,20 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
                 tail=pane_now[-400:],
                 error_kind="view_drifted",
             )
+    # The ready footer also appears on this dismissible modal. Verify the
+    # actual input after skipping rather than sending prompt text into it.
+    if _has_optional_survey(pane_now):
+        refreshed = _dismiss_optional_survey(session, had_baseline=had_baseline)
+        if refreshed is None:
+            sid = str(getattr(session, "session_id", None) or "")
+            raise TmuxSendError(
+                sid,
+                "agy optional survey did not return to a verified idle input box; prompt not sent",
+                tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                tail=_capture_pane_safe(session)[-400:],
+                error_kind="other",
+            )
+        pane_now = refreshed
     prepared = _prepare_agy_prompt(prompt, session_id=session.session_id)
     squeezed_tail = "".join(prepared.split())[-_TAIL_CHARS:]
     if squeezed_tail:
@@ -1586,6 +1654,7 @@ _FATAL_NETWORK_ERROR_RE = re.compile(
     r"(?i:"
     r"connection\s+(?:refused|reset|closed|timed\s*out|lost|aborted|error)"
     r"|network\s+(?:error|unreachable|is\s+down|disconnected)"
+    r"|network\s+issue\s+connecting\s+to\s+the\s+server"
     r"|no\s+internet(?:\s+connection)?"
     r"|dial\s+tcp\b"
     r"|no\s+such\s+host"
@@ -1596,6 +1665,9 @@ _FATAL_NETWORK_ERROR_RE = re.compile(
     r"|fetch\s+failed"
     r"|the\s+stream\s+was\s+interrupted"
     r"|unexpected\s+eof"
+    r'|(?:post|get|put|patch|delete|head|options)\s+"[^"\n]+":\s*eof\b'
+    r"|\bcontext\s+deadline\s+exceeded\b"
+    r"|\bstream\s+idle\s+timeout\b"
     r"|failed\s+to\s+connect"
     r"|unable\s+to\s+(?:connect|reach)"
     r"|\b(?:unavailable|unauthenticated|deadline_exceeded)\b"
@@ -1891,6 +1963,11 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 marker=f"{turn.turn_id or '0'}:shell-exited",
                 status="error",
             )
+        if turn.error and any(
+            _RETRYING_HINT_RE.search(line) for line in _filter_dialog_tail_lines(pane_now)
+        ):
+            _reset_idle_streak(session)
+            return CompletionVerdict(done=False, text=None, marker=turn.turn_id)
         if turn.error and (
             (pane_now and _READY.matches(pane_now))
             or (_is_fatal_system_error(turn.error) and not _has_live_spinner(pane_now))
