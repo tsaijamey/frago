@@ -93,6 +93,7 @@ def test_config_mutations_append_audit_log_and_runtime_updates_do_not(tmp_path: 
 async def test_notify_delivery_failure_logs_error_and_escalates(tmp_path: Path, caplog) -> None:
     """#125 (PM-RELEASE-20261204-SCHEDULE-NOTIFY-ERR-1): notify error must log, count, and escalate."""
     from unittest.mock import AsyncMock, patch
+
     from frago.server.services import schedule_executor as ex
 
     svc = _make_service(tmp_path)
@@ -125,3 +126,23 @@ async def test_notify_delivery_failure_logs_error_and_escalates(tmp_path: Path, 
     assert any("notify delivery failed" in r.message and "HTTP 401" in r.message for r in caplog.records)
     assert len(pa_notices) == 1
     assert "通知推送失败" in pa_notices[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_native_history_uses_the_exact_execution_timestamp(tmp_path, monkeypatch):
+    from frago.server.services import schedule_executor as ex
+
+    svc = _make_service(tmp_path)
+    schedule = svc.add_schedule(command="synthetic", interval_seconds=60, notify={"on": "never"})
+    calls = []
+
+    async def fake_run(schedule):
+        calls.append(schedule["_triggered_at"])
+        return ex.RunOutcome(ok=True, kind="command", digest="native")
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run)
+    await svc._execute_native(schedule)
+    row = svc.list_schedules()[0]["history"][-1]
+    assert row["manual"] is False
+    assert calls == [row["triggered_at"]]
+    assert row["triggered_at"]

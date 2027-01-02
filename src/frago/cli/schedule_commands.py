@@ -501,7 +501,7 @@ def schedule_history(schedule_id: str):
         return
 
     click.echo(f"Execution history for {schedule_id} ({target.get('name', '')}):")
-    click.echo(f"{'#':<4} {'Triggered At':<22} {'Status':<14} {'Task ID'}")
+    click.echo(f"{'#':<4} {'Triggered At':<22} {'Origin':<11} {'Status':<14} {'Task ID'}")
     click.echo("-" * 70)
 
     for i, entry in enumerate(reversed(history), 1):
@@ -515,7 +515,12 @@ def schedule_history(schedule_id: str):
             triggered = triggered[:19]
         status = entry.get("status") or "—"
         task_id = entry.get("task_id") or "—"
-        click.echo(f"{i:<4} {triggered:<22} {status:<14} {task_id}")
+        origin = "unknown"
+        if entry.get("manual") is True:
+            origin = "manual"
+        elif entry.get("manual") is False and entry.get("triggered_at"):
+            origin = "scheduled"
+        click.echo(f"{i:<4} {triggered:<22} {origin:<11} {status:<14} {task_id}")
 
 
 @schedule_group.command(name="run", cls=AgentFriendlyCommand)
@@ -523,6 +528,8 @@ def schedule_history(schedule_id: str):
 def schedule_run(schedule_id: str):
     """Manually trigger a schedule once (does not affect regular schedule cycle)."""
     import asyncio
+
+    from frago.server.services.scheduler_service import ScheduleAlreadyRunningError, _now_utc
 
     service = _get_scheduler_service()
     schedules = service.list_schedules()
@@ -540,13 +547,25 @@ def schedule_run(schedule_id: str):
     kind = target.get("kind") or ("recipe" if target.get("recipe") else "prompt")
 
     click.echo(f"Triggering schedule {schedule_id} ({target.get('name', '')}) — {kind}...")
-    asyncio.run(service._execute_native(target))
+    triggered_at = _now_utc().isoformat()
+    try:
+        asyncio.run(service.run_manual(target, triggered_at=triggered_at))
+    except ScheduleAlreadyRunningError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     # 重新读盘拿这一轮的结果，别拿内存里那份旧的报给人看
     for s in service.list_schedules():
         if s["id"] != schedule_id:
             continue
-        last = (s.get("history") or [])[-1] if s.get("history") else {}
+        last = next(
+            (
+                row for row in reversed(s.get("history") or [])
+                if row.get("manual") is True and row.get("triggered_at") == triggered_at
+            ),
+            None,
+        )
+        if last is None:
+            raise click.ClickException("Schedule ran but its result could not be found in history.")
         click.echo(f"  Status: {last.get('status', '?')}  ({last.get('duration_ms', 0)}ms)")
         if last.get("error"):
             click.echo(f"  Error: {last['error']}")
@@ -554,4 +573,5 @@ def schedule_run(schedule_id: str):
             click.echo(f"  Notified: {last.get('notify_status')}（{last.get('notify_reason')}）")
         else:
             click.echo(f"  未通知：{last.get('notify_reason', '—')}")
-        break
+        return
+    raise click.ClickException("Schedule ran but its result could not be found in history.")
