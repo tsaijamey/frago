@@ -111,7 +111,7 @@ def _make_job(
 def test_top3_ontology_classes_and_contracts_registered() -> None:
     insp = OntologyIntrospector()
     assert insp.validate_schema_integrity() == []
-    assert insp.schema["ontology_version"] == "1.10.0"
+    assert insp.schema["ontology_version"] == "1.11.0"
 
     cls_spec = insp.get_domain_class("CallbackWatcherOwnershipState")
     assert cls_spec is not None

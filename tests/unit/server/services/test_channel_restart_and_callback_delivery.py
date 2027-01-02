@@ -96,7 +96,7 @@ def test_ontology_v180_projection_isolation_and_credential_sanitization(
 ) -> None:
     """PM Condition 1 & 2: Ontology v1.8.0, public projection omits reply_context_json, secrets stripped."""
     insp = OntologyIntrospector()
-    assert insp.schema["ontology_version"] == "1.10.0"
+    assert insp.schema["ontology_version"] == "1.11.0"
     assert insp.validate_schema_integrity() == []
 
     state_cls = insp.get_domain_class("ChannelConversationBindingState")

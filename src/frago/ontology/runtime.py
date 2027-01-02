@@ -146,6 +146,39 @@ class ReportingAudienceState(StrEnum):
     INTERNAL_COLLAB = "internal_collab"
 
 
+class TurnHumanOutputState(StrEnum):
+    PENDING = "pending"
+    READY = "ready"
+    SKIPPED = "skipped"
+    FALLBACK_RAW = "fallback_raw"
+
+
+class HumanOutputReasonCode(StrEnum):
+    SHORT_REPLY = "short_reply"
+    AUDIENCE_EXCLUDED = "audience_excluded"
+    ORIGIN_EXCLUDED = "origin_excluded"
+    OBSERVER_UNCONFIGURED = "observer_unconfigured"
+    ASK_UNSUPPORTED = "ask_unsupported"
+    TIMEOUT = "timeout"
+    GUARD_REJECTED = "guard_rejected"
+    MODEL_ERROR = "model_error"
+
+
+HUMAN_OUTPUT_STATUSES: tuple[str, ...] = tuple(s.value for s in TurnHumanOutputState)
+HUMAN_OUTPUT_REASON_CODES: tuple[str, ...] = tuple(r.value for r in HumanOutputReasonCode)
+HUMAN_OUTPUT_POLICY_DEFAULTS: dict[str, Any] = {
+    "policy_version": "1.0.0",
+    "enabled": True,
+    "eligible_audiences": ("human_direct",),
+    "excluded_origins": ("worker", "schedule"),
+    "min_raw_chars_threshold": 140,
+    "recent_turns_window": 5,
+    "outbound_wait_timeout_seconds": 10.0,
+    "background_timeout_seconds": 30.0,
+    "model_role": "observer",
+}
+
+
 class GovernanceProfile(StrEnum):
     MINIMAL_GUARDRAIL = "norm:governance:minimal_guardrail"
     WORKBENCH_ORCHESTRATED = "norm:governance:workbench_orchestrated"
@@ -5470,6 +5503,111 @@ def build_sync_collaborative_decision_doc_contract(
             "tenant_trust_tier": str,
             "irreversible": bool,
             "destructive_clear_requested": bool,
+        },
+        return_type=dict,
+    )
+
+
+def build_synthesize_human_output_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `synthesize_human_output` kinetic action contract (v1.11.0)."""
+
+    def _valid_session_id(args: Mapping[str, Any]) -> bool:
+        return bool(str(args.get("session_id") or "").strip())
+
+    def _valid_turn_marker(args: Mapping[str, Any]) -> bool:
+        return bool(str(args.get("turn_marker") or "").strip())
+
+    def _valid_audience(args: Mapping[str, Any]) -> bool:
+        aud = str(args.get("audience") or "").strip()
+        return aud in REPORTING_AUDIENCE_STATES
+
+    def _valid_origin(args: Mapping[str, Any]) -> bool:
+        ori = str(args.get("origin") or "").strip()
+        return ori in SESSION_VALID_ORIGINS
+
+    def _transcript_readonly(args: Mapping[str, Any]) -> bool:
+        return args.get("mutate_transcript_requested", False) is False
+
+    def _post_valid_projection(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        status = str(res.get("status") or "").strip()
+        if status not in HUMAN_OUTPUT_STATUSES:
+            return False
+        rc = res.get("reason_code")
+        if rc is not None and str(rc) not in HUMAN_OUTPUT_REASON_CODES:
+            return False
+        if status == TurnHumanOutputState.READY.value:
+            if not str(res.get("text") or "").strip():
+                return False
+        if status in (TurnHumanOutputState.SKIPPED.value, TurnHumanOutputState.FALLBACK_RAW.value):
+            if rc is None:
+                return False
+        return True
+
+    def _inv_no_secret_or_private_path_in_human_text(ctx: Mapping[str, Any]) -> bool:
+        if "result" not in ctx:
+            return True
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        if str(res.get("status") or "") != TurnHumanOutputState.READY.value:
+            return True
+        text = str(res.get("text") or "")
+        return not bool(_COLLAB_FORBIDDEN_LEAK_RE.search(text))
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "synthesize_human_output",
+        preconditions=(
+            ConditionCheck(
+                description="session_id MUST be a non-empty string.",
+                predicate=_valid_session_id,
+            ),
+            ConditionCheck(
+                description="turn_marker MUST be a non-empty idempotency key.",
+                predicate=_valid_turn_marker,
+            ),
+            ConditionCheck(
+                description="audience MUST belong to ReportingAudienceState.allowed_values.",
+                predicate=_valid_audience,
+            ),
+            ConditionCheck(
+                description="origin MUST belong to SessionOriginState.allowed_values.",
+                predicate=_valid_origin,
+            ),
+            ConditionCheck(
+                description="Synthesis MUST NEVER request mutation of raw session transcript files.",
+                predicate=_transcript_readonly,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Raw session transcript files MUST remain untouched (read-only invariant).",
+                predicate=_transcript_readonly,
+            ),
+            ConditionCheck(
+                description="Ready human_text MUST NOT leak secrets, tokens, or local /Users/ private paths.",
+                predicate=_inv_no_secret_or_private_path_in_human_text,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Result MUST expose a valid TurnHumanOutputState status, controlled reason_code when skipped/fallback_raw, and non-empty text when ready.",
+                predicate=_post_valid_projection,
+            ),
+        ),
+        input_types={
+            "session_id": str,
+            "family": str,
+            "turn_marker": str,
+            "raw_text": str,
+            "audience": str,
+            "origin": str,
+            "mutate_transcript_requested": bool,
         },
         return_type=dict,
     )

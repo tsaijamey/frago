@@ -74,7 +74,7 @@ FEISHU_CONSOLE_HTML = (
 class TestStep2OntologyAndReplyStylePresets:
     def test_ontology_declares_reply_style_policy_and_capability(self) -> None:
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.10.0"
+        assert insp.schema["ontology_version"] == "1.11.0"
         assert insp.validate_schema_integrity() == []
 
         bundle = get_channel_policy("feishu")

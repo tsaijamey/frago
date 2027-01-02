@@ -125,7 +125,7 @@ def _write_multi_bot_config(tmp_path: Path) -> Path:
 class TestStep1OntologyV190:
     def test_ontology_v190_schema_and_tenant_trust_tier_class(self) -> None:
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.10.0"
+        assert insp.schema["ontology_version"] == "1.11.0"
         assert insp.validate_schema_integrity() == []
 
         tier_cls = insp.get_domain_class("ChannelTenantTrustTier")

@@ -8,6 +8,7 @@ _transcript_watch_loop / _watch_tick 逐字一致（self → svc）。
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import time
@@ -901,8 +902,59 @@ async def flush_conv_delivery(
         if tool_cards:
             route_payload["tool_decision_cards"] = tool_cards
 
+        # 后端本体统一「人类输出（HumanOutput）」外渠接入（PM-RELEASE-20270102-ONTOLOGY-HUMAN-OUTPUT-1）：
+        # 先剥离并保全决策卡围栏，仅把纯正文送转译；同步等待上限 10s，超时即刻放行原稿不二次刷屏。
+        outbound_text = text
+        if text and session_id:
+            try:
+                from frago.decision_inbox.card_parser import split_text_and_decision_card
+                from frago.server.services.human_output_service import get_human_output_service
+                from frago.session import record_reader
+
+                _clean_before_ho, parsed_card_before_ho = split_text_and_decision_card(text)
+                if (
+                    isinstance(parsed_card_before_ho, dict)
+                    and not isinstance(route_payload.get("decision_card"), dict)
+                ):
+                    route_payload["decision_card"] = parsed_card_before_ho
+
+                ho_family: str | None = None
+                try:
+                    ho_family = record_reader.detect_family(session_id)
+                except Exception:  # noqa: BLE001
+                    ho_family = str(route_payload.get("agent_kernel") or "").strip() or None
+
+                if ho_family:
+                    ho_svc = get_human_output_service()
+                    with contextlib.suppress(RuntimeError):
+                        ho_svc.set_loop(asyncio.get_running_loop())
+                    ho_audience = str(route_payload.get("audience") or "human_direct").strip() or "human_direct"
+                    ho_origin = str(route_payload.get("origin") or "channel").strip() or "channel"
+                    ho_res = await ho_svc.resolve_for_outbound(
+                        session_id=session_id,
+                        family=ho_family,
+                        turn_marker=marker,
+                        raw_text=text,
+                        audience=ho_audience,
+                        origin=ho_origin,
+                    )
+                    if ho_res.get("use_human"):
+                        outbound_text = str(ho_res.get("outbound_text") or text)
+                        if (
+                            isinstance(ho_res.get("decision_card"), dict)
+                            and not isinstance(route_payload.get("decision_card"), dict)
+                        ):
+                            route_payload["decision_card"] = ho_res["decision_card"]
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "HumanOutput outbound synthesis fallback to raw (conv=%s sid=%s)",
+                    conv_key,
+                    session_id,
+                    exc_info=True,
+                )
+
         try:
-            deliver_res = await svc.deliver(text, route_payload)
+            deliver_res = await svc.deliver(outbound_text, route_payload)
         except Exception:
             logger.exception(
                 "Transcript watcher: deliver raised for conv=%s marker=%s; keeping marker unadvanced",
@@ -943,10 +995,23 @@ async def watch_tick(svc: Any, fallback_key: str) -> None:
                 ordered_keys.append(key)
                 seen.add(key)
 
-    for key in ordered_keys:
-        await flush_conv_delivery(
-            svc,
-            key,
-            fallback_key=fallback_key,
-            bypass_mtime_cache=False,
-        )
+    if not ordered_keys:
+        return
+
+    # 多会话并发调度（带并发上限，保留单会话 _delivery_lock_for 防重入），
+    # 解除单会话 HumanOutput 10s 等待对同拍其他会话出站的串行阻塞。
+    sem = asyncio.Semaphore(4)
+
+    async def _flush_one(conv_key: str) -> None:
+        async with sem:
+            await flush_conv_delivery(
+                svc,
+                conv_key,
+                fallback_key=fallback_key,
+                bypass_mtime_cache=False,
+            )
+
+    results = await asyncio.gather(*(_flush_one(k) for k in ordered_keys), return_exceptions=True)
+    for conv_key, outcome in zip(ordered_keys, results, strict=False):
+        if isinstance(outcome, Exception):
+            logger.exception("Transcript watcher: flush_conv_delivery failed for conv=%s", conv_key, exc_info=outcome)

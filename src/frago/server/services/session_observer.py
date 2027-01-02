@@ -1710,6 +1710,14 @@ class SessionObserver:
             # 没绑不写任何文件：一场只是被点开看了一眼的会话，不该因此多出一个目录。
             return {"skipped": "unbound", "trigger": trigger}
 
+        # 同会话优先级协调（PM-RELEASE-20270102-ONTOLOGY-HUMAN-OUTPUT-1）：
+        # 轮次收尾若 HumanOutput 正在转译面向人类的终答，旁路观察器礼让其优先用完 observer 模型位，防同刻双发撞限流。
+        if trigger in ("turn", SETTLE_TRIGGER):
+            with contextlib.suppress(Exception):
+                from frago.server.services.human_output_service import get_human_output_service
+
+                get_human_output_service().wait_session_priority(session_id, timeout_s=12.0)
+
         family = self._family(session_id)
         directory = self._dir(session_id, family)
         slots = load_slots(directory, session_id, family)

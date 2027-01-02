@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "ontology_id": "frago-agent-os-ontology",
-  "ontology_version": "1.10.0",
+  "ontology_version": "1.11.0",
   "description": "frago Agent OS 操作型本体（Operational Ontology）全量原始数据模型：覆盖五根支柱与全部 26 个子系统目录的业务概念，基于三轴正交超类、OntoClean 刚性公理、一等公民关系代数与三层同心圆动作契约。",
   "orthogonal_axes": {
     "mereotemporality": {
@@ -2014,6 +2014,46 @@
           "src/frago/resources/recipes/atomic/system/feishu_decision_doc/recipe.py"
         ],
         "description": "依附于 ExternalManagedAsset（decision_sync_doc）的反刚性单事务决策项流转态（~R）：映射三栏活看板分区（pending_human -> 待你拍板；in_progress / blocked -> 进行中；completed / superseded -> 已完成）。"
+      },
+      {
+        "class_id": "TurnHumanOutputState",
+        "pillar": "5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "HumanOutputArtifact",
+        "allowed_values": [
+          "pending",
+          "ready",
+          "skipped",
+          "fallback_raw"
+        ],
+        "controlled_reason_codes": [
+          "short_reply",
+          "audience_excluded",
+          "origin_excluded",
+          "observer_unconfigured",
+          "ask_unsupported",
+          "timeout",
+          "guard_rejected",
+          "model_error"
+        ],
+        "projection_fields": [
+          "status",
+          "text",
+          "reason_code",
+          "turn_marker",
+          "record_id",
+          "covered_record_ids",
+          "artifact_refs",
+          "model_role",
+          "generated_at"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#TurnHumanOutputState",
+          "src/frago/ontology/runtime.py#HumanOutputReasonCode",
+          "src/frago/session/human_output.py",
+          "src/frago/server/services/human_output_service.py"
+        ],
+        "description": "依附于单次会话收尾轮次的人类输出转译反刚性投影态（~R）：在 pending / ready / skipped / fallback_raw 四态间收敛，供 WebUI 与所有外部消息通道（飞书、Slack 等）统一只读消费，未就绪或降级时无缝回退原始终答。"
       }
     ],
     "Occurrent.Process": [
@@ -3285,6 +3325,43 @@
           "src/frago/agent_driver/tmux_session.py"
         ],
         "description": "受管内核启动就绪治理策略规范体（+R）：划定四档消解阶梯（Tier A source_env_or_flag 会话级源头静音、Tier B idempotent_config_seed 幂等补缺、Tier C pre_ready_modal_dismiss 就绪前良性弹窗单键兜底、Tier D fail_fast_human_required 秒级中断交人）及五条不可逾越的治理红线。"
+      },
+      {
+        "class_id": "HumanOutputPolicy",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "policy_version": "1.0.0",
+        "standard_instances": [
+          "norm:human_output:default_v1"
+        ],
+        "enabled": true,
+        "eligible_audiences": [
+          "human_direct"
+        ],
+        "excluded_origins": [
+          "worker",
+          "schedule"
+        ],
+        "min_raw_chars_threshold": 140,
+        "recent_turns_window": 5,
+        "outbound_wait_timeout_seconds": 10,
+        "background_timeout_seconds": 30,
+        "model_role": "observer",
+        "invariants": [
+          "原始会话零侵入：严禁修改任何内核的原始会话记录文件，人话映射一律写入同目录独立旁挂文件 human-outputs.jsonl。",
+          "结构化载荷零吞损：送转译模型前必须确定性剥离并保全 answer-needed-by-human / decision-card 围栏与 frago_ui_component JSON 块，只转译纯业务正文。",
+          "全量提及保真：原稿中的全部飞书 <at> 标签集合须在转译结果中完整保留，缺失则按原顺序确定性补回，异常降级 fallback_raw。",
+          "非阻塞与三级降级：外渠单会话同步等待上限 10s，超时即刻放行原稿不二次刷屏；未绑 observer 角色或旧版 frago-core 无 ask 时静默降级 fallback_raw。",
+          "通道中立与防泄漏：human_text 不含 file://、私有绝对路径、密钥明文或平台专属包裹，同时确定性提取只读 artifact_refs 供 WebUI 一键预览。"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#HUMAN_OUTPUT_POLICY_DEFAULTS",
+          "src/frago/ontology/runtime.py#build_synthesize_human_output_contract",
+          "src/frago/session/human_output.py",
+          "src/frago/server/services/human_output_service.py"
+        ],
+        "description": "跨通道统一人类输出治理策略规范体（+R）：声明面向人类直连会话（human_direct）默认启用、排除 worker/schedule 发起源、140 字短回复跳过与技术噪声例外、10 秒外渠等待超时降级、以及决策卡/图片块/<at> 全量保真红线（PM-RELEASE-20270102-ONTOLOGY-HUMAN-OUTPUT-1）。"
       }
     ],
     "NormativeEntity.Contract": [
@@ -3515,6 +3592,18 @@
           "src/frago/whisper/crypto_bridge.py#init_invite"
         ],
         "description": "隔空加密建交的一次性邀请密文制品（fgw1_ 前缀，+R）：由 frago-core 闭源二进制用内置固定密钥对两段信息认证加密并按位交错生成，激活或拒收后立即作废。"
+      },
+      {
+        "class_id": "HumanOutputArtifact",
+        "pillar": "5. 边界 / 3. 记忆与召回",
+        "rigidity": "+R",
+        "identity": "session_id",
+        "storage_filename": "human-outputs.jsonl",
+        "current_code_locations": [
+          "src/frago/session/human_output.py",
+          "src/frago/server/services/human_output_service.py"
+        ],
+        "description": "依附于 SessionTranscriptArtifact 的独立旁挂人类输出映射档案（+R，同目录 human-outputs.jsonl，与 observer-slots.json 隔离）：维护单调递增会话水标 human_output_rev 及每轮收尾输出（turn_marker / record_id / covered_record_ids / raw_sha256）到通道中立人话正文与只读 artifact_refs 的映射，严禁修改任何内核原始会话文件。"
       }
     ]
   },
@@ -5967,6 +6056,63 @@
           ],
           "produces": [
             "CollaborativeDocItemState"
+          ]
+        }
+      }
+    },
+    {
+      "action_id": "synthesize_human_output",
+      "lifecycle_status": "active",
+      "parameters": [
+        "session_id",
+        "family",
+        "turn_marker",
+        "raw_text",
+        "audience",
+        "origin",
+        "mutate_transcript_requested"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | AgentKernel | DomainEmployeeRole",
+        "target_range": "HumanOutputArtifact",
+        "input_types": {
+          "session_id": "str",
+          "family": "str",
+          "turn_marker": "str",
+          "raw_text": "str",
+          "audience": "str",
+          "origin": "str",
+          "mutate_transcript_requested": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError",
+          "PostconditionViolationError",
+          "InvariantViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "session_id and turn_marker MUST be non-empty strings.",
+          "audience MUST belong to ReportingAudienceState.allowed_values and origin MUST belong to SessionOriginState.allowed_values.",
+          "mutate_transcript_requested MUST be False (read-only transcript invariant)."
+        ],
+        "postconditions": [
+          "Result MUST return a valid TurnHumanOutputState status (pending/ready/skipped/fallback_raw).",
+          "When status is ready, text MUST be non-empty; when skipped or fallback_raw, reason_code MUST belong to controlled_reason_codes."
+        ],
+        "invariants": [
+          "Raw session transcript files MUST NEVER be mutated.",
+          "Structured decision cards, frago_ui_component blocks, and all <at> mention tags MUST NOT be lost during translation.",
+          "Ready human_text MUST NOT leak plaintext secrets, tokens, or local /Users/ private paths."
+        ],
+        "side_effects": {
+          "mutates": [
+            "HumanOutputArtifact"
+          ],
+          "produces": [
+            "TurnHumanOutputState"
           ]
         }
       }

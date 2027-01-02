@@ -1703,3 +1703,146 @@ def reconcile_zombies_cmd(
         click.echo(f"  {tier_name}: {len(items)}")
 
 
+@session_group.command("humanize", cls=AgentFriendlyCommand)
+@click.argument("session_id", required=False, default=None)
+@click.option(
+    "--turns",
+    type=int,
+    default=5,
+    show_default=True,
+    help="Recent turn window to include as context summary.",
+)
+@click.option(
+    "--stdin",
+    "read_stdin",
+    is_flag=True,
+    help="Read draft final output text from stdin instead of session tail.",
+)
+@click.option(
+    "--text",
+    "draft_text",
+    type=str,
+    default=None,
+    help="Explicit draft final output text to humanize.",
+)
+@click.option(
+    "--save",
+    is_flag=True,
+    default=False,
+    help="Persist the synthesized projection into sidecar human-outputs.jsonl.",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Bypass cached HumanOutput projection and re-run synthesis.",
+)
+@click.option("--json", "json_output", is_flag=True, help="Output in JSON format")
+def humanize_cmd(
+    session_id: str | None,
+    turns: int,
+    read_stdin: bool,
+    draft_text: str | None,
+    save: bool,
+    force: bool,
+    json_output: bool,
+) -> None:
+    """Translate a session's stop-turn output into human-readable prose via frago-core.
+
+    Reads the session's sidecar progress slots and recent turns without mutating
+    any raw kernel transcript file. When ``session_id`` is omitted, resolves the
+    current session automatically via ``frago.session.self_id.resolve_self()``.
+    """
+    from frago.session import record_reader
+    from frago.session.human_output import (
+        compute_raw_sha256,
+        resolve_turn_anchor_records,
+        synthesize_human_output,
+        to_public_projection,
+    )
+    from frago.session.self_id import resolve_self
+
+    from .agent_friendly import BusinessError
+
+    sid = (session_id or "").strip()
+    if not sid:
+        found = resolve_self()
+        if found is None:
+            raise BusinessError(
+                "cannot resolve current session id — pass SESSION_ID explicitly or set $FRAGO_SESSION_ID",
+                "frago session list --limit 5",
+                "frago session humanize <session_id> --json",
+            )
+        sid = found.session_id
+
+    try:
+        family = record_reader.detect_family(sid)
+    except Exception as exc:  # noqa: BLE001
+        raise BusinessError(
+            f"cannot detect session family for '{sid}': {exc}",
+            "frago session list --limit 5",
+        ) from exc
+
+    records = record_reader.read_records(sid, tail=True, limit=200)
+    anchor_id, covered_ids = resolve_turn_anchor_records(sid, records=records)
+
+    raw_text = ""
+    if read_stdin:
+        raw_text = sys.stdin.read()
+    elif draft_text is not None:
+        raw_text = draft_text
+    else:
+        if covered_ids:
+            id_set = set(covered_ids)
+            parts = [
+                str((r.payload or {}).get("text") or "").strip()
+                for r in records
+                if str(r.id) in id_set and str((r.payload or {}).get("text") or "").strip()
+            ]
+            raw_text = "\n\n".join(parts).strip()
+
+    if not raw_text.strip():
+        raise BusinessError(
+            f"no final output text found for session '{sid}' — pass --text or --stdin",
+            f'frago session humanize {sid} --text "..." --json',
+        )
+
+    turn_marker = f"{family}:{anchor_id or 'cli'}:{compute_raw_sha256(raw_text)[:12]}"
+    res = synthesize_human_output(
+        session_id=sid,
+        family=family,
+        turn_marker=turn_marker,
+        raw_text=raw_text,
+        audience="human_direct",
+        origin="terminal",
+        mutate_transcript_requested=False,
+        record_id=anchor_id,
+        covered_record_ids=covered_ids,
+        max_turns=max(1, int(turns)),
+        save=bool(save),
+        force=bool(force),
+        records=records,
+    )
+
+    if json_output:
+        out = {
+            "session_id": sid,
+            "family": family,
+            "saved": bool(save),
+            "human_output_rev": int(res.get("human_output_rev") or 0),
+            "human_output": to_public_projection(res),
+        }
+        click.echo(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+
+    if res.get("status") == "ready" and res.get("text"):
+        click.echo(str(res["text"]))
+    else:
+        click.echo(raw_text)
+        click.echo(
+            f"[humanize status={res.get('status')} reason={res.get('reason_code') or '-'}]",
+            err=True,
+        )
+
+
+

@@ -496,7 +496,7 @@ def _sample_items(*, include_long_detail: bool = False) -> list[dict[str, Any]]:
 class TestOntologyV110CollaborativeDecisionDoc:
     def test_schema_integrity_classes_capabilities_and_policy(self) -> None:
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.10.0"
+        assert insp.schema["ontology_version"] == "1.11.0"
         assert insp.validate_schema_integrity() == []
 
         reg = DomainClassRegistry()

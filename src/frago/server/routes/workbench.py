@@ -3402,7 +3402,141 @@ async def read_workbench_records(
     # 这一次取回的内容，不盯它的文件（主人 09-30 定）。后台异步调度以免探活拖慢接口响应。
     _schedule_ensure_watching(sid)
 
-    return [asdict(record) for record in records]
+    return _attach_human_output_projections(sid, [asdict(record) for record in records])
+
+
+def _attach_human_output_projections(
+    sid: str,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """只读读取会话旁挂 ``human-outputs.jsonl`` 并按 ``record_id`` 附带 9 字段 ``human_output``。"""
+    if not items:
+        return items
+    try:
+        from frago.session.human_output import read_human_output_snapshot, to_public_projection
+
+        family = record_reader.detect_family(sid)
+        _rev, _by_marker, by_record_id = read_human_output_snapshot(sid, family)
+        if not by_record_id:
+            return items
+        for item in items:
+            rid = str(item.get("id") or "")
+            if rid and rid in by_record_id:
+                item["human_output"] = to_public_projection(by_record_id[rid])
+    except Exception:  # noqa: BLE001
+        logger.debug("Attach human_output projections skipped for session=%s", sid, exc_info=True)
+    return items
+
+
+class HumanOutputRegenerateRequest(BaseModel):
+    """手动重生成指定轮次人话投影的请求体（JSON 传参避免 ``turn_marker`` 含 ``:``/``#`` 路径冲突）。"""
+
+    turn_marker: str | None = None
+    record_id: str | None = None
+    force: bool = True
+
+
+@router.post("/workbench/sessions/{sid}/human-output/regenerate", status_code=202)
+async def regenerate_workbench_human_output(
+    sid: str,
+    req: HumanOutputRegenerateRequest | None = None,
+) -> dict[str, Any]:
+    """异步重生成指定会话轮次的人话投影（返回 202 Accepted，并发单飞合并，经 WS 推终态）。"""
+    from frago.server.services.human_output_service import get_human_output_service
+    from frago.session.human_output import (
+        compute_raw_sha256,
+        read_human_output_snapshot,
+        resolve_turn_anchor_records,
+    )
+
+    body = req or HumanOutputRegenerateRequest()
+    try:
+        family = record_reader.detect_family(sid)
+    except UnknownSessionFamily as e:
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
+
+    records = await asyncio.to_thread(record_reader.read_records, sid, 0, 300, True)
+    if not records:
+        raise HTTPException(status_code=404, detail="该会话暂无可转译的记录。")
+
+    target_marker = (body.turn_marker or "").strip() or None
+    target_record_id = (body.record_id or "").strip() or None
+    covered_ids: list[str] = []
+
+    if target_marker and not target_record_id:
+        _rev, by_marker, _by_rid = read_human_output_snapshot(sid, family)
+        existing = by_marker.get(target_marker)
+        if existing:
+            target_record_id = existing.get("record_id")
+            covered_ids = list(existing.get("covered_record_ids") or [])
+
+    if target_record_id:
+        rec_by_id = {str(r.id): r for r in records}
+        if target_record_id not in rec_by_id:
+            raise HTTPException(status_code=404, detail="未找到对应的消息记录。")
+        if not covered_ids:
+            # 若存在历史旁挂覆盖集合则复用，否则以该条记录自身作为单气泡覆盖集
+            _rev, _by_marker, by_rid = read_human_output_snapshot(sid, family)
+            existing_by_rid = by_rid.get(target_record_id)
+            if existing_by_rid and existing_by_rid.get("covered_record_ids"):
+                covered_ids = list(existing_by_rid["covered_record_ids"])
+                if not target_marker and existing_by_rid.get("turn_marker"):
+                    target_marker = str(existing_by_rid["turn_marker"])
+            else:
+                covered_ids = [target_record_id]
+        id_set = set(covered_ids)
+        parts = [
+            str((r.payload or {}).get("text") or "").strip()
+            for r in records
+            if str(r.id) in id_set and str((r.payload or {}).get("text") or "").strip()
+        ]
+        raw_text = "\n\n".join(parts).strip()
+    else:
+        target_record_id, covered_ids = resolve_turn_anchor_records(sid, records=records)
+        if not target_record_id or not covered_ids:
+            raise HTTPException(status_code=400, detail="当前会话末尾没有可转译的代理回复。")
+        id_set = set(covered_ids)
+        parts = [
+            str((r.payload or {}).get("text") or "").strip()
+            for r in records
+            if str(r.id) in id_set and str((r.payload or {}).get("text") or "").strip()
+        ]
+        raw_text = "\n\n".join(parts).strip()
+
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="目标轮次正文为空，无法转译。")
+
+    if not target_marker:
+        target_marker = f"{family}:{target_record_id}:{compute_raw_sha256(raw_text)[:12]}"
+
+    ho_svc = get_human_output_service()
+    with contextlib.suppress(RuntimeError):
+        ho_svc.set_loop(asyncio.get_running_loop())
+
+    _fut, pending_rev = ho_svc.submit_synthesis(
+        session_id=sid,
+        family=family,
+        turn_marker=target_marker,
+        raw_text=raw_text,
+        audience="human_direct",
+        origin="web",
+        record_id=target_record_id,
+        covered_record_ids=covered_ids,
+        force=bool(body.force),
+        records=records,
+    )
+    return {
+        "accepted": True,
+        "session_id": sid,
+        "turn_marker": target_marker,
+        "record_id": target_record_id,
+        "covered_record_ids": covered_ids,
+        "status": "pending",
+        "human_output_rev": pending_rev,
+    }
 
 
 @router.get("/workbench/sessions/{sid}/children")
@@ -5883,6 +6017,7 @@ class SessionWatermarkItem(BaseModel):
     queue_rev: int = 0
     inbox_rev: int = 0
     dispatch_rev: int | None = None
+    human_output_rev: int | None = None
     turn_seq: int = 0
     abort_epoch: int = 0
     session_stopped: bool | None = None
@@ -5976,10 +6111,16 @@ def _reconcile_sessions_core(
     for wm in watermarks:
         sid = str(wm["session_id"]).strip()
         try:
-            record_reader.detect_family(sid)
+            sid_family = record_reader.detect_family(sid)
         except UnknownSessionFamily:
             results[sid] = {"missing": True}
             continue
+
+        cur_human_output_rev = 0
+        with contextlib.suppress(Exception):
+            from frago.session.human_output import get_human_output_rev
+
+            cur_human_output_rev = get_human_output_rev(sid, sid_family)
 
         session_file = record_reader.locate_session_file(sid)
         has_session_file = session_file is not None
@@ -6026,6 +6167,13 @@ def _reconcile_sessions_core(
         dispatch_lags = (not same_boot) or (
             req_dispatch_rev is not None and dispatch_rev != req_dispatch_rev
         )
+        raw_req_ho_rev = wm.get("human_output_rev")
+        req_human_output_rev = int(raw_req_ho_rev) if raw_req_ho_rev is not None else None
+        human_output_lags = (
+            (not same_boot and cur_human_output_rev > 0)
+            or (req_human_output_rev is not None and cur_human_output_rev != req_human_output_rev)
+            or (req_human_output_rev is None and cur_human_output_rev > 0)
+        )
         req_turn_seq = int(wm.get("turn_seq") or 0)
         req_abort_epoch = int(wm.get("abort_epoch") or 0)
         req_session_stopped = wm.get("session_stopped")
@@ -6055,6 +6203,7 @@ def _reconcile_sessions_core(
             and req_record_max_seq > 0
             and inbox_rev == req_inbox_rev
             and not dispatch_lags
+            and not human_output_lags
             and cur_queue_rev_probe == req_queue_rev
             and open_tmux_names is not None
             and tmux_name_for(sid) not in open_tmux_names
@@ -6156,6 +6305,7 @@ def _reconcile_sessions_core(
             and cur_queue_rev == req_queue_rev
             and inbox_rev == req_inbox_rev
             and not dispatch_lags
+            and not human_output_lags
             and cur_turn_seq == req_turn_seq
             and cur_abort_epoch == req_abort_epoch
         ):
@@ -6172,6 +6322,7 @@ def _reconcile_sessions_core(
                 "queue_rev": cur_queue_rev,
                 "inbox_rev": inbox_rev,
                 "dispatch_rev": dispatch_rev,
+                "human_output_rev": cur_human_output_rev,
             },
             "runtime": {
                 "session_id": sid,
@@ -6218,9 +6369,23 @@ def _reconcile_sessions_core(
         if (not same_boot) or (cur_record_max_seq != req_record_max_seq):
             if req_record_max_seq > cur_record_max_seq or (not same_boot and req_record_max_seq == 0):
                 entry["records_reset"] = True
-                entry["records_delta"] = [asdict(r) for r in records]
+                entry["records_delta"] = _attach_human_output_projections(
+                    sid, [asdict(r) for r in records]
+                )
             else:
-                entry["records_delta"] = [asdict(r) for r in records if int(r.seq) > req_record_max_seq]
+                entry["records_delta"] = _attach_human_output_projections(
+                    sid, [asdict(r) for r in records if int(r.seq) > req_record_max_seq]
+                )
+
+        if human_output_lags:
+            with contextlib.suppress(Exception):
+                from frago.session.human_output import read_human_outputs_delta
+
+                after_rev = 0 if (not same_boot or req_human_output_rev is None) else req_human_output_rev
+                _latest_ho_rev, ho_delta = read_human_outputs_delta(
+                    sid, sid_family, after_rev=after_rev
+                )
+                entry["human_outputs_delta"] = ho_delta
 
         results[sid] = entry
 

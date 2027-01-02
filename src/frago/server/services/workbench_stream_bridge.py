@@ -515,6 +515,66 @@ class WorkbenchStreamBridge:
         msg = create_message(WS_SESSION_RECORDS_APPEND, data)
         asyncio.run_coroutine_threadsafe(manager.broadcast(msg), loop)
 
+    def _trigger_human_output_on_turn_done(self, session_id: str) -> None:
+        """在主会话一轮收尾时异步提交 HumanOutput 转译（仅面向人类直连且排除 worker/schedule）。"""
+        try:
+            from frago.server.services.human_output_service import get_human_output_service
+            from frago.session import record_reader
+            from frago.session.human_output import (
+                compute_raw_sha256,
+                resolve_turn_anchor_records,
+            )
+
+            family = record_reader.detect_family(session_id)
+            origin = "web"
+            audience = "human_direct"
+            with contextlib.suppress(Exception):
+                from frago.session.service import get_default_session_service
+
+                onto_rec = get_default_session_service().get_session(session_id)
+                if onto_rec is not None:
+                    raw_ori = str(getattr(onto_rec, "origin", "") or "").strip().lower()
+                    if raw_ori:
+                        origin = raw_ori
+
+            records = record_reader.read_records(session_id, tail=True, limit=120)
+            anchor_id, covered_ids = resolve_turn_anchor_records(session_id, records=records)
+            if not anchor_id or not covered_ids:
+                return
+            id_set = set(covered_ids)
+            parts: list[str] = []
+            for rec in records:
+                if str(getattr(rec, "id", "")) in id_set:
+                    payload = getattr(rec, "payload", None) or {}
+                    txt = str(payload.get("text") or "").strip()
+                    if txt:
+                        parts.append(txt)
+            final_text = "\n\n".join(parts).strip()
+            if not final_text:
+                return
+
+            turn_marker = f"{family}:{anchor_id}:{compute_raw_sha256(final_text)[:12]}"
+            ho_svc = get_human_output_service()
+            if self._loop is not None:
+                ho_svc.set_loop(self._loop)
+            ho_svc.submit_synthesis(
+                session_id=session_id,
+                family=family,
+                turn_marker=turn_marker,
+                raw_text=final_text,
+                audience=audience,
+                origin=origin,
+                record_id=anchor_id,
+                covered_record_ids=covered_ids,
+                records=records,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "WorkbenchStreamBridge: HumanOutput trigger skipped (session=%s)",
+                session_id,
+                exc_info=True,
+            )
+
     def _on_turn_complete(self, session_id: str, done: bool,
                           stop_reason: str | None,
                           turn_seq: int | None = None) -> None:
@@ -530,6 +590,9 @@ class WorkbenchStreamBridge:
             )
             return
         if done:
+            # 触发 WebUI / 主会话收尾的 HumanOutput 异步转译（同会话优先于 Observer 尾刷，单飞去重）。
+            self._trigger_human_output_on_turn_done(session_id)
+
             from frago.server.services.session_observer import BATCH_BLOCK_COUNT
 
             with self._lock:
