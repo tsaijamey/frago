@@ -7,12 +7,14 @@ import os
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from frago.session.models import (
     AgentType,
     MonitoredSession,
+    SessionSource,
     SessionStatus,
     SessionStep,
     StepType,
@@ -702,3 +704,39 @@ class TestOfflineAgyWorkerWithoutLatestTurnReconcile:
         assert svc.store.get(sid_cold).lifecycle_state == "running"
         assert svc.store.get(sid_wait).lifecycle_state == "awaiting_input"
 
+
+class TestListSessionsWithoutArchive:
+    """Sessions that are only in agy's own store."""
+
+    @pytest.fixture
+    def native(self, tmp_path, monkeypatch):
+        from frago.session import agy_store
+        from frago.session import storage as storage_mod
+
+        monkeypatch.setenv("FRAGO_SESSION_DIR", str(tmp_path))
+        monkeypatch.setenv("FRAGO_INCLUDE_NATIVE_IN_CUSTOM_DIR", "1")
+        monkeypatch.delenv("FRAGO_SESSION_LIST_LEGACY_ARCHIVE_ONLY", raising=False)
+        monkeypatch.setattr(storage_mod, "_live_tmux_session_ids", lambda: set())
+        monkeypatch.setattr(storage_mod, "_live_coreagent_states", lambda: {})
+        monkeypatch.setattr(storage_mod, "_load_ontology_index", lambda: {})
+        monkeypatch.setattr(agy_store, "list_conversations", lambda **_kwargs: [])
+        return monkeypatch
+
+    def test_agy_conversation_is_listed(self, native):
+        from frago.session import agy_store
+
+        conv = SimpleNamespace(
+            conversation_id="only-in-agy",
+            title="",
+            preview="hello",
+            workspace="",
+            last_modified=1_790_000_000.0,
+            last_user_input=0.0,
+        )
+        native.setattr(agy_store, "list_conversations", lambda **_kwargs: [conv])
+
+        listed = list_sessions(limit=10)
+
+        assert [(s.session_id, s.source) for s in listed] == [
+            ("only-in-agy", SessionSource.UNKNOWN)
+        ]

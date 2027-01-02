@@ -1646,6 +1646,7 @@ def list_sessions(
                         last_activity=datetime.fromtimestamp(mod_ts),
                         step_count=0,
                         tool_call_count=0,
+                        source_file="",
                         name=str(conv.title or conv.preview or "")[:100] or None,
                     )
 
