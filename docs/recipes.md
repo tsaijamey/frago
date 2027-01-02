@@ -362,6 +362,8 @@ All 25 `frago recipe` subcommands, grouped by lifecycle. Run `frago recipe <comm
 | `execution <id>` | Show one execution record and its data |
 | `cancel <id>` | Cancel a running execution |
 
+Foreground recipes default to a 300-second timeout. If a recipe declares `daemon: true`, omitting `--timeout` runs it without that limit; an explicit `--timeout N` still applies, and `--timeout 0` means unlimited. Use `frago daemon` for supervised long-running recipes. Async and scheduled defaults are unchanged.
+
 ### Pages and Sharing
 
 | Command | Purpose |

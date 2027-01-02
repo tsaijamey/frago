@@ -849,7 +849,7 @@ def recipe_info(name: str, source: str | None, output_format: str):
     '--timeout',
     type=int,
     default=300,
-    help='Execution timeout in seconds (0 = no limit)'
+    help='Execution timeout in seconds (0 = no limit; default: 300, or unlimited for foreground daemon recipes)'
 )
 @click.option(
     '--async', 'async_exec',
@@ -935,6 +935,18 @@ def run_recipe(
 
         try:
             runner = RecipeRunner()
+            # A declared long-lived foreground recipe must not be killed by
+            # the ordinary 300-second default. Explicit values (including
+            # --timeout 300) still win; async and scheduled runs are unchanged.
+            if click.get_current_context().get_parameter_source('timeout') is click.core.ParameterSource.DEFAULT:
+                recipe = runner.registry.find(name, source=source)
+                if recipe.metadata.daemon:
+                    effective_timeout = None
+                    click.echo(
+                        "Daemon recipe: running without a default timeout. "
+                        "Use --timeout SECONDS to set a limit, or frago daemon for supervision.",
+                        err=True,
+                    )
             result = runner.run(
                 name,
                 params_dict,
@@ -984,6 +996,11 @@ def run_recipe(
 
     except RecipeError as e:
         click.echo(f"Error: {e}", err=True)
+        if isinstance(e.__cause__, subprocess.TimeoutExpired):
+            click.echo(
+                "For long-running recipes, use --timeout 0 for no limit or frago daemon for supervision.",
+                err=True,
+            )
         sys.exit(1)
     except Exception as e:
         click.echo(f"Error: {e}", err=True)

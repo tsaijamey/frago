@@ -1101,7 +1101,10 @@ class RecipeRunner:
             status = (ExecutionStatus.TIMEOUT
                       if "timeout" in str(e).lower()
                       else ExecutionStatus.FAILED)
-            e = self._with_refusals(e, execution_id, start_time)
+            # The runner knows when it enforced a wall-clock timeout. A
+            # sandbox-denial hint on that failure obscures the actual cause.
+            if not isinstance(e.__cause__, subprocess.TimeoutExpired):
+                e = self._with_refusals(e, execution_id, start_time)
             self.store.complete(
                 execution_id,
                 status=status,
